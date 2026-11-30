@@ -173,6 +173,15 @@ export interface MistralBudget {
   billing_probed_at?: number
   vibe_official?: MistralOfficialBudgetDetail
   api_official?: MistralOfficialBudgetDetail
+  /**
+   * Always true in the current build: both allowances are spendable, and which
+   * one a call draws from is decided by the outbound body's metadata block
+   * (verified 2026-11-30 end to end: gateway chat moved vibe_budget, api_budget
+   * stayed flat). Kept so a future routing change can flip it again.
+   */
+  vibe_billable?: boolean
+  /** How the outbound call is routed to an allowance: "metadata". */
+  billing_route?: string
 }
 
 /** One channel's aggregated state for the accounts page. */
@@ -197,6 +206,8 @@ export interface RealmRow {
     preferred: string
     all_exhausted: boolean
     refresh_at: number
+    /** Whether any chat call can still spend the Vibe allowance (false after v2). */
+    vibe_billable?: boolean
   }
 }
 
@@ -221,6 +232,8 @@ export interface MistralSummary {
   preferred: string
   all_exhausted: boolean
   refresh_at: number
+  /** See MistralBudget.vibe_billable. */
+  vibe_billable?: boolean
 }
 
 export interface AccountPage {

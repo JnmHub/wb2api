@@ -627,6 +627,27 @@ func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[
 		if plan.HasCredit {
 			out["credit_usd"] = plan.CreditUSD
 		}
+		// The official split, echoed so the operator sees both allowances after
+		// one refresh: a single "balance" line cannot show that the Vibe side is
+		// still full while the Studio side is spent (or the reverse).
+		if plan.Budget != nil {
+			if plan.Budget.Vibe != nil {
+				out["vibe_official"] = map[string]any{
+					"initial_budget": plan.Budget.Vibe.InitialBudget,
+					"used_usd":       plan.Budget.Vibe.UsedUSD, "remaining_usd": plan.Budget.Vibe.RemainingUSD,
+					"usage_percentage": plan.Budget.Vibe.UsagePercentage,
+				}
+			}
+			if plan.Budget.API != nil {
+				out["api_official"] = map[string]any{
+					"initial_budget": plan.Budget.API.InitialBudget,
+					"used_usd":       plan.Budget.API.UsedUSD, "remaining_usd": plan.Budget.API.RemainingUSD,
+					"usage_percentage": plan.Budget.API.UsagePercentage,
+				}
+			}
+			out["vibe_billable"] = true
+			out["billing_route"] = "metadata"
+		}
 	}
 	if msg, _ := out["error"].(string); msg != "" {
 		out["msg"] = fmt.Sprintf("%s；本地估算剩 $%.2f / $%.2f", msg, left, face)

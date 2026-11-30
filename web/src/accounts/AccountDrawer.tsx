@@ -312,6 +312,13 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                   {m.official ? <Tag color="green">官方实时</Tag> : <Tag>本地估算</Tag>}
                   {m.plan && <Tag color="blue">{m.plan}</Tag>}
                   {m.payg_enabled && <Tag color="purple">PAYG</Tag>}
+                  {/* Both allowances are live: the outbound body carries the
+                      metadata block the official client sends, so the upstream
+                      bills the Vibe side (measured 2026-11-30: gateway chat moved
+                      vibe_budget and left api_budget at 0). */}
+                  <Tag color="cyan" title="出站请求带 vibe-acp 同款 metadata，上游按 Vibe 额度计费">
+                    双额度可用
+                  </Tag>
                 </Space>
                 <div style={{ marginTop: 6 }}>
                   <Space size={6} wrap>

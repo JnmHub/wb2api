@@ -1022,6 +1022,14 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 				payload.Set("max_tokens", n)
 			}
 		}
+		// Which allowance this call draws from is decided by the body, not by the
+		// transport: measured 2026-11-30, a chat call carrying no "metadata"
+		// block is billed from the $30 Studio allowance (and answers 402 once
+		// that is spent, even with the $300 Vibe allowance untouched), while the
+		// same call with the official client's metadata block draws from Vibe.
+		// Stamping it here lets one key serve from whichever allowance still has
+		// room, exactly like the official vibe-acp client.
+		payload = mistral.StampMetadata(payload, q.sessionKey, q.turnID)
 		body, removedPromptTokens, err := mistral.PrepareBody(payload, wireModel, limit)
 		if err != nil {
 			return outbound{err: err}

@@ -62,11 +62,13 @@ func MistralScope(rec *accounts.Record) string {
 //   - current is the realm currently selected (mistral when the caller asked
 //     for the channel by name); the cutoff rule only matters inside it.
 //
-// Before 2026-12-01 UTC a third-party client may still spend the Vibe
-// allowance, so an unbound request prefers Vibe and falls through to Studio.
-// From the cutoff on, that traffic is billed from Studio anyway, so the order
-// flips: Studio first, Vibe as the fallback for deployments that keep routing
-// it.
+// Both allowances are spendable: which one a chat call draws from is decided by
+// the outbound body's metadata block (mistral.StampMetadata), so a Vibe-bound
+// key really does spend the $300 side. An unbound request prefers Vibe and falls
+// through to Studio, which is the order the official client's traffic follows;
+// after DirectAPICutoff a third-party client is expected to bill Studio, so the
+// order flips. Holdings still gate both branches: a scope with no usable account
+// is skipped whatever the order says.
 func EligibleScopes(bound string, holdings map[string]bool, now func() time.Time) []string {
 	scope := mistral.ScopeName(bound)
 	if scope != "" {

@@ -665,17 +665,23 @@ function RealmBoard({
                   : r.mistral.preferred
                     ? <>优先 {mistralScopeLabel[r.mistral.preferred] ?? r.mistral.preferred}</>
                     : null
+                const idleNote = ''
                 return (
                 <div style={{ marginTop: 8 }}>
                   {dualScopes.map((s) => {
                     const empty = s.keys === 0
                     const exhausted = !empty && s.left_usd <= 0
+                    // Both bars are live: the gateway stamps the metadata block
+                    // the official client sends, so a Vibe-keyed request draws
+                    // from the Vibe allowance (verified 2026-11-30 end to end).
+                    const idle = false
                     return (
-                      <div key={s.scope} style={{ marginBottom: 4 }}>
+                      <div key={s.scope} style={{ marginBottom: 4, opacity: idle ? 0.55 : 1 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
                           <span>
                             {mistralScopeLabel[s.scope] ?? s.label}
                             <span className="dim"> {s.ready}/{s.keys}</span>
+                            {idle && <span className="dim"> · 已不计费</span>}
                           </span>
                           <span className="mono">
                             {empty ? (
@@ -701,6 +707,7 @@ function RealmBoard({
                     {statusText}
                     {statusText ? ' · ' : null}
                     {new Date(r.mistral.refresh_at * 1000).toLocaleDateString()} 刷新
+                    {idleNote ? ' · ' + idleNote : ''}
                   </div>
                 </div>
                 )

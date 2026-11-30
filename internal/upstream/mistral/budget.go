@@ -35,8 +35,17 @@ type BudgetDetail struct {
 	ResetAt         string
 	ResetUnix       int64
 	PaygEnabled     *bool
+	// Flat is the top-level summary the endpoint repeats after the two named
+	// budgets ({"usage_percentage", "initial_budget"}). That summary tracks the
+	// API budget only, so a caller that sees it move must not read it as "the
+	// key still spends whichever budget it is bound to".
+	Flat bool
 }
 
+// Which allowance a chat call draws from is decided by the outbound body's
+// "metadata" block, not by the transport, the bearer or the UA: see metadata.go
+// for the mitmproxy capture of vibe-acp 3.1.5 and the replay table behind it.
+//
 // BudgetSnapshot holds the real-time billing state from Mistral's official
 // /v1/billing/budget and /v1/billing/subscription endpoints.
 type BudgetSnapshot struct {
@@ -85,6 +94,7 @@ func (c *Client) Budget(ctx context.Context, key string) (*BudgetSnapshot, error
 	// Flat single-budget response shape fallback.
 	if snap.Vibe == nil && snap.API == nil {
 		if d := parseBudgetDetail(resp.Raw); d != nil {
+			d.Flat = true
 			snap.API = d
 		}
 	}

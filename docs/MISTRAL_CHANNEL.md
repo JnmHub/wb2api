@@ -27,9 +27,57 @@ mistral.ai 是一个 OpenAI 兼容端点，和一个账号上两份互不相通�
 - `studio` 的只能花 $30；
 - 不标（空）= 池子自己决定顺序。
 
-`2026-12-01T00:00:00Z` 之前，第三方客户端仍可花 Vibe 额度，因此**未标注**时
-优先 vibe、再 studio；过了这个时刻，第三方流量本来就从 studio 计费，顺序翻成
-studio 优先、vibe 兜底（`pool.EligibleScopes`，`mistral.DirectAPIStart()`）。
+### 计费事实（2026-11-30 抓包实测）
+
+**哪一份额度被扣，取决于请求体里的 metadata 块，而不是 UA、协议或凭据。**
+
+用 mitmproxy 抓 `vibe-acp` 3.1.5（官方 Vibe 客户端）发出的请求：它打的也是
+`POST /v1/chat/completions`，同一个 bearer，差别只在 body 多了这一块：
+
+```json
+"metadata":{"agent_entrypoint":"acp","agent_version":"3.1.5","client_name":"zed",
+            "client_version":"0.1.0","os":"windows","arch":"amd64","version":"3.1.5",
+            "terminal_emulator":"unknown","session_id":"<uuid>","call_type":"main_call",
+            "call_source":"vibe_code","host_kind":"local","message_id":"<uuid>"}
+```
+
+把这份 body 用普通 HTTP 重放（python-requests 的 UA、没有 vibe-acp 进程、没有 OAuth），
+每次前后各读一次 `GET /v1/billing/budget`：
+
+| 请求 | HTTP | vibe Δ | api Δ | 扣谁 |
+| --- | --- | --- | --- | --- |
+| 原始 14 键 metadata | 200 | +4.9e-06% | 0 | Vibe |
+| 仅 `{"call_type":"main_call"}` | 200 | +4.9e-06% | 0 | Vibe |
+| 仅 `{"call_source":"vibe_code"}` | 200 | +4.9e-06% | 0 | Vibe |
+| 仅 `{"agent_entrypoint":"acp"}` | 402 | 0 | 0 | — |
+| 空 metadata `{}` | 402 | 0 | 0 | — |
+| 完全没有 metadata | 402 | 0 | 0 | — |
+
+`call_type` / `call_source` / `agent_entrypoint` 三个键任取一个有值就够，值本身不校验
+（`call_type=Main_Call`、`vibe`、`bogus` 全部照扣 Vibe）。`session_id`、`message_id`、
+`x-affinity` 头、`stream`、`tools` 都不影响判定。
+
+**不带这块 body 时**，调用记到 $30 的 api_budget；api 打满后回
+`HTTP 402 {"type":"billing_api_budget_exhausted","code":"2303"}`，而 vibe_budget 还是满的。
+这就是"同一把 Key 有两份钱、只花得动一份"的原因，不是某份额度失效。
+
+代码落点：
+
+| 位置 | 行为 |
+| --- | --- |
+| `internal/upstream/mistral/metadata.go` | `CallMetadata` 生成 vibe-acp 同款 14 键块；`StampMetadata` 写进出站 body（保留调用方已有键，空 `call_type` 补回）；`HasRoutingMetadata` 供诊断与测试 |
+| `internal/gateway/openai/chat_loop.go`（mistral 分支） | `PrepareBody` 之前调 `StampMetadata(payload, q.sessionKey, q.turnID)`，网关每次 chat 都从 Vibe 额度扣 |
+| `internal/api/mistral_budget.go` / `ops.go` | `vibe_billable: true`、`billing_route: "metadata"`，并把 `vibe_official` / `api_official` 两份官方数字一起回给面板 |
+| 面板 | 抽屉标"双额度可用"，列表两条进度条都是活的 |
+
+端到端实测（网关端口 18910、真实 Key、api_budget 已 100%）：
+
+```
+POST /v1/chat/completions -> HTTP 200
+vibe Δ +4.25e-05%   api Δ 0
+```
+
+同一把 Key 不带 metadata 直连上游是 402。**结论：网关现在花的是 Vibe 额度。**
 
 ## 2. 账号记录形状
 

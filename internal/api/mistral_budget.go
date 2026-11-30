@@ -67,6 +67,12 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 			out["api_official"] = a
 		}
 	}
+	// Both allowances are spendable, and which one a call draws from depends on
+	// the request body's metadata block (mistral.StampMetadata stamps it on
+	// every outbound call). The panel therefore shows two live budgets and says
+	// so, instead of marking one of them dead.
+	out["vibe_billable"] = true
+	out["billing_route"] = "metadata"
 	return out
 }
 
@@ -168,5 +174,10 @@ func (a *Accounts) mistralSummary(now time.Time) map[string]any {
 		"keys": total, "enabled": enabled, "scopes": order, "preferred": preferred,
 		"all_exhausted": total > 0 && len(usable) == 0,
 		"refresh_at":    mistralMonthStart(now).Unix(),
+		// Both bars are live budgets. Which one a call spends is decided by the
+		// outbound body's metadata block (see mistral.StampMetadata), so neither
+		// side is ever marked dead in the panel.
+		"vibe_billable": true,
+		"billing_route": "metadata",
 	}
 }
