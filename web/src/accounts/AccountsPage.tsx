@@ -450,16 +450,39 @@ export function AccountsPage() {
       {dialog === 'export' && <ExportModal uids={selection.allMatching ? [] : [...selection.uids]} onClose={() => setDialog(null)} />}
       {dialog === 'desktop' && <DesktopImportModal onClose={() => setDialog(null)} />}
 
-      {(selected.size > 0 || selection.allMatching) && (
-        <BatchBar
-          selection={selection}
-          total={total}
-          filters={filters}
-          onClear={() => setSelection({ uids: new Set(), allMatching: false })}
-          onSelectAllMatching={() => setSelection({ uids: new Set(), allMatching: true })}
-          onExport={() => setDialog('export')}
-        />
-      )}
+      {(selected.size > 0 || selection.allMatching) && (() => {
+        const presentRealms = (sum?.realms ?? []).map((r) => String(r.realm))
+        let selectedRealms: string[]
+        if (selection.allMatching) {
+          selectedRealms = filters.realm ? [String(filters.realm)] : presentRealms
+        } else {
+          const realmSet = new Set<string>()
+          const byUid = new Map(items.map((a) => [a.uid, String(a.realm)]))
+          let hasUnloaded = false
+          for (const uid of selection.uids) {
+            const r = byUid.get(uid)
+            if (r) realmSet.add(r)
+            else hasUnloaded = true
+          }
+          if (hasUnloaded) {
+            for (const r of filters.realm ? [String(filters.realm)] : presentRealms) {
+              realmSet.add(r)
+            }
+          }
+          selectedRealms = [...realmSet]
+        }
+        return (
+          <BatchBar
+            selection={selection}
+            selectedRealms={selectedRealms}
+            total={total}
+            filters={filters}
+            onClear={() => setSelection({ uids: new Set(), allMatching: false })}
+            onSelectAllMatching={() => setSelection({ uids: new Set(), allMatching: true })}
+            onExport={() => setDialog('export')}
+          />
+        )
+      })()}
     </div>
   )
 }

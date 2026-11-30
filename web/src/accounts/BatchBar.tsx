@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card, Dropdown, Progress, Space, Tag, Typography } from 'antd'
+import type { MenuProps } from 'antd'
 import { ChevronUp } from 'lucide-react'
 import { ApiError, del, get, post, type Job } from '../api'
-import { num } from '../format'
+import { isBuiltInRealm, num } from '../format'
 import { Confirm, PromptDialog } from '../components/Modal'
 import type { Filters } from './AccountsPage'
 
@@ -34,37 +35,102 @@ export function targetOf(sel: Selection, f: Filters) {
   return { uids: [...sel.uids] }
 }
 
-const MORE_ACTIONS = [
-  { key: 'set_weight', label: '设置权重…' },
-  { key: 'set_max_inflight', label: '设置单账号并发…' },
-  { key: 'set_note', label: '设置备注…' },
-  { key: 'set_proxy_slot', label: '绑定代理槽…' },
-  { key: 'set_product', label: '切换出站身份…' },
-  { key: 'set_mistral_scope', label: '设置 Mistral 额度…' },
-  { key: 'refresh_token', label: '刷新 Token' },
-  { key: 'refresh_credits', label: '刷新积分 / 余额' },
-  { key: 'test', label: '测试账号' },
-  { key: 'checkin', label: '签到（WorkBuddy 国内版 / 华为 CodeArts / 小浣熊，自动跳过其他渠道）' },
-  { key: 'daily_chat', label: '每日活跃（仅 WorkBuddy 国际版，自动跳过国内版）' },
-  { key: 'clear_cooldown', label: '清除冷却' },
-  { key: 'clear_restriction', label: '解除风控…', danger: true },
-  { key: 'delete', label: '删除账号…', danger: true },
-]
+/**
+ * Build the batch "更多操作" menu strictly from the capabilities of the
+ * selected realms so unsupported channel actions are never mixed in.
+ */
+export function buildBatchMenuItems(selectedRealms: string[]): NonNullable<MenuProps['items']> {
+  const realms = new Set(selectedRealms.filter(Boolean))
+  const unknown = realms.size === 0
+
+  const hasIntl = unknown || realms.has('intl')
+  const hasCN = unknown || realms.has('cn')
+  const hasWorkBuddy = hasIntl || hasCN
+  const hasCodeArts = unknown || realms.has('codearts')
+  const hasRaccoon = unknown || realms.has('raccoon')
+  const hasMistral = unknown || realms.has('mistral')
+  const hasCustom = unknown || [...realms].some((r) => !isBuiltInRealm(r))
+
+  const hasRefreshToken = hasWorkBuddy || hasCodeArts || hasRaccoon
+  const hasCreditBuiltIn = hasWorkBuddy || hasCodeArts || hasRaccoon
+  const hasBalanceRefresh = hasCreditBuiltIn || hasCustom
+  const hasCheckin = hasCN || hasCodeArts || hasRaccoon
+  const multiChannel = realms.size > 1 || unknown
+
+  const configItems: NonNullable<MenuProps['items']> = [
+    { key: 'set_weight', label: '设置权重…' },
+    { key: 'set_max_inflight', label: '设置单账号并发…' },
+    { key: 'set_note', label: '设置备注…' },
+    { key: 'set_proxy_slot', label: '绑定代理槽…' },
+  ]
+  if (hasWorkBuddy) {
+    configItems.push({ key: 'set_product', label: '切换出站身份…' })
+  }
+  if (hasMistral) {
+    configItems.push({ key: 'set_mistral_scope', label: '设置 Mistral 额度…' })
+  }
+
+  const actionItems: NonNullable<MenuProps['items']> = []
+  if (hasRefreshToken) {
+    actionItems.push({ key: 'refresh_token', label: '刷新 Token' })
+  }
+  if (hasBalanceRefresh) {
+    const label =
+      hasCustom && !hasCreditBuiltIn
+        ? '刷新余额（USD）'
+        : hasCreditBuiltIn && !hasCustom
+          ? '刷新积分'
+          : '刷新积分 / 余额'
+    actionItems.push({ key: 'refresh_credits', label })
+  }
+  if (hasMistral) {
+    actionItems.push({ key: 'discover_models', label: '刷新 Mistral 模型与额度' })
+  }
+  actionItems.push({ key: 'test', label: '测试账号' })
+  if (hasCheckin) {
+    actionItems.push({
+      key: 'checkin',
+      label: multiChannel ? '签到（仅支持签到的渠道）' : '签到',
+    })
+  }
+  if (hasIntl) {
+    actionItems.push({
+      key: 'daily_chat',
+      label: multiChannel ? '每日活跃（仅 WorkBuddy 国际版）' : '每日活跃',
+    })
+  }
+
+  const dangerItems: NonNullable<MenuProps['items']> = [
+    { key: 'clear_cooldown', label: '清除冷却' },
+    { key: 'clear_restriction', label: '解除风控…', danger: true },
+    { key: 'delete', label: '删除账号…', danger: true },
+  ]
+
+  return [
+    ...configItems,
+    { type: 'divider' },
+    ...actionItems,
+    { type: 'divider' },
+    ...dangerItems,
+  ]
+}
 
 export function BatchBar(props: {
   selection: Selection
+  selectedRealms?: string[]
   total: number
   filters: Filters
   onClear: () => void
   onSelectAllMatching: () => void
   onExport?: () => void
 }) {
-  const { selection, total, filters } = props
+  const { selection, selectedRealms = [], total, filters } = props
   const qc = useQueryClient()
   const [dialog, setDialog] = useState<Dialog>(null)
   const [jobId, setJobId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const n = selection.allMatching ? total : selection.uids.size
+  const menuItems = useMemo(() => buildBatchMenuItems(selectedRealms), [selectedRealms])
 
   const run = async (action: string, params?: Record<string, unknown>, confirm?: boolean) => {
     setError('')
@@ -127,7 +193,7 @@ export function BatchBar(props: {
           <Dropdown
             trigger={['click']}
             menu={{
-              items: MORE_ACTIONS.map((a) => ({ key: a.key, label: a.label, danger: a.danger })),
+              items: menuItems,
               onClick: ({ key }) => more(key),
             }}
           >
@@ -211,10 +277,12 @@ const kindLabel: Record<string, string> = {
   enable: '启用',
   disable: '停用',
   set_weight: '设置权重',
+  set_max_inflight: '设置单账号并发',
   set_note: '设置备注',
   set_proxy_slot: '绑定代理槽',
   set_product: '切换出站身份',
   set_mistral_scope: '设置 Mistral 额度',
+  discover_models: '刷新 Mistral 模型与额度',
   refresh_token: '刷新 Token',
   clear_cooldown: '清除冷却',
   clear_restriction: '解除风控',

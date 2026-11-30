@@ -516,6 +516,7 @@ func RefreshCustomAccountBalance(
 		updated, _ = p.Update(acc.UID, func(r *accounts.Record) {
 			*r = *custom.ApplyBalance(r, bal, now)
 		})
+		acc.ReviveBalanceCooldown()
 	} else {
 		updated = custom.ApplyBalance(rec, bal, now)
 	}

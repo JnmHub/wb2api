@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AccountsPage } from './accounts/AccountsPage'
+import { buildBatchMenuItems } from './accounts/BatchBar'
 import { ModelsPage } from './models/ModelsPage'
 import { SettingsPage } from './settings/SettingsPage'
 
@@ -266,5 +267,35 @@ describe('Mistral dual progress bars and one-click update UI', () => {
     await waitFor(() => {
       expect(applyPosted).toMatchObject({ version: 'v2.14.0', force: false })
     })
+  })
+
+  it('filters BatchBar menu items strictly by selected channel capabilities', () => {
+    const keysOf = (realms: string[]) =>
+      buildBatchMenuItems(realms)
+        .filter((item): item is { key: string; label?: string } => !!item && 'key' in item && typeof item.key === 'string')
+        .map((item) => item.key)
+
+    const mistralKeys = keysOf(['mistral'])
+    expect(mistralKeys).toContain('set_mistral_scope')
+    expect(mistralKeys).toContain('discover_models')
+    expect(mistralKeys).not.toContain('set_product')
+    expect(mistralKeys).not.toContain('refresh_token')
+    expect(mistralKeys).not.toContain('refresh_credits')
+    expect(mistralKeys).not.toContain('checkin')
+    expect(mistralKeys).not.toContain('daily_chat')
+
+    const customKeys = keysOf(['zako'])
+    expect(customKeys).toContain('refresh_credits')
+    expect(customKeys).not.toContain('set_product')
+    expect(customKeys).not.toContain('set_mistral_scope')
+    expect(customKeys).not.toContain('refresh_token')
+    expect(customKeys).not.toContain('checkin')
+    expect(customKeys).not.toContain('daily_chat')
+
+    const cnKeys = keysOf(['cn'])
+    expect(cnKeys).toContain('set_product')
+    expect(cnKeys).toContain('checkin')
+    expect(cnKeys).not.toContain('daily_chat')
+    expect(cnKeys).not.toContain('set_mistral_scope')
   })
 })

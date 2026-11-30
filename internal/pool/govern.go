@@ -340,13 +340,15 @@ func (a *Account) NoteBalanceCooledUntil(msg string, until, now time.Time) time.
 }
 
 // ReviveBalanceCooldown lifts a 402 park when a credits refresh shows a balance
-// again (nothing else is cleared).
+// again (or unlimited quota on a custom channel). Nothing else is cleared.
 func (a *Account) ReviveBalanceCooldown() bool {
 	if a.balanceTo.Load() == 0 {
 		return false
 	}
-	remain, ok := toNumber(a.Record().Credits["remain"])
-	if !ok || remain <= 0 {
+	cr := a.Record().Credits
+	unlimited, _ := cr["unlimited"].(bool)
+	remain, ok := toNumber(cr["remain"])
+	if !unlimited && (!ok || remain <= 0) {
 		return false
 	}
 	a.balanceTo.Store(0)

@@ -31,4 +31,14 @@ func TestRefreshCreditsSkipsMistralAndCustomChannels(t *testing.T) {
 	if uid := s.RefreshCreditsOnce(context.Background()); uid != "" {
 		t.Fatalf("expected RefreshCreditsOnce to skip mistral/custom, picked %q", uid)
 	}
+
+	// Independent custom channel refresh sweeps overdue custom accounts when CustomBalance is wired.
+	var seen []string
+	s.CustomBalance = func(_ context.Context, a *pool.Account) error {
+		seen = append(seen, a.UID)
+		return nil
+	}
+	if n := s.RefreshCustomBalances(context.Background(), 5); n != 1 || len(seen) != 1 || seen[0] != "cc-1" {
+		t.Fatalf("RefreshCustomBalances = %d seen=%v, want 1 [cc-1]", n, seen)
+	}
 }

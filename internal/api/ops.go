@@ -73,6 +73,13 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 					_, err := RefreshCustomAccountBalance(ctx, a.Store, a.Pool, a.Up, a.Persist, acc)
 					return err
 				}
+				if realm.IsMistral(acc.Record().Realm) {
+					if a.Mistral == nil {
+						return errors.New("mistral channel is not enabled")
+					}
+					_, err := a.Mistral.Balance(ctx, acc)
+					return err
+				}
 				if realm.IsRaccoon(acc.Record().Realm) {
 					if a.Raccoon == nil {
 						return errors.New("raccoon channel is not enabled")

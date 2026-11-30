@@ -740,7 +740,7 @@ function UpstreamSection({ s }: { s: SettingsView }) {
           <InputNumber min={1} style={{ width: '100%' }} value={Number(idle)} onChange={(v) => setIdle(String(v ?? 1))} />
         </Col>
         <Col xs={24} md={8}>
-          <Typography.Text type="secondary">积分后台刷新间隔（小时，0 = 关闭）</Typography.Text>
+          <Typography.Text type="secondary">积分 / 自定义渠道余额后台刷新间隔（小时，0 = 关闭）</Typography.Text>
           <InputNumber min={0} step={0.5} style={{ width: '100%' }} value={Number(credits)} onChange={(v) => setCredits(String(v ?? 0))} />
         </Col>
         <Col xs={24} md={12}>

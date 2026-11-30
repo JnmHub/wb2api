@@ -470,7 +470,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
             <Divider style={{ margin: '4px 0' }}>账号操作</Divider>
             <Space wrap size={[6, 6]}>
               <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
-                {isCustom ? '刷新余额' : '刷新积分'}
+                {isCustom ? '刷新余额' : a.realm === 'mistral' ? '刷新额度' : '刷新积分'}
               </Button>
               {(a.realm === 'cn' || a.realm === 'codearts' || a.realm === 'raccoon') && (
                 <Button size="small" loading={busy === 'checkin'} disabled={!!busy} onClick={() => runAction('checkin')}>
