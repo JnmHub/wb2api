@@ -339,17 +339,34 @@ func (a *Account) NoteBalanceCooledUntil(msg string, until, now time.Time) time.
 	return until
 }
 
-// ReviveBalanceCooldown lifts a 402 park when a credits refresh shows a balance
-// again (or unlimited quota on a custom channel). Nothing else is cleared.
+// BalanceCooledUntil reports the active 402 balance cooldown deadline, or the
+// zero time when no balance cooldown is set.
+func (a *Account) BalanceCooledUntil() time.Time {
+	if ns := a.balanceTo.Load(); ns > 0 {
+		return time.Unix(0, ns).UTC()
+	}
+	return time.Time{}
+}
+
+// ReviveBalanceCooldown lifts a 402 park when a credits/budget refresh shows a
+// balance again (or unlimited quota on a custom channel, or positive Vibe/API
+// budget on Mistral). Nothing else is cleared.
 func (a *Account) ReviveBalanceCooldown() bool {
 	if a.balanceTo.Load() == 0 {
 		return false
 	}
-	cr := a.Record().Credits
-	unlimited, _ := cr["unlimited"].(bool)
-	remain, ok := toNumber(cr["remain"])
-	if !unlimited && (!ok || remain <= 0) {
-		return false
+	rec := a.Record()
+	if realm.IsMistral(rec.Realm) {
+		if !mistral.HasAnyBudget(rec) {
+			return false
+		}
+	} else {
+		cr := rec.Credits
+		unlimited, _ := cr["unlimited"].(bool)
+		remain, ok := toNumber(cr["remain"])
+		if !unlimited && (!ok || remain <= 0) {
+			return false
+		}
 	}
 	a.balanceTo.Store(0)
 	a.mu.Lock()

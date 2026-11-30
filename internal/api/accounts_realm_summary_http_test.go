@@ -76,10 +76,10 @@ func TestSummaryEndpointCarriesEveryChannel(t *testing.T) {
 		t.Fatal("codearts must reach the panel as balance_known=false")
 	}
 	ms := body.Realms[4]
-	if ms.Unit != "USD 额度" || ms.Remain != 240 {
-		t.Fatalf("mistral row = %+v, want unit USD 额度 and 240 left", ms)
+	if ms.Unit != "USD 额度" || ms.Remain != 270 {
+		t.Fatalf("mistral row = %+v, want unit USD 额度 and 270 left (240 vibe + 30 direct)", ms)
 	}
-	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 2 || ms.Mistral.Scopes[0].LeftUSD != 240 || ms.Mistral.Scopes[1].LeftUSD != 0 {
+	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 2 || ms.Mistral.Scopes[0].LeftUSD != 240 || ms.Mistral.Scopes[1].LeftUSD != 30 {
 		t.Fatalf("mistral detail = %+v", ms.Mistral)
 	}
 }

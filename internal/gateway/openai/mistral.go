@@ -44,19 +44,37 @@ func (h *Handler) classifyMistral(q *request, acc *pool.Account, status int, bod
 		return result{kind: retry, status: status, body: body}, true
 
 	case mistral.ClassQuota:
-		// 402 is the only exact budget signal an API key gets, and the budget
-		// is the key's own monthly allowance. Spending one allowance must not
-		// park the account: the same key may still have room on the other
-		// budget, so the pool switches to it first and only cools the channel
-		// when both are spent.
-		spent := pool.MistralScope(observedOrCurrent(acc, observed))
+		// 402 is a monthly allowance exhaustion signal, NOT a dead key (401/403).
+		// Never write rejectedReason here: one key owns both Vibe ($300) and
+		// Studio ($30), so we first try failing over this same key to its other
+		// wallet (retrySame), then fall through to other keys/scopes, and only
+		// cool this key until next month's UTC reset when both wallets are spent.
+		spent := detectExhaustedMistralScope(verdict, body, pool.MistralScope(observedOrCurrent(acc, observed)))
+		if q.mistralKeySpent == nil {
+			q.mistralKeySpent = map[string]map[string]bool{}
+		}
+		if q.mistralKeySpent[acc.UID] == nil {
+			q.mistralKeySpent[acc.UID] = map[string]bool{}
+		}
+		q.mistralKeySpent[acc.UID][spent] = true
+
+		_ = pool.SaveMistralUpdate(h.Pool, acc, observed, h.Persist, func(r *accounts.Record) *accounts.Record {
+			return mistral.MarkWalletExhausted(r, spent, now)
+		})
+
+		if nextScope, ok := h.trySwitchSameKeyBudget(q, acc, observed, spent, now); ok {
+			h.logger().Warn("mistral key wallet exhausted; switching same key to other wallet",
+				"account", short(acc.UID), "spent", spent, "next", nextScope)
+			return result{kind: retrySame, status: status, body: body}, true
+		}
+
 		if h.switchMistralScope(q, acc, spent, now) {
 			q.demote(h, acc)
 			h.logger().Warn("mistral budget spent; falling through to the other budget",
 				"account", short(acc.UID), "spent", spent, "next", pool.MistralOtherScope(spent))
 			return result{kind: retry, status: status, body: body}, true
 		}
-		h.markMistralKeyDead(acc, observed, "额度耗尽: "+truncate(verdict.Message, 160), now)
+
 		until := acc.NoteBalanceCooledUntil("mistral 额度全部耗尽: "+truncate(verdict.Message, 120),
 			pool.MistralNextRefresh(now), now)
 		q.demote(h, acc)
@@ -218,6 +236,66 @@ func observedOrCurrent(acc *pool.Account, observed *accounts.Record) *accounts.R
 		return acc.Record()
 	}
 	return nil
+}
+
+// detectExhaustedMistralScope identifies which of Mistral's two wallets (vibe
+// or studio/api) returned HTTP 402, falling back to the attempt's active scope.
+func detectExhaustedMistralScope(verdict mistral.Verdict, body []byte, fallback string) string {
+	haystack := strings.ToLower(verdict.Message + " " + string(body))
+	switch {
+	case strings.Contains(haystack, "billing_vibe_budget_exhausted"),
+		strings.Contains(haystack, "vibe_budget"),
+		strings.Contains(haystack, "vibe budget"):
+		return mistral.ScopeVibe
+	case strings.Contains(haystack, "billing_api_budget_exhausted"),
+		strings.Contains(haystack, "api_budget"),
+		strings.Contains(haystack, "api budget"):
+		return mistral.ScopeStudio
+	}
+	if s := mistral.ScopeName(fallback); s != "" {
+		return s
+	}
+	return mistral.ScopeVibe
+}
+
+// trySwitchSameKeyBudget fails one Mistral key over from its exhausted wallet
+// (vibe <-> studio) to its surviving wallet on the same key when auto-switch is
+// enabled and the caller did not pin the exhausted scope.
+func (h *Handler) trySwitchSameKeyBudget(q *request, acc *pool.Account, observed *accounts.Record, spent string, now time.Time) (string, bool) {
+	if acc == nil || q == nil {
+		return "", false
+	}
+	if h.Pool != nil && !h.Pool.MistralAutoSwitchEnabled() {
+		return "", false
+	}
+	other := pool.MistralOtherScope(spent)
+	if other == "" {
+		return "", false
+	}
+	if q.mistralKeySpent[acc.UID][other] {
+		return "", false
+	}
+	// Honor an explicit caller/API-key scope pin that forbids the other wallet.
+	if pinned := h.mistralScopeFor(q); pinned != "" && pinned != other {
+		return "", false
+	}
+	cur := acc.Record()
+	vibe, api := mistral.DualWalletState(cur)
+	otherWallet := api
+	if other == mistral.ScopeVibe {
+		otherWallet = vibe
+	}
+	if !otherWallet.Payg && otherWallet.LeftUSD <= 0 {
+		return "", false
+	}
+	if err := pool.SaveMistralUpdate(h.Pool, acc, observed, h.Persist, func(r *accounts.Record) *accounts.Record {
+		return mistral.SwitchScope(r, other)
+	}); err != nil {
+		h.logger().Warn("mistral same-key scope switch not persisted", "account", short(acc.UID), "next", other, "err", err)
+		return "", false
+	}
+	acc.ReviveBalanceCooldown()
+	return other, true
 }
 
 // mistralModels builds /v1/models for the channel from what the pool's keys

@@ -211,23 +211,65 @@ export function AccountsPage() {
       render: (_: unknown, a: Account) => <span className="mono">{tokens(a.today.tokens)}</span>,
     },
     {
-      // Credits for WorkBuddy/CodeArts, the monthly USD allowance for mistral.
+      // Credits for WorkBuddy/CodeArts, dual monthly USD allowances for mistral.
       title: '积分 / 额度',
-      width: 140,
+      width: 204,
       align: 'right',
       render: (_: unknown, a: Account) => {
-        // A mistral key spends a monthly USD allowance, not credits.
+        // Every mistral key holds both Vibe ($300) and Direct API ($30) wallets.
         if (a.realm === 'mistral') {
           const m = a.mistral
           if (!m) return <Typography.Text type="secondary">—</Typography.Text>
+          const vibe = m.vibe ?? {
+            face_usd: m.vibe_official?.initial_budget ?? 300,
+            spent_usd: m.vibe_official?.used_usd ?? (m.scope === 'vibe' ? m.spent_usd : 0),
+            left_usd: m.vibe_official?.remaining_usd ?? (m.scope === 'vibe' ? m.left_usd : 300),
+            used_pct: m.vibe_official?.usage_percentage ?? (m.scope === 'vibe' ? m.used_pct : 0),
+            exhausted: (m.vibe_official?.remaining_usd ?? (m.scope === 'vibe' ? m.left_usd : 300)) <= 0,
+          }
+          const api = m.api ?? {
+            face_usd: m.api_official?.initial_budget ?? 30,
+            spent_usd: m.api_official?.used_usd ?? (m.scope === 'studio' ? m.spent_usd : 0),
+            left_usd: m.api_official?.remaining_usd ?? (m.scope === 'studio' ? m.left_usd : 30),
+            used_pct: m.api_official?.usage_percentage ?? (m.scope === 'studio' ? m.used_pct : 0),
+            exhausted: (m.api_official?.remaining_usd ?? (m.scope === 'studio' ? m.left_usd : 30)) <= 0,
+          }
+          const bars = [
+            { key: 'vibe', label: 'Vibe', active: m.scope !== 'studio', w: vibe, color: '#1677ff' },
+            { key: 'studio', label: '直连', active: m.scope === 'studio', w: api, color: '#10b981' },
+          ]
           return (
-            <span className="mono" title={`${m.scope_label} · 已用 ${usd(m.spent_usd)} / ${usd(m.face_usd)}`}>
-              <span className={m.exhausted ? 'acct-warn' : undefined}>{usd(m.left_usd)}</span>
-              <span className="dim" style={{ fontSize: 11 }}>
-                {' '}
-                / {usd(m.face_usd, 0)}
-              </span>
-            </span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, textAlign: 'left' }}>
+              {bars.map(({ key, label, active, w, color }) => {
+                const remainPct = w.face_usd > 0 ? Math.max(0, Math.min(100, Math.round((w.left_usd / w.face_usd) * 100))) : 0
+                const empty = !!w.exhausted || (!w.payg_enabled && w.left_usd <= 0)
+                const stroke = empty ? '#ef4444' : remainPct <= 20 ? '#f59e0b' : color
+                return (
+                  <div
+                    key={key}
+                    title={`${label}${active ? '（当前生效）' : ''} · 剩 ${usd(w.left_usd)} / ${usd(w.face_usd, 0)} · 已用 ${usd(w.spent_usd)} (${w.used_pct.toFixed(1)}%)`}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, lineHeight: '14px' }}>
+                      <span style={{ fontWeight: active ? 600 : 400, color: active ? 'var(--ant-color-text)' : 'var(--ant-color-text-secondary)' }}>
+                        {active && <span style={{ display: 'inline-block', width: 5, height: 5, borderRadius: '50%', background: stroke, marginRight: 4, verticalAlign: 'middle' }} />}
+                        {label}
+                      </span>
+                      <span className="mono">
+                        <span className={empty ? 'acct-warn' : undefined}>{usd(w.left_usd)}</span>
+                        <span className="dim"> / {usd(w.face_usd, 0)}</span>
+                      </span>
+                    </div>
+                    <Progress
+                      percent={remainPct}
+                      size={['100%', 4]}
+                      showInfo={false}
+                      strokeColor={stroke}
+                      style={{ marginBottom: 0, lineHeight: '6px' }}
+                    />
+                  </div>
+                )
+              })}
+            </div>
           )
         }
         // A custom channel reports USD balance (sub2api / newapi / auto-detected).
@@ -671,17 +713,19 @@ function RealmBoard({
                   {dualScopes.map((s) => {
                     const empty = s.keys === 0
                     const exhausted = !empty && s.left_usd <= 0
-                    // Both bars are live: the gateway stamps the metadata block
-                    // the official client sends, so a Vibe-keyed request draws
-                    // from the Vibe allowance (verified 2026-11-30 end to end).
-                    const idle = false
+                    const remainPct = s.face_usd > 0 ? Math.max(0, Math.min(100, Math.round((s.left_usd / s.face_usd) * 100))) : 0
+                    const usedPct = s.face_usd > 0 ? Math.min(100, (s.spent_usd / s.face_usd) * 100) : 0
+                    const stroke = exhausted ? '#ef4444' : remainPct <= 20 ? '#f59e0b' : s.scope === 'vibe' ? '#1677ff' : '#10b981'
                     return (
-                      <div key={s.scope} style={{ marginBottom: 4, opacity: idle ? 0.55 : 1 }}>
+                      <div
+                        key={s.scope}
+                        style={{ marginBottom: 4 }}
+                        title={empty ? undefined : `剩余 ${usd(s.left_usd)} / 总额 ${usd(s.face_usd, 0)} · 已用 ${usd(s.spent_usd)} (${usedPct.toFixed(1)}%)`}
+                      >
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
                           <span>
                             {mistralScopeLabel[s.scope] ?? s.label}
                             <span className="dim"> {s.ready}/{s.keys}</span>
-                            {idle && <span className="dim"> · 已不计费</span>}
                           </span>
                           <span className="mono">
                             {empty ? (
@@ -695,9 +739,9 @@ function RealmBoard({
                           </span>
                         </div>
                         <Progress
-                          percent={s.face_usd > 0 ? Math.min(100, Math.round((s.spent_usd / s.face_usd) * 100)) : 0}
+                          percent={empty ? 0 : remainPct}
                           size="small"
-                          status={exhausted ? 'exception' : 'normal'}
+                          strokeColor={stroke}
                           showInfo={false}
                         />
                       </div>

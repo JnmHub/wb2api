@@ -67,10 +67,30 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 			out["api_official"] = a
 		}
 	}
+	vibeWallet, apiWallet := mistral.DualWalletState(rec)
+	out["vibe"] = map[string]any{
+		"face_usd":     round2(vibeWallet.FaceUSD),
+		"spent_usd":    round2(vibeWallet.SpentUSD),
+		"left_usd":     round2(vibeWallet.LeftUSD),
+		"used_pct":     round2(vibeWallet.UsedPct),
+		"payg_enabled": vibeWallet.Payg,
+		"official":     vibeWallet.Official,
+		"exhausted":    !vibeWallet.Payg && vibeWallet.LeftUSD <= 0,
+	}
+	out["api"] = map[string]any{
+		"face_usd":     round2(apiWallet.FaceUSD),
+		"spent_usd":    round2(apiWallet.SpentUSD),
+		"left_usd":     round2(apiWallet.LeftUSD),
+		"used_pct":     round2(apiWallet.UsedPct),
+		"payg_enabled": apiWallet.Payg,
+		"official":     apiWallet.Official,
+		"exhausted":    !apiWallet.Payg && apiWallet.LeftUSD <= 0,
+	}
+	out["total_face_usd"] = round2(vibeWallet.FaceUSD + apiWallet.FaceUSD)
+	out["total_left_usd"] = round2(vibeWallet.LeftUSD + apiWallet.LeftUSD)
 	// Both allowances are spendable, and which one a call draws from depends on
-	// the request body's metadata block (mistral.StampMetadata stamps it on
-	// every outbound call). The panel therefore shows two live budgets and says
-	// so, instead of marking one of them dead.
+	// the request body's metadata block (mistral.StampMetadata stamps it when
+	// routing to Vibe). The panel therefore shows both live budgets per key.
 	out["vibe_billable"] = true
 	out["billing_route"] = "metadata"
 	return out

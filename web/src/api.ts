@@ -154,6 +154,16 @@ export interface MistralOfficialBudgetDetail {
   payg_enabled?: boolean
 }
 
+export interface MistralWalletBrief {
+  face_usd: number
+  spent_usd: number
+  left_usd: number
+  used_pct: number
+  payg_enabled?: boolean
+  official?: boolean
+  exhausted?: boolean
+}
+
 export interface MistralBudget {
   scope: string
   scope_label: string
@@ -173,6 +183,10 @@ export interface MistralBudget {
   billing_probed_at?: number
   vibe_official?: MistralOfficialBudgetDetail
   api_official?: MistralOfficialBudgetDetail
+  vibe?: MistralWalletBrief
+  api?: MistralWalletBrief
+  total_face_usd?: number
+  total_left_usd?: number
   /**
    * Always true in the current build: both allowances are spendable, and which
    * one a call draws from is decided by the outbound body's metadata block

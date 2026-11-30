@@ -104,3 +104,16 @@ func TestMistralAutoSwitchDefaultsOn(t *testing.T) {
 		t.Fatal("a nil pool reports the default (on), never a nil dereference")
 	}
 }
+
+func TestMistralKeyUsableIgnoresSpentQuotaCooldown(t *testing.T) {
+	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	rec := mistral.AdoptKey(&accounts.Record{UID: "ms-cool", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_cool_test_key_1234567", mistral.ScopeVibe, 300)
+	rec = mistral.WithUsage(rec, mistral.UsageRecord{SpentUSD: 5.78, Requests: 4, LastUsed: now})
+	p := New([]*accounts.Record{rec})
+	acc := p.Get("ms-cool")
+	acc.NoteBalanceCooledUntil("mistral 额度全部耗尽", MistralNextRefresh(now), now)
+	if !MistralKeyUsable(acc.Record()) {
+		t.Fatal("key with RemainingUSD > 0 and no rejectedReason must still report MistralKeyUsable=true while balance-cooled")
+	}
+}

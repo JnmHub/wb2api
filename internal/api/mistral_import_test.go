@@ -152,3 +152,41 @@ func TestAccountViewReportsTheMistralBudget(t *testing.T) {
 		t.Fatalf("keys = %v, want 1", sum["keys"])
 	}
 }
+
+func TestMistralRealmSummaryAggregatesBothWalletsAcrossKeys(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	k1 := mistral.AdoptKey(&accounts.Record{UID: "ms-1", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_summary_key_1_abcdef", mistral.ScopeVibe, 300)
+	k1 = mistral.ApplyBudgetSnapshot(k1, &mistral.BudgetSnapshot{
+		Vibe: &mistral.BudgetDetail{InitialBudget: 300, UsedUSD: 5.86, RemainingUSD: 294.14, UsagePercentage: 1.95},
+		API:  &mistral.BudgetDetail{InitialBudget: 30, UsedUSD: 11.07, RemainingUSD: 18.93, UsagePercentage: 36.90},
+	}, now)
+	k2 := mistral.AdoptKey(&accounts.Record{UID: "ms-2", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_summary_key_2_abcdef", mistral.ScopeVibe, 300)
+	k3 := mistral.AdoptKey(&accounts.Record{UID: "ms-3", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_summary_key_3_abcdef", mistral.ScopeVibe, 300)
+
+	p := pool.New([]*accounts.Record{k1, k2, k3})
+	a := &Accounts{Pool: p, Today: &Today{}, Now: func() time.Time { return now }}
+	rows := a.buildRealmRows(now, map[string]int{})
+	if len(rows) != 1 || rows[0].Mistral == nil {
+		t.Fatalf("expected 1 mistral realm row, got %+v", rows)
+	}
+	r := rows[0]
+	// Total remain: (294.14+300+300) + (18.93+30+30) = 894.14 + 78.93 = 973.07
+	if r.Remain != 973.07 {
+		t.Fatalf("Remain = %v, want 973.07", r.Remain)
+	}
+	byScope := map[string]MistralScopeRow{}
+	for _, s := range r.Mistral.Scopes {
+		byScope[s.Scope] = s
+	}
+	vibe := byScope[mistral.ScopeVibe]
+	if vibe.Keys != 3 || vibe.FaceUSD != 900 || vibe.LeftUSD != 894.14 || vibe.SpentUSD != 5.86 {
+		t.Fatalf("vibe summary = %+v, want keys=3 face=900 left=894.14 spent=5.86", vibe)
+	}
+	studio := byScope[mistral.ScopeStudio]
+	if studio.Keys != 3 || studio.FaceUSD != 90 || studio.LeftUSD != 78.93 || studio.SpentUSD != 11.07 {
+		t.Fatalf("studio summary = %+v, want keys=3 face=90 left=78.93 spent=11.07", studio)
+	}
+}

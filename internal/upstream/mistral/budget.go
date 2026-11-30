@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
 )
 
@@ -327,4 +328,242 @@ func SyncScopeFromOfficial(fields map[string]any, scope string) bool {
 
 func round4(v float64) float64 {
 	return math.Round(v*10000) / 10000
+}
+
+// WalletSummary is one key's effective state for one of Mistral's two monthly
+// wallets (vibe or studio/api), combining official /v1/billing/budget data when
+// present with local accounting / defaults when not yet probed.
+type WalletSummary struct {
+	FaceUSD  float64
+	SpentUSD float64
+	LeftUSD  float64
+	UsedPct  float64
+	Payg     bool
+	Official bool
+}
+
+// DualWalletState returns both monthly wallets (vibe $300 and api/studio $30)
+// carried by a single Mistral key. Every Mistral key holds both allowances;
+// official /v1/billing/budget snapshots are used when available, with local
+// active-scope spend folded in when it exceeds the last official reading.
+func DualWalletState(rec *accounts.Record) (vibe WalletSummary, api WalletSummary) {
+	vibe = WalletSummary{FaceUSD: DefaultFaceVibe, LeftUSD: DefaultFaceVibe}
+	api = WalletSummary{FaceUSD: DefaultFaceStudio, LeftUSD: DefaultFaceStudio}
+	if rec == nil {
+		return vibe, api
+	}
+	fields := MistralFields(rec)
+	activeScope := ScopeOfRecord(rec)
+	usage := ReadUsage(rec)
+	topPayg, _ := fields["paygEnabled"].(bool)
+
+	readOfficial := func(sub map[string]any, fallbackFace float64) (WalletSummary, bool) {
+		if len(sub) == 0 {
+			return WalletSummary{}, false
+		}
+		face := fallbackFace
+		if v, ok := floatValue(sub["initial_budget"]); ok && v > 0 {
+			face = v
+		}
+		used, hasUsed := floatValue(sub["used_usd"])
+		rem, hasRem := floatValue(sub["remaining_usd"])
+		pct, hasPct := floatValue(sub["usage_percentage"])
+		if !hasUsed && hasPct && face > 0 {
+			used = round4(face * pct / 100.0)
+		}
+		if !hasRem {
+			if face > 0 {
+				rem = math.Max(0, face-used)
+			}
+		}
+		if !hasPct && face > 0 {
+			pct = math.Min(100, used/face*100)
+		}
+		payg := false
+		if b, ok := sub["payg_enabled"].(bool); ok {
+			payg = b
+		}
+		return WalletSummary{
+			FaceUSD:  round4(face),
+			SpentUSD: round4(math.Max(0, used)),
+			LeftUSD:  round4(math.Max(0, rem)),
+			UsedPct:  math.Round(math.Max(0, math.Min(100, pct))*100) / 100,
+			Payg:     payg,
+			Official: true,
+		}, true
+	}
+
+	var hasOfficialVibe, hasOfficialAPI bool
+	if official, ok := fields["officialBudget"].(map[string]any); ok {
+		if sub, ok := official["vibe"].(map[string]any); ok {
+			if w, ok := readOfficial(sub, DefaultFaceVibe); ok {
+				vibe, hasOfficialVibe = w, true
+			}
+		}
+		if sub, ok := official["api"].(map[string]any); ok {
+			if w, ok := readOfficial(sub, DefaultFaceStudio); ok {
+				api, hasOfficialAPI = w, true
+			}
+		}
+	}
+
+	applyLocal := func(w *WalletSummary, hasOfficial bool) {
+		if !hasOfficial {
+			face := FaceUSDOf(rec)
+			if face > 0 {
+				w.FaceUSD = round4(face)
+			}
+			spent := math.Max(0, usage.SpentUSD)
+			left := math.Max(0, w.FaceUSD-spent)
+			if rawCredit, ok := floatValue(fields["creditUsd"]); ok && rawCredit >= 0 {
+				left = rawCredit
+				if w.FaceUSD > 0 && w.FaceUSD >= left {
+					spent = w.FaceUSD - left
+				}
+			}
+			w.SpentUSD = round4(spent)
+			w.LeftUSD = round4(left)
+			if w.FaceUSD > 0 {
+				w.UsedPct = math.Round(math.Min(100, w.SpentUSD/w.FaceUSD*100)*100) / 100
+			}
+			w.Payg = topPayg
+			return
+		}
+		// Fold incremental local usage accrued after the last official probe.
+		if usage.SpentUSD > w.SpentUSD+0.0001 && w.FaceUSD > 0 {
+			w.SpentUSD = round4(math.Min(w.FaceUSD, usage.SpentUSD))
+			w.LeftUSD = round4(math.Max(0, w.FaceUSD-w.SpentUSD))
+			w.UsedPct = math.Round(math.Min(100, w.SpentUSD/w.FaceUSD*100)*100) / 100
+		}
+	}
+
+	if activeScope == ScopeStudio {
+		applyLocal(&api, hasOfficialAPI)
+	} else {
+		applyLocal(&vibe, hasOfficialVibe)
+	}
+	return vibe, api
+}
+
+// HasAnyBudget reports whether either of the key's two monthly wallets still
+// has positive remaining balance or PAYG enabled.
+func HasAnyBudget(rec *accounts.Record) bool {
+	if rec == nil {
+		return false
+	}
+	vibe, api := DualWalletState(rec)
+	return vibe.Payg || vibe.LeftUSD > 0 || api.Payg || api.LeftUSD > 0
+}
+
+// MarkWalletExhausted records that one wallet (vibe or studio) returned HTTP
+// 402 exhausted, zeroing only that wallet while preserving the other wallet.
+func MarkWalletExhausted(rec *accounts.Record, spentScope string, now time.Time) *accounts.Record {
+	if rec == nil {
+		return nil
+	}
+	spent := ScopeName(spentScope)
+	if spent == "" {
+		spent = ScopeOfRecord(rec)
+	}
+	vibe, api := DualWalletState(rec)
+	return WithMistralFields(rec, func(fields map[string]any) {
+		official := map[string]any{}
+		if existing, ok := fields["officialBudget"].(map[string]any); ok {
+			for k, v := range existing {
+				official[k] = v
+			}
+		}
+		if official["source"] == nil {
+			official["source"] = "local_402"
+		}
+		if _, hasVibe := official["vibe"]; !hasVibe {
+			official["vibe"] = map[string]any{
+				"initial_budget":   vibe.FaceUSD,
+				"used_usd":         vibe.SpentUSD,
+				"remaining_usd":    vibe.LeftUSD,
+				"usage_percentage": vibe.UsedPct,
+				"currency":         "USD",
+			}
+		}
+		if _, hasAPI := official["api"]; !hasAPI {
+			official["api"] = map[string]any{
+				"initial_budget":   api.FaceUSD,
+				"used_usd":         api.SpentUSD,
+				"remaining_usd":    api.LeftUSD,
+				"usage_percentage": api.UsedPct,
+				"currency":         "USD",
+			}
+		}
+		key := "api"
+		face := api.FaceUSD
+		if spent == ScopeVibe {
+			key = "vibe"
+			face = vibe.FaceUSD
+		}
+		if face <= 0 {
+			face = FaceFor(spent)
+		}
+		sub := map[string]any{}
+		if existing, ok := official[key].(map[string]any); ok {
+			for k, v := range existing {
+				sub[k] = v
+			}
+		}
+		sub["initial_budget"] = face
+		sub["used_usd"] = face
+		sub["remaining_usd"] = 0.0
+		sub["usage_percentage"] = 100.0
+		sub["payg_enabled"] = false
+		official[key] = sub
+		fields["officialBudget"] = official
+
+		if ScopeOfRecord(rec) == spent {
+			fields["faceUsd"] = face
+			fields["usedUsd"] = face
+			fields["creditUsd"] = 0.0
+			fields["usageMonth"] = now.UTC().Format("2006-01")
+		}
+	})
+}
+
+// SwitchScope changes a Mistral record's active billing scope (vibe <-> studio)
+// and synchronizes top-level faceUsd/usedUsd/creditUsd from cached official
+// budget data (or scope defaults when not yet probed).
+func SwitchScope(rec *accounts.Record, nextScope string) *accounts.Record {
+	if rec == nil {
+		return nil
+	}
+	next := ScopeName(nextScope)
+	if next == "" {
+		return rec
+	}
+	return WithMistralFields(rec, func(fields map[string]any) {
+		fields["scope"] = next
+		delete(fields, "kind")
+		if !SyncScopeFromOfficial(fields, next) {
+			face := FaceFor(next)
+			fields["faceUsd"] = face
+			fields["usedUsd"] = 0.0
+			fields["creditUsd"] = face
+			delete(fields, "paygEnabled")
+		}
+	})
+}
+
+// HealQuotaRejection clears stale rejectedReason values written by older
+// versions on HTTP 402 ("额度耗尽..."). True auth rejections (401/403 or manual
+// blocks) are left untouched.
+func HealQuotaRejection(rec *accounts.Record, now time.Time) (*accounts.Record, bool) {
+	if rec == nil || !realm.IsMistral(rec.Realm) {
+		return rec, false
+	}
+	reason := strings.TrimSpace(RejectedReason(rec))
+	if !strings.HasPrefix(reason, "额度耗尽") {
+		return rec, false
+	}
+	healed := WithRejection(rec, "", now)
+	healed = WithMistralFields(healed, func(fields map[string]any) {
+		fields["billingNote"] = "quota_recovered"
+	})
+	return healed, true
 }

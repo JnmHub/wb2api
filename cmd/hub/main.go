@@ -345,6 +345,7 @@ func main() {
 	}
 	p := pool.New(recs)
 	accountPool = p
+	mistralsync.HealQuotaRejections(p, persist, log, time.Now())
 	p.SetTopK(*topK)
 	p.SetInflightResolver(func(rec *accounts.Record) int {
 		return st.EffectiveAccountInflight(rec, *perAccount)

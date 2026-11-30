@@ -365,7 +365,10 @@ type request struct {
 	// mistralSpent remembers which budgets this request already found empty, so
 	// a 402 switches to the other allowance once instead of bouncing between
 	// the two (see switchMistralScope).
-	mistralSpent        map[string]bool
+	mistralSpent map[string]bool
+	// mistralKeySpent tracks per-key spent budgets within one request so a
+	// single key can fail over vibe <-> studio once without looping.
+	mistralKeySpent map[string]map[string]bool
 	stream              bool
 	keyID               string
 	realm               string

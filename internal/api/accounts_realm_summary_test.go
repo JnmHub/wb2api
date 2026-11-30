@@ -61,8 +61,10 @@ func TestRealmRowsCoverEveryChannelInItsOwnUnit(t *testing.T) {
 	if !ms.BalanceKnown || ms.Unit != "USD 额度" {
 		t.Fatalf("mistral row = %+v", ms)
 	}
-	if ms.Remain != 150 {
-		t.Fatalf("mistral remain = %v, want 150 (300-150 vibe + 0 direct)", ms.Remain)
+	// Each Mistral key carries BOTH Vibe ($300) and Direct API ($30):
+	// msVibe: vibe=$150 + api=$30; msStudio: vibe=$300 + api=$0 => total $480.
+	if ms.Remain != 480 {
+		t.Fatalf("mistral remain = %v, want 480 (vibe 150+300 + direct 30+0)", ms.Remain)
 	}
 	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 2 {
 		t.Fatalf("mistral detail missing: %+v", ms.Mistral)
@@ -70,17 +72,17 @@ func TestRealmRowsCoverEveryChannelInItsOwnUnit(t *testing.T) {
 	for _, s := range ms.Mistral.Scopes {
 		switch s.Scope {
 		case mistral.ScopeVibe:
-			if s.LeftUSD != 150 || s.Exhausted != 0 {
+			if s.Keys != 2 || s.FaceUSD != 600 || s.LeftUSD != 450 || s.Exhausted != 0 {
 				t.Fatalf("vibe scope = %+v", s)
 			}
 		case mistral.ScopeStudio:
-			if s.LeftUSD != 0 || s.Exhausted != 1 {
+			if s.Keys != 2 || s.FaceUSD != 60 || s.LeftUSD != 30 || s.Exhausted != 1 {
 				t.Fatalf("direct scope = %+v", s)
 			}
 		}
 	}
-	if ms.Zero != 1 {
-		t.Fatalf("mistral zero = %d, want 1 (the spent direct key)", ms.Zero)
+	if ms.Zero != 0 {
+		t.Fatalf("mistral zero = %d, want 0 (neither key exhausted both wallets)", ms.Zero)
 	}
 }
 
@@ -137,14 +139,14 @@ func TestMistralRealmRowAlwaysHasTwoScopesAndSetScopeUpdatesFaceUSD(t *testing.T
 		t.Fatalf("persisted faceUsd = %#v, want 300.0", raw)
 	}
 
-	// Summary row must always emit BOTH vibe and studio scopes even when only vibe has keys.
+	// Summary row aggregates BOTH Vibe ($300) and Direct API ($30) wallets for the key.
 	rows := a.buildRealmRows(now, nil)
 	if len(rows) != 1 || rows[0].Mistral == nil {
 		t.Fatalf("unexpected rows: %+v", rows)
 	}
 	ms := rows[0]
-	if ms.Remain != 300 {
-		t.Fatalf("remain = %v, want 300", ms.Remain)
+	if ms.Remain != 330 {
+		t.Fatalf("remain = %v, want 330 ($300 vibe + $30 studio)", ms.Remain)
 	}
 	if len(ms.Mistral.Scopes) != 2 {
 		t.Fatalf("scopes len = %d, want 2: %+v", len(ms.Mistral.Scopes), ms.Mistral.Scopes)
@@ -152,8 +154,8 @@ func TestMistralRealmRowAlwaysHasTwoScopesAndSetScopeUpdatesFaceUSD(t *testing.T
 	if ms.Mistral.Scopes[0].Scope != mistral.ScopeVibe || ms.Mistral.Scopes[0].Keys != 1 || ms.Mistral.Scopes[0].LeftUSD != 300 {
 		t.Fatalf("first scope = %+v, want vibe with $300", ms.Mistral.Scopes[0])
 	}
-	if ms.Mistral.Scopes[1].Scope != mistral.ScopeStudio || ms.Mistral.Scopes[1].Keys != 0 || ms.Mistral.Scopes[1].LeftUSD != 0 {
-		t.Fatalf("second scope = %+v, want empty studio", ms.Mistral.Scopes[1])
+	if ms.Mistral.Scopes[1].Scope != mistral.ScopeStudio || ms.Mistral.Scopes[1].Keys != 1 || ms.Mistral.Scopes[1].LeftUSD != 30 {
+		t.Fatalf("second scope = %+v, want studio with $30", ms.Mistral.Scopes[1])
 	}
 	if ms.Mistral.Preferred != mistral.ScopeVibe || ms.Mistral.AllExhausted {
 		t.Fatalf("preferred=%q exhausted=%v", ms.Mistral.Preferred, ms.Mistral.AllExhausted)

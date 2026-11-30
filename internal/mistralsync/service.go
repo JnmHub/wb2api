@@ -148,19 +148,36 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 		apply := func(r *accounts.Record) {
 			if plan.Budget != nil {
 				*r = *mistral.ApplyBudgetSnapshot(r, plan.Budget, now)
-				return
+				// Keep the active scope pointed at a live wallet: prefer Vibe
+				// whenever it has refilled (e.g. start of a new month), or fall
+				// over to Studio when Vibe is empty and API still has headroom.
+				curScope := mistral.ScopeOfRecord(r)
+				vibe, api := mistral.DualWalletState(r)
+				vibeOK := vibe.Payg || vibe.LeftUSD > 0
+				apiOK := api.Payg || api.LeftUSD > 0
+				if curScope == mistral.ScopeStudio && vibeOK {
+					*r = *mistral.SwitchScope(r, mistral.ScopeVibe)
+				} else if curScope == mistral.ScopeVibe && !vibeOK && apiOK {
+					*r = *mistral.SwitchScope(r, mistral.ScopeStudio)
+				}
+			} else {
+				*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
+					if plan.Name != "" {
+						fields["plan"] = plan.Name
+					}
+					if plan.HasCredit {
+						fields["creditUsd"] = plan.CreditUSD
+					} else {
+						delete(fields, "creditUsd")
+					}
+					fields["billingProbedAt"] = now.Unix()
+				})
 			}
-			*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
-				if plan.Name != "" {
-					fields["plan"] = plan.Name
-				}
-				if plan.HasCredit {
-					fields["creditUsd"] = plan.CreditUSD
-				} else {
-					delete(fields, "creditUsd")
-				}
-				fields["billingProbedAt"] = now.Unix()
-			})
+			// A successful read proves the key is alive: clear any stale
+			// rejection (mirrors Discover).
+			if mistral.RejectedReason(r) != "" {
+				*r = *mistral.WithRejection(r, "", now)
+			}
 		}
 		var updated *accounts.Record
 		if s.Pool != nil {
@@ -173,7 +190,7 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 		if updated != nil && s.Persist != nil {
 			_ = s.Persist(updated)
 		}
-		if (plan.HasCredit && plan.CreditUSD > 0) || plan.PaygEnabled {
+		if (updated != nil && mistral.HasAnyBudget(updated)) || (plan.HasCredit && plan.CreditUSD > 0) || plan.PaygEnabled {
 			acc.ReviveBalanceCooldown()
 		}
 	}
@@ -181,6 +198,8 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 }
 
 // BalanceDue reports whether one key's official budget snapshot is stale.
+// Read-only budget probes still run for rejected keys so a recovered or
+// topped-up key can self-heal without manual intervention.
 func (s *Service) BalanceDue(acc *pool.Account, now time.Time) bool {
 	if acc == nil {
 		return false
@@ -189,7 +208,7 @@ func (s *Service) BalanceDue(acc *pool.Account, now time.Time) bool {
 	if !realm.IsMistral(rec.Realm) || !rec.IsEnabled() {
 		return false
 	}
-	if mistral.CredentialOf(rec).Key == "" || mistral.RejectedReason(rec) != "" {
+	if mistral.CredentialOf(rec).Key == "" {
 		return false
 	}
 	fields := mistral.MistralFields(rec)

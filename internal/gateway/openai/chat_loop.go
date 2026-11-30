@@ -1027,9 +1027,15 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		// block is billed from the $30 Studio allowance (and answers 402 once
 		// that is spent, even with the $300 Vibe allowance untouched), while the
 		// same call with the official client's metadata block draws from Vibe.
-		// Stamping it here lets one key serve from whichever allowance still has
-		// room, exactly like the official vibe-acp client.
-		payload = mistral.StampMetadata(payload, q.sessionKey, q.turnID)
+		// Route according to the active scope on a clone so switching scopes on
+		// retry never leaves stale metadata on q.payload.
+		activeScope := pool.MistralScope(rec)
+		if s := mistral.ScopeName(q.mistralScope); s != "" {
+			activeScope = s
+		}
+		if activeScope != mistral.ScopeStudio {
+			payload = mistral.StampMetadata(payload.Clone(), q.sessionKey, q.turnID)
+		}
 		body, removedPromptTokens, err := mistral.PrepareBody(payload, wireModel, limit)
 		if err != nil {
 			return outbound{err: err}

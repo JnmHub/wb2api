@@ -116,26 +116,23 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 		row.TodayUsed += d.Credit
 		switch {
 		case realm.IsMistral(rec.Realm):
-			// The mistral budget is a USD allowance, not a credit balance: the
-			// number below is the sum of what is left of every key's own
-			// allowance, and the detail carries the per-scope split.
-			budget := mistralBudgetView(rec, now)
-			if budget == nil {
-				break
-			}
-			left, _ := budget["left_usd"].(float64)
-			face, _ := budget["face_usd"].(float64)
-			spent, _ := budget["spent_usd"].(float64)
+			// Every Mistral key holds BOTH monthly wallets: Vibe ($300) and
+			// Direct API ($30). Aggregate both wallets across every key so 3
+			// unused keys report Vibe $900 + Direct $90 = $990 combined, and
+			// partial spend on either side is reflected accurately.
+			vibeW, apiW := mistral.DualWalletState(rec)
+			combinedLeft := vibeW.LeftUSD + apiW.LeftUSD
 			row.BalanceKnown = true
-			row.Remain += left
-			row.Available += left
-			if budget["exhausted"] == true {
+			row.Remain += combinedLeft
+			if st == pool.StatusReady {
+				row.Available += combinedLeft
+			}
+			vibeExhausted := !vibeW.Payg && vibeW.LeftUSD <= 0
+			apiExhausted := !apiW.Payg && apiW.LeftUSD <= 0
+			if vibeExhausted && apiExhausted {
 				row.Zero++
 			}
 			if row.Mistral == nil {
-				// Always seed both Mistral budgets in canonical order (Vibe $300
-				// then 直连 $30) so the channel card renders two progress bars
-				// even when one budget currently has 0 keys.
 				row.Mistral = &MistralRealmDetail{
 					Scopes: []MistralScopeRow{
 						{Scope: mistral.ScopeVibe, Label: mistral.ScopeLabel(mistral.ScopeVibe)},
@@ -144,28 +141,26 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 					RefreshAt: mistralMonthStart(now).Unix(),
 				}
 			}
-			scope := mistral.ScopeOfRecord(rec)
-			var target *MistralScopeRow
-			for i := range row.Mistral.Scopes {
-				if row.Mistral.Scopes[i].Scope == scope {
-					target = &row.Mistral.Scopes[i]
+			addWallet := func(scope string, w mistral.WalletSummary, exhausted bool) {
+				for i := range row.Mistral.Scopes {
+					if row.Mistral.Scopes[i].Scope != scope {
+						continue
+					}
+					target := &row.Mistral.Scopes[i]
+					target.Keys++
+					target.FaceUSD += w.FaceUSD
+					target.SpentUSD += w.SpentUSD
+					target.LeftUSD += w.LeftUSD
+					if exhausted {
+						target.Exhausted++
+					} else if st == pool.StatusReady {
+						target.Ready++
+					}
+					break
 				}
 			}
-			if target == nil {
-				row.Mistral.Scopes = append(row.Mistral.Scopes, MistralScopeRow{
-					Scope: scope, Label: mistral.ScopeLabel(scope),
-				})
-				target = &row.Mistral.Scopes[len(row.Mistral.Scopes)-1]
-			}
-			target.Keys++
-			target.FaceUSD += face
-			target.SpentUSD += spent
-			target.LeftUSD += left
-			if left <= 0 {
-				target.Exhausted++
-			} else if st == pool.StatusReady {
-				target.Ready++
-			}
+			addWallet(mistral.ScopeVibe, vibeW, vibeExhausted)
+			addWallet(mistral.ScopeStudio, apiW, apiExhausted)
 		case realm.IsCodeArts(rec.Realm):
 			// CodeArts has no balance endpoint: the check-in result is the only
 			// figure, so it is reported as "today earned", never as a balance.
