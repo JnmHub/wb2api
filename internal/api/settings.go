@@ -453,6 +453,13 @@ func (s *Settings) mistralCatalogue() ([]any, int64) {
 			"supports_reasoning":  len(p.Efforts) > 0,
 			"reasoning_efforts":   append([]string(nil), p.Efforts...),
 		}
+		if len(p.Efforts) == 0 {
+			if mistral.NoThinkingKnob(id) {
+				entry["reasoning_mode"] = "unsupported"
+			} else {
+				entry["reasoning_mode"] = "passthrough"
+			}
+		}
 		if price, ok := mistral.PriceFor(id); ok {
 			entry["price_usd_per_mtok"] = map[string]any{"in": price.In, "out": price.Out, "cached": price.Cached}
 		}
@@ -495,6 +502,7 @@ func (s *Settings) customCatalogue(rl string) ([]any, int64) {
 			"name":                       m.Name,
 			"supports_tool_calls":        true,
 			"supports_vision":            m.Vision,
+			"reasoning_mode":             "passthrough",
 			"max_request_images":         ch.MaxImagesFor(m.ID),
 			"channel_default_max_images": ch.MaxRequestImages,
 		}

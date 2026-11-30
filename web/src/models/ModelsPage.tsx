@@ -202,17 +202,32 @@ export function ModelsPage() {
       title: '思考档位',
       dataIndex: 'reasoning_efforts',
       width: 170,
-      render: (v: CatalogModel['reasoning_efforts']) => {
+      render: (v: CatalogModel['reasoning_efforts'], m: CatalogModel) => {
         const list = Array.isArray(v) ? v : v ? Object.keys(v) : []
-        return list.length ? (
-          <Space wrap size={4}>
-            {list.map((x) => (
-              <Tag key={x}>{x}</Tag>
-            ))}
-          </Space>
-        ) : (
-          <Typography.Text type="secondary">固定</Typography.Text>
-        )
+        if (list.length) {
+          return (
+            <Space wrap size={4}>
+              {list.map((x) => (
+                <Tag key={x}>{x}</Tag>
+              ))}
+            </Space>
+          )
+        }
+        if (m.reasoning_mode === 'unsupported') {
+          return (
+            <Typography.Text type="secondary" title="上游模型不支持思考档位参数，网关会自动拦截移除">
+              不支持
+            </Typography.Text>
+          )
+        }
+        if (isCustom || realm === 'codearts' || m.reasoning_mode === 'passthrough') {
+          return (
+            <Typography.Text type="secondary" title="未限定档位，默认透传客户端传入的思考参数">
+              透传
+            </Typography.Text>
+          )
+        }
+        return <Typography.Text type="secondary">固定</Typography.Text>
       },
     },
     ...(isCustom

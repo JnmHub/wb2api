@@ -90,12 +90,73 @@ func TestNormalizeBodyNeverForwardsARejectedLevel(t *testing.T) {
 		t.Fatalf("wire level = %q, want high", level)
 	}
 
-	// A model with no knob drops the field entirely.
+	// A model confirmed to reject reasoning_effort drops the field entirely.
 	payload = jsonx.NewObj()
 	payload.Set("model", "codestral-latest")
 	payload.Set("reasoning_effort", "high")
 	out = NormalizeBody(payload, "codestral-latest")
 	if out.Has("reasoning_effort") {
 		t.Fatal("codestral must not receive reasoning_effort")
+	}
+}
+
+func TestNormalizeBodyOffNoneAndPassthrough(t *testing.T) {
+	// Models accepting "none" honor both "none" and "off" (and thinking:disabled)
+	// by forwarding reasoning_effort="none".
+	for _, model := range []string{"deepseek-v4-1-flash-1017", "devstral-latest", "magistral-small-latest", "mistral-vibe-cli-latest"} {
+		for _, asked := range []string{"none", "off", "disabled"} {
+			p := jsonx.NewObj()
+			p.Set("model", model)
+			p.Set("reasoning_effort", asked)
+			out := NormalizeBody(p, model)
+			if got, _ := out.Str("reasoning_effort"); got != "none" {
+				t.Fatalf("%s asked=%q -> %q, want none", model, asked, got)
+			}
+		}
+		// Unspecified stays absent (passthrough default).
+		pEmpty := jsonx.NewObj()
+		pEmpty.Set("model", model)
+		if NormalizeBody(pEmpty, model).Has("reasoning_effort") {
+			t.Fatalf("%s unspecified must omit reasoning_effort", model)
+		}
+	}
+
+	// thinking: {"type": "disabled"} maps to "none" on models that support it.
+	pDis := jsonx.NewObj()
+	pDis.Set("model", "deepseek-v4-1-flash-1017")
+	th := jsonx.NewObj()
+	th.Set("type", "disabled")
+	pDis.Set("thinking", th)
+	outDis := NormalizeBody(pDis, "deepseek-v4-1-flash-1017")
+	if got, _ := outDis.Str("reasoning_effort"); got != "none" {
+		t.Fatalf("thinking disabled -> %q, want none", got)
+	}
+
+	// Models whose ladder does NOT include "none" (GLM / Large 4) drop off/none
+	// to avoid upstream 400 code 3051.
+	for _, model := range []string{"zai-glm-5-3", "mistral-large-4"} {
+		for _, asked := range []string{"off", "none"} {
+			p := jsonx.NewObj()
+			p.Set("model", model)
+			p.Set("reasoning_effort", asked)
+			if out := NormalizeBody(p, model); out.Has("reasoning_effort") {
+				t.Fatalf("%s asked=%q must drop reasoning_effort, got %#v", model, asked, out.Get("reasoning_effort"))
+			}
+		}
+	}
+
+	// Brand-new / unknown Mistral models pass through client reasoning_effort
+	// instead of silently stripping it.
+	pNew := jsonx.NewObj()
+	pNew.Set("model", "mistral-future-9")
+	pNew.Set("reasoning_effort", "medium")
+	if got, _ := NormalizeBody(pNew, "mistral-future-9").Str("reasoning_effort"); got != "medium" {
+		t.Fatalf("unknown model passthrough = %q, want medium", got)
+	}
+	pNewOff := jsonx.NewObj()
+	pNewOff.Set("model", "mistral-future-9")
+	pNewOff.Set("reasoning_effort", "off")
+	if got, _ := NormalizeBody(pNewOff, "mistral-future-9").Str("reasoning_effort"); got != "none" {
+		t.Fatalf("unknown model off -> %q, want none", got)
 	}
 }

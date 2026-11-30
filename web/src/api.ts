@@ -383,6 +383,7 @@ export interface CatalogModel {
   context_windows?: number[]
   max_output_tokens?: number
   reasoning_efforts?: string[] | Record<string, string>
+  reasoning_mode?: 'passthrough' | 'unsupported' | 'fixed'
   supports_vision?: boolean
   supports_tool_calls?: boolean
   supports_reasoning?: boolean

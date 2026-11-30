@@ -143,16 +143,23 @@ func CompleteModel(id string) ModelPreset {
 	case strings.HasPrefix(lower, "mistral-medium"):
 		out.ContextWindow, out.MaxTokens = 262_144, 262_144
 		out.Input = []string{"text", "image"}
+		out.Efforts = []string{"none", "high"}
 	case strings.HasPrefix(lower, "mistral-small"), strings.HasPrefix(lower, "ministral"):
 		out.ContextWindow, out.MaxTokens = 262_144, 256_000
 		out.Input = []string{"text", "image"}
+		if strings.HasPrefix(lower, "mistral-small") {
+			out.Efforts = []string{"none", "high"}
+		}
 	case strings.HasPrefix(lower, "codestral"):
 		out.ContextWindow, out.MaxTokens = 262_144, 8_192
 	case strings.HasPrefix(lower, "devstral"):
 		out.ContextWindow, out.MaxTokens = 268_288, 268_288
+		out.Input = []string{"text", "image"}
+		out.Efforts = []string{"none", "high"}
 	case strings.HasPrefix(lower, "magistral"):
 		out.ContextWindow, out.MaxTokens = 268_288, 16_384
 		out.Input = []string{"text", "image"}
+		out.Efforts = []string{"none", "high"}
 	case strings.HasPrefix(lower, "pixtral"):
 		out.ContextWindow, out.MaxTokens = 131_072, 32_768
 		out.Input = []string{"text", "image"}
@@ -351,10 +358,32 @@ func family(id string) string {
 	case strings.HasPrefix(lower, "zai-glm"), strings.HasPrefix(lower, "glm"),
 		strings.HasPrefix(lower, "mistral-large"), strings.HasPrefix(lower, "mistral-medium"),
 		strings.HasPrefix(lower, "mistral-small"), strings.HasPrefix(lower, "magistral"),
-		strings.HasPrefix(lower, "mistral-vibe-cli"):
+		strings.HasPrefix(lower, "devstral"), strings.HasPrefix(lower, "mistral-vibe-cli"):
 		return "effort"
 	}
 	return ""
+}
+
+// NoThinkingKnob reports whether the model is confirmed to reject any
+// reasoning_effort field upstream (HTTP 400 "reasoning_effort is not enabled
+// for this model"). Unknown/new models return false so client reasoning_effort
+// is passed through rather than silently stripped.
+func NoThinkingKnob(id string) bool {
+	lower := strings.ToLower(Canonical(id))
+	if lower == "" {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(lower, "codestral"),
+		strings.Contains(lower, "embed"),
+		strings.HasPrefix(lower, "mistral-ocr"),
+		strings.HasPrefix(lower, "voxtral"),
+		strings.HasPrefix(lower, "open-mistral"),
+		strings.HasPrefix(lower, "open-mixtral"),
+		strings.HasPrefix(lower, "pixtral") && !strings.HasPrefix(lower, "pixtral-large"):
+		return true
+	}
+	return false
 }
 
 // SupportsThinking reports whether the model has a confirmed thinking knob.
@@ -561,28 +590,53 @@ func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 	}
 	// The wire has exactly one thinking knob: reasoning_effort. A "thinking"
 	// object is rejected outright -- {"thinking":{"type":"disabled"}} answers
-	// HTTP 422 extra_forbidden (measured 2026-11-29) -- so "off" maps onto the
-	// ladder's own "none" where the model has one, and onto an absent field
-	// where it does not. The gateway's own reasoning flags are dropped below.
-	switch family(model) {
-	case "thinking", "effort":
-		out.Delete("thinking")
-		// An empty level means the client named none: leave the field absent so
-		// the upstream applies its own default. Writing "" is a 422.
-		if effort == "" || isThinkingOff(effort) {
-			out.Delete("reasoning_effort")
-		} else if level, known := ClampEffort(model, effort); known && !isThinkingOff(level) {
-			// ClampEffort already resolved the level against the ladder the
-			// upstream advertises, so nothing here can earn a 3051.
-			out.Set("reasoning_effort", level)
-		} else if effort != "" && !isThinkingOff(effort) {
-			// Unknown ladder: forward the level, the upstream decides.
-			out.Set("reasoning_effort", strings.ToLower(strings.TrimSpace(effort)))
-		}
-	default:
-		// No confirmed thinking knob: sending one earns a 400/422 on some models.
-		out.Delete("thinking")
+	// HTTP 422 extra_forbidden (measured 2026-11-29).
+	//
+	// Policy: passthrough by default; intercept/replace ONLY when a model is
+	// confirmed to reject the requested value (400 code 3051 / 422):
+	//   - empty/unspecified -> leave reasoning_effort absent (upstream default)
+	//   - confirmed non-reasoning models (codestral/embed/ocr/voxtral) -> drop
+	//   - models with a known ladder:
+	//       * off/none/disabled -> "none" if accepted by the model, else drop
+	//       * accepted level    -> pass through unchanged
+	//       * unsupported level -> clamp to nearest accepted rung
+	//   - unknown/new models -> pass through (translating "off"/"disabled"/"0" -> "none")
+	out.Delete("thinking")
+	effort = strings.TrimSpace(effort)
+	switch {
+	case effort == "":
 		out.Delete("reasoning_effort")
+	case NoThinkingKnob(model):
+		out.Delete("reasoning_effort")
+	default:
+		ladder := EffortsFor(model)
+		if len(ladder) > 0 {
+			if isThinkingOff(effort) {
+				if hasLevel(ladder, "none") {
+					out.Set("reasoning_effort", "none")
+				} else {
+					out.Delete("reasoning_effort")
+				}
+			} else if level, known := ClampEffort(model, effort); known {
+				if isThinkingOff(level) {
+					if hasLevel(ladder, "none") {
+						out.Set("reasoning_effort", "none")
+					} else {
+						out.Delete("reasoning_effort")
+					}
+				} else {
+					out.Set("reasoning_effort", level)
+				}
+			} else {
+				out.Set("reasoning_effort", strings.ToLower(effort))
+			}
+		} else {
+			if isThinkingOff(effort) {
+				out.Set("reasoning_effort", "none")
+			} else {
+				out.Set("reasoning_effort", strings.ToLower(effort))
+			}
+		}
 	}
 	sanitizeRequest(out)
 	return out
