@@ -159,3 +159,17 @@ func TestMistralRealmRowAlwaysHasTwoScopesAndSetScopeUpdatesFaceUSD(t *testing.T
 		t.Fatalf("preferred=%q exhausted=%v", ms.Mistral.Preferred, ms.Mistral.AllExhausted)
 	}
 }
+
+func TestFilterBatchRealmAllowsCustomRefreshCredits(t *testing.T) {
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	realm.SetCustomChannels([]realm.CustomInfo{{ID: "zako", Name: "Zako", DefaultBaseURL: "https://zako.example"}})
+	p := pool.New([]*accounts.Record{
+		{UID: "cc-1", Realm: "zako", Enabled: true, Weight: 1, AccessToken: "sk-1"},
+		{UID: "cc-2", Realm: "zako", Enabled: true, Weight: 1, AccessToken: "sk-2"},
+	})
+	a := &Accounts{Pool: p}
+	got, msg := a.filterBatchRealm("refresh_credits", []string{"cc-1", "cc-2"})
+	if msg != "" || len(got) != 2 {
+		t.Fatalf("filterBatchRealm(refresh_credits) = (%v, %q), want 2 custom accounts", got, msg)
+	}
+}

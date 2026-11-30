@@ -1013,12 +1013,17 @@ func (a *Accounts) filterBatchRealm(action string, uids []string) ([]string, str
 	if action == "refresh_credits" {
 		out := make([]string, 0, len(uids))
 		for _, uid := range uids {
-			if acc := a.Pool.Get(uid); acc != nil && !realm.IsCustom(acc.Realm) && !realm.IsMistral(acc.Realm) {
-				out = append(out, uid)
+			acc := a.Pool.Get(uid)
+			if acc == nil {
+				continue
 			}
+			if realm.IsMistral(acc.Realm) && a.Mistral == nil {
+				continue
+			}
+			out = append(out, uid)
 		}
 		if len(out) == 0 {
-			return out, "所选账号所属渠道不支持刷新积分。"
+			return out, "所选账号所属渠道不支持刷新积分或余额。"
 		}
 		return out, ""
 	}
@@ -1064,6 +1069,8 @@ func (a *Accounts) filterBatchRealm(action string, uids []string) ([]string, str
 	switch action {
 	case "daily_chat", "daily_chat_web":
 		want, empty = realm.Intl, "所选账号里没有国际版账号；每日活跃只支持国际版。"
+	case "discover_models":
+		want, empty = realm.Mistral, "所选账号里没有 Mistral 账号。"
 	default:
 		return uids, ""
 	}

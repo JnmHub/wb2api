@@ -251,7 +251,7 @@ export function AccountsPage() {
                 {a.credits.total != null && a.credits.total > 0 && (
                   <span className="dim" style={{ fontSize: 11 }}>
                     {' '}
-                    / {usd(a.credits.total, 0)}
+                    / {usd(a.credits.total, a.credits.total >= 10 && Number.isInteger(a.credits.total) ? 0 : 2)}
                   </span>
                 )}
               </span>
