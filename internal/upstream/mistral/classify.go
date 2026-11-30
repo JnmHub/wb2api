@@ -85,6 +85,8 @@ var ImageLimitMarkers = []string{
 var ShapeMarkers = []string{
 	"extra_forbidden",
 	"extra inputs are not permitted",
+	"union_tag_invalid",
+	"literal_error",
 	"invalid_request_invalid_args",
 	"is not enabled for this model",
 	"is not supported for this model",
@@ -126,7 +128,7 @@ func Classify(status int, body []byte, now time.Time) Verdict {
 	// The explicit markers are needed because code 3051 covers BOTH "level not
 	// supported" and "too many images", while raw_status_code 422 covers
 	// "extra field" -- none of which a different account would fix.
-	if status >= 400 && status < 500 && (containsAny(lowered, ImageLimitMarkers) || containsAny(lowered, ShapeMarkers)) {
+	if status == 422 || (status >= 400 && status < 500 && (containsAny(lowered, ImageLimitMarkers) || containsAny(lowered, ShapeMarkers))) {
 		out.Class = ClassRejected
 		return out
 	}

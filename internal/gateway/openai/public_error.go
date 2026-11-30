@@ -73,7 +73,7 @@ func publicUpstreamDetail(status int, body []byte) string {
 		return "upstream authentication failed"
 	case status == http.StatusPaymentRequired:
 		return "insufficient account credits"
-	case status == http.StatusBadRequest:
+	case status == http.StatusBadRequest, status == http.StatusUnprocessableEntity:
 		return "invalid request parameters"
 	case status == http.StatusRequestEntityTooLarge:
 		return "request payload exceeds the upstream limit"

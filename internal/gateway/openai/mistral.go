@@ -87,8 +87,12 @@ func (h *Handler) classifyMistral(q *request, acc *pool.Account, status int, bod
 		// The body itself is what the upstream refused (image ceiling, schema
 		// violation). The key and the model are healthy, so a retry or a
 		// failover would send the identical body to another account and earn
-		// the identical 400 -- and, for a shared key pool, an extra charge.
-		// Report it once, with the upstream's own explanation.
+		// the identical 400/422 -- and, for a shared key pool, an extra charge.
+		// Log the redacted upstream validation detail for operator visibility,
+		// and report it once.
+		h.logger().Warn("mistral request rejected by upstream",
+			"account", short(acc.UID), "model", q.model, "status", status,
+			"code", verdict.Code, "detail", truncate(verdict.Message, 400))
 		return result{kind: stop, status: status, body: body}, true
 
 	case mistral.ClassBlocked:

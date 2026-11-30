@@ -660,7 +660,7 @@ func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 	body := redactBody(res.body, acc.Record())
 	detail := publicUpstreamDetail(res.status, body)
 	typ := "server_error"
-	if res.status == http.StatusBadRequest || res.status == http.StatusForbidden || res.status == http.StatusRequestEntityTooLarge {
+	if res.status == http.StatusBadRequest || res.status == http.StatusForbidden || res.status == http.StatusRequestEntityTooLarge || res.status == http.StatusUnprocessableEntity {
 		typ = "invalid_request_error"
 	}
 	code := upstreamCodeOf(body)

@@ -36,6 +36,7 @@ func TestPublicUpstreamDetailKeepsSafeClassification(t *testing.T) {
 		{429, `{"code":6004,"msg":"reset at 2030-01-02 12:00:00 UTC+8 ` + privateErrorText + `"}`, "reset at 2030-01-02T04:00:00Z"},
 		{429, "account-level rate limit " + privateErrorText, "account rate limit"},
 		{400, "context length exceeded " + privateErrorText, "maximum context length"},
+		{422, `{"detail":[{"type":"extra_forbidden","loc":["body","user"],"msg":"` + privateErrorText + `"}]}`, "invalid request parameters"},
 		{403, "WAF " + privateErrorText, "WAF"},
 		{500, privateErrorText, "upstream service unavailable"},
 		{418, privateErrorText, "upstream rejected"},

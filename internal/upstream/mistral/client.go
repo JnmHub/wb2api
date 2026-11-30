@@ -202,8 +202,11 @@ func errorMessage(body map[string]any) string {
 			loc := ""
 			if path, ok := entry["loc"].([]any); ok {
 				for _, p := range path {
-					if s, ok := p.(string); ok {
-						loc += "." + s
+					switch v := p.(type) {
+					case string:
+						loc += "." + v
+					case float64:
+						loc += fmt.Sprintf(".%d", int(v))
 					}
 				}
 			}

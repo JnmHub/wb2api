@@ -506,28 +506,38 @@ func DefaultEffort(id string) (string, bool) {
 	return "", false
 }
 
-// NormalizeBody adjusts only the fields this channel owns, on a copy: the
-// caller's payload is never mutated. Everything else is passed through
-// untouched -- Mistral's endpoint is plain OpenAI, so the WorkBuddy shaping
-// layer (system prompt injection, tool renaming, parameter whitelist) must NOT
-// run for this channel.
+// NormalizeBody adjusts the fields this channel owns and strips OpenAI /
+// Anthropic extension fields that Mistral's strict FastAPI schema rejects with
+// HTTP 422, on a copy: the caller's payload is never mutated. Safe OpenAI
+// fields that Mistral accepts (e.g. stream_options, prompt_cache_key, metadata,
+// logprobs, tools[].function.strict) are passed through untouched -- the
+// WorkBuddy shaping layer must NOT run for this channel.
 func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 	if payload == nil {
 		return nil
 	}
 	out := payload.Clone()
-	// accept the camelCase spellings as aliases
-	if !out.Has("reasoning_effort") {
-		if v, ok := out.Lookup("reasoningEffort"); ok && v != nil {
-			out.Delete("reasoningEffort")
+	// Accept OpenAI / camelCase aliases and ALWAYS delete the alias key even
+	// when the canonical field is already present; sending both (e.g.
+	// max_tokens + max_completion_tokens) triggers Mistral HTTP 422
+	// extra_forbidden.
+	if v, ok := out.Lookup("reasoningEffort"); ok {
+		if v != nil && (!out.Has("reasoning_effort") || out.Get("reasoning_effort") == nil) {
 			out.Set("reasoning_effort", v)
 		}
+		out.Delete("reasoningEffort")
 	}
-	if !out.Has("max_tokens") {
-		if v, ok := out.Lookup("max_completion_tokens"); ok && v != nil {
-			out.Delete("max_completion_tokens")
+	if v, ok := out.Lookup("max_completion_tokens"); ok {
+		if v != nil && (!out.Has("max_tokens") || out.Get("max_tokens") == nil) {
 			out.Set("max_tokens", v)
 		}
+		out.Delete("max_completion_tokens")
+	}
+	if v, ok := out.Lookup("seed"); ok {
+		if v != nil && (!out.Has("random_seed") || out.Get("random_seed") == nil) {
+			out.Set("random_seed", v)
+		}
+		out.Delete("seed")
 	}
 	if model == "" {
 		if m, ok := out.Str("model"); ok {
@@ -536,8 +546,13 @@ func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 	}
 	effort, _ := out.Str("reasoning_effort")
 	if effort == "" {
-		if th, ok := out.Obj("thinking"); ok {
-			if t, _ := th.Str("type"); strings.EqualFold(t, "enabled") {
+		if e, ok := lookupNestedStr(out, "reasoning", "effort"); ok && strings.TrimSpace(e) != "" {
+			effort = e
+		}
+	}
+	if effort == "" {
+		if t, ok := lookupNestedStr(out, "thinking", "type"); ok {
+			if strings.EqualFold(t, "enabled") {
 				effort = "medium"
 			} else if strings.EqualFold(t, "disabled") {
 				effort = "off"
@@ -565,15 +580,11 @@ func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 			out.Set("reasoning_effort", strings.ToLower(strings.TrimSpace(effort)))
 		}
 	default:
-		// No confirmed thinking knob: sending one earns a 400 on some models.
+		// No confirmed thinking knob: sending one earns a 400/422 on some models.
 		out.Delete("thinking")
-		if effort != "" {
-			out.Delete("reasoning_effort")
-		}
+		out.Delete("reasoning_effort")
 	}
-	// The gateway's own reasoning flags are never forwarded.
-	out.Delete("reasoning")
-	out.Delete("enable_thinking")
+	sanitizeRequest(out)
 	return out
 }
 
