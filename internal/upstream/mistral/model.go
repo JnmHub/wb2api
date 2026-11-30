@@ -650,10 +650,13 @@ func PrepareBody(payload *jsonx.Obj, model string, historyLimit int) ([]byte, in
 		return nil, 0, ErrEmptyBody
 	}
 	// The upstream fails the whole turn above its per-request image ceiling
-	// ("exceeds the maximum allowed of 8", HTTP 400 / 3051), so the oldest
-	// images are dropped here -- text, roles and tool pairs keep their order.
+	// ("exceeds the maximum allowed of 8/20/100", HTTP 400 / 3051), so the
+	// oldest images are dropped here on a copy -- text, roles and tool pairs
+	// keep their order and the caller's original payload is never mutated.
 	if messages, ok := norm.Arr("messages"); ok {
-		TrimImages(messages, MaxRequestImages(model))
+		if trimmed, dropped, _ := TrimImagesCopy(messages, MaxRequestImages(model)); dropped > 0 {
+			norm.Set("messages", trimmed)
+		}
 	}
 	body, err := jsonx.Marshal(norm)
 	if err != nil {

@@ -10,15 +10,17 @@ import (
 	"wb2api/internal/jsonx"
 )
 
-func TestNormalizeBodySanitizes422CulpritsAndPreservesSafeFields(t *testing.T) {
+func TestNormalizeBodyWhitelistSanitizesIDEFieldsAndPreservesSafeFields(t *testing.T) {
 	raw := `{
 		"model": "deepseek-v4-1-flash-1017",
 		"stream": true,
 		"stream_options": {"include_usage": true},
 		"prompt_cache_key": "cache-key-abc",
-		"metadata": {"trace": "t-1"},
+		"metadata": {"call_type": "main_call", "call_source": "vibe_code"},
 		"logprobs": true,
 		"top_logprobs": 2,
+		"chat_template_kwargs": {"enable_thinking": true},
+		"x_unknown_ide_top": "drop-me",
 		"max_tokens": 2048,
 		"max_completion_tokens": 4096,
 		"reasoning_effort": "high",
@@ -46,17 +48,51 @@ func TestNormalizeBodySanitizes422CulpritsAndPreservesSafeFields(t *testing.T) {
 			{
 				"role": "developer",
 				"content": "be concise",
-				"cache_control": {"type": "ephemeral"}
+				"cache_control": {"type": "ephemeral"},
+				"startsNewUserRequest": true
+			},
+			{
+				"role": "user",
+				"content": "hello",
+				"startsNewUserRequest": true,
+				"agent": "trae-coder",
+				"conversationRequestId": "req-99",
+				"skipRun": false,
+				"compactType": "auto",
+				"isCompactInternal": true
 			},
 			{
 				"role": "assistant",
-				"content": "hello",
+				"content": "calling tool",
+				"prefix": false,
+				"cot_id": "cot-1",
+				"cot_summary": "thinking summary",
 				"reasoning_content": "chain of thought",
 				"reasoning": "old thought",
 				"reasoning_details": [{"type": "thinking"}],
 				"refusal": null,
 				"annotations": [],
-				"parsed": {"k": "v"}
+				"parsed": {"k": "v"},
+				"tool_calls": [
+					{
+						"id": "call_1",
+						"type": "function",
+						"x_tc_extra": 1,
+						"function": {
+							"name": "set_cache",
+							"arguments": "{}",
+							"x_fn_extra": "drop"
+						}
+					}
+				]
+			},
+			{
+				"role": "tool",
+				"tool_call_id": "call_1",
+				"name": "set_cache",
+				"content": "ok",
+				"isCompactInternal": true,
+				"cache_control": {"type": "ephemeral"}
 			},
 			{
 				"role": "user",
@@ -64,12 +100,18 @@ func TestNormalizeBodySanitizes422CulpritsAndPreservesSafeFields(t *testing.T) {
 					{
 						"type": "text",
 						"text": "check this",
+						"cache_control": {"type": "ephemeral"},
+						"x_block_extra": "drop"
+					},
+					{
+						"type": "image_url",
+						"image_url": {"url": "https://example.com/a.png", "detail": "low", "x_img_extra": true},
 						"cache_control": {"type": "ephemeral"}
 					},
 					{
 						"type": "thinking",
 						"thinking": [
-							{"type": "text", "text": "step", "cache_control": {"type": "ephemeral"}}
+							{"type": "text", "text": "step", "cache_control": {"type": "ephemeral"}, "x_inner": 1}
 						],
 						"cache_control": {"type": "ephemeral"}
 					}
@@ -80,14 +122,18 @@ func TestNormalizeBodySanitizes422CulpritsAndPreservesSafeFields(t *testing.T) {
 			{
 				"type": "function",
 				"cache_control": {"type": "ephemeral"},
+				"x_tool_extra": true,
 				"function": {
 					"name": "set_cache",
+					"description": "Set cache config",
 					"strict": true,
 					"cache_control": {"type": "ephemeral"},
+					"x_tool_fn_extra": "drop",
 					"parameters": {
 						"type": "object",
 						"properties": {
-							"cache_control": {"type": "string"}
+							"cache_control": {"type": "string"},
+							"strict": {"type": "boolean"}
 						}
 					}
 				}
@@ -138,76 +184,113 @@ func TestNormalizeBodySanitizes422CulpritsAndPreservesSafeFields(t *testing.T) {
 		t.Fatalf("service_tier default should be deleted, got %#v", out.Get("service_tier"))
 	}
 
-	// Forbidden top-level keys must be deleted.
-	for _, k := range forbiddenTopLevelKeys {
+	// Every non-whitelisted top-level key (including arbitrary IDE keys) must be stripped.
+	for _, k := range []string{
+		"chat_template_kwargs", "x_unknown_ide_top", "logprobs", "top_logprobs",
+		"user", "store", "logit_bias", "include_reasoning", "usage", "mistral_scope",
+		"prompt_cache_retention", "modalities", "audio", "prediction",
+		"web_search_options", "verbosity", "include", "truncation",
+		"thinking", "reasoning", "enable_thinking",
+	} {
 		if out.Has(k) {
-			t.Fatalf("forbidden top-level key %q was not stripped", k)
+			t.Fatalf("non-whitelisted top-level key %q was not stripped", k)
 		}
 	}
 
-	// Live-verified safe OpenAI fields MUST be preserved.
+	// Safe & required top-level fields MUST be preserved.
 	if !out.Has("stream_options") {
 		t.Fatal("stream_options must be preserved")
 	}
 	if got, _ := out.Str("prompt_cache_key"); got != "cache-key-abc" {
 		t.Fatalf("prompt_cache_key = %q, want cache-key-abc", got)
 	}
-	if !out.Has("metadata") || !out.Has("logprobs") || !out.Has("top_logprobs") {
-		t.Fatal("metadata / logprobs / top_logprobs must be preserved")
+	if !HasRoutingMetadata(out) {
+		t.Fatal("metadata (Vibe routing block) must be preserved")
 	}
 
-	// Messages sanitized properly.
+	// Messages strictly whitelisted per role.
 	msgs, ok := out.Arr("messages")
-	if !ok || len(msgs) != 3 {
-		t.Fatalf("messages len = %d, want 3", len(msgs))
+	if !ok || len(msgs) != 5 {
+		t.Fatalf("messages len = %d, want 5", len(msgs))
 	}
 	m0 := msgs[0].(*jsonx.Obj)
 	if role, _ := m0.Str("role"); role != "system" {
 		t.Fatalf("developer role = %q, want system", role)
 	}
-	if m0.Has("cache_control") {
-		t.Fatal("messages[0].cache_control must be stripped")
+	if m0.Len() != 2 || !m0.Has("role") || !m0.Has("content") {
+		t.Fatalf("system message keys = %v, want only [role content]", m0.Keys())
 	}
+
 	m1 := msgs[1].(*jsonx.Obj)
-	for _, k := range forbiddenMessageKeys {
-		if m1.Has(k) {
-			t.Fatalf("messages[1].%s must be stripped", k)
+	if m1.Len() != 2 || !m1.Has("role") || !m1.Has("content") {
+		t.Fatalf("user message keys = %v, want only [role content] (all IDE private fields stripped)", m1.Keys())
+	}
+
+	m2 := msgs[2].(*jsonx.Obj)
+	for _, k := range []string{"cot_id", "cot_summary", "reasoning_content", "reasoning", "reasoning_details", "refusal", "annotations", "parsed"} {
+		if m2.Has(k) {
+			t.Fatalf("assistant.%s must be stripped", k)
 		}
 	}
-	m2 := msgs[2].(*jsonx.Obj)
-	parts, _ := m2.Arr("content")
-	if parts[0].(*jsonx.Obj).Has("cache_control") {
-		t.Fatal("messages[2].content[0].cache_control must be stripped")
+	if !m2.Has("prefix") || !m2.Has("tool_calls") {
+		t.Fatalf("assistant prefix/tool_calls must be preserved, keys=%v", m2.Keys())
+	}
+	tcs, _ := m2.Arr("tool_calls")
+	tc0 := tcs[0].(*jsonx.Obj)
+	if tc0.Has("x_tc_extra") {
+		t.Fatal("tool_calls[0].x_tc_extra must be stripped")
+	}
+	tcFn, _ := tc0.Obj("function")
+	if tcFn.Has("x_fn_extra") || !tcFn.Has("name") || !tcFn.Has("arguments") {
+		t.Fatalf("tool_calls[0].function keys = %v, want [name arguments]", tcFn.Keys())
+	}
+
+	m3 := msgs[3].(*jsonx.Obj)
+	if m3.Len() != 4 || !m3.Has("tool_call_id") || !m3.Has("name") {
+		t.Fatalf("tool message keys = %v, want [role tool_call_id name content]", m3.Keys())
+	}
+
+	m4 := msgs[4].(*jsonx.Obj)
+	parts, _ := m4.Arr("content")
+	p0 := parts[0].(*jsonx.Obj)
+	if p0.Has("cache_control") || p0.Has("x_block_extra") {
+		t.Fatalf("text block keys = %v, want only [type text]", p0.Keys())
 	}
 	p1 := parts[1].(*jsonx.Obj)
 	if p1.Has("cache_control") {
-		t.Fatal("messages[2].content[1].cache_control must be stripped")
+		t.Fatal("image_url block cache_control must be stripped")
 	}
-	nestedThinking, _ := p1.Arr("thinking")
-	if nestedThinking[0].(*jsonx.Obj).Has("cache_control") {
-		t.Fatal("messages[2].content[1].thinking[0].cache_control must be stripped")
+	iu, _ := p1.Obj("image_url")
+	if iu.Has("x_img_extra") || !iu.Has("url") || !iu.Has("detail") {
+		t.Fatalf("image_url object keys = %v, want [url detail]", iu.Keys())
+	}
+	p2 := parts[2].(*jsonx.Obj)
+	if p2.Has("cache_control") {
+		t.Fatal("thinking block cache_control must be stripped")
+	}
+	nestedThinking, _ := p2.Arr("thinking")
+	nt0 := nestedThinking[0].(*jsonx.Obj)
+	if nt0.Has("cache_control") || nt0.Has("x_inner") {
+		t.Fatalf("nested thinking block keys = %v, want [type text]", nt0.Keys())
 	}
 
-	// Tools: cache_control stripped on tool and function, strict & parameters preserved.
+	// Tools: cache_control, strict, and extra fields stripped; parameters schema untouched.
 	tools, ok := out.Arr("tools")
 	if !ok || len(tools) != 1 {
 		t.Fatalf("tools len = %d, want 1", len(tools))
 	}
 	t0 := tools[0].(*jsonx.Obj)
-	if t0.Has("cache_control") {
-		t.Fatal("tools[0].cache_control must be stripped")
+	if t0.Has("cache_control") || t0.Has("x_tool_extra") {
+		t.Fatalf("tools[0] keys = %v, want [type function]", t0.Keys())
 	}
 	fn, _ := t0.Obj("function")
-	if fn.Has("cache_control") {
-		t.Fatal("tools[0].function.cache_control must be stripped")
-	}
-	if strict, _ := fn.Get("strict").(bool); !strict {
-		t.Fatal("tools[0].function.strict must be preserved")
+	if fn.Has("cache_control") || fn.Has("strict") || fn.Has("x_tool_fn_extra") {
+		t.Fatalf("tools[0].function keys = %v, want [name description parameters]", fn.Keys())
 	}
 	params, _ := fn.Obj("parameters")
 	props, _ := params.Obj("properties")
-	if !props.Has("cache_control") {
-		t.Fatal("tools[0].function.parameters.properties.cache_control (user schema) must NOT be touched")
+	if !props.Has("cache_control") || !props.Has("strict") {
+		t.Fatal("tools[0].function.parameters (user JSON schema) must NOT be touched")
 	}
 }
 
@@ -238,12 +321,12 @@ func TestNormalizeBodyServiceTierWhitelist(t *testing.T) {
 }
 
 func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
-	// Also test Go-constructed map[string]any nested structures and reasoning.effort extraction.
 	origMsg := map[string]any{
-		"role":              "developer",
-		"reasoning_content": "secret",
+		"role":                 "developer",
+		"reasoning_content":    "secret",
+		"startsNewUserRequest": true,
 		"content": []any{
-			map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}},
+			map[string]any{"type": "text", "text": "hi", "cache_control": map[string]any{"type": "ephemeral"}, "x_extra": 1},
 		},
 	}
 	origTool := map[string]any{
@@ -266,7 +349,6 @@ func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
 
 	out := NormalizeBody(p, "zai-glm-5-3")
 
-	// reasoning.effort="medium" extracted & clamped to GLM's "low"; reasoning removed.
 	if out.Has("reasoning") {
 		t.Fatal("reasoning object must be deleted")
 	}
@@ -276,12 +358,10 @@ func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
 	if out.Has("max_completion_tokens") || out.Get("max_tokens") != 512 {
 		t.Fatalf("max_completion_tokens -> max_tokens failed: %#v", out.Get("max_tokens"))
 	}
-	// Existing random_seed preserved, seed removed.
 	if out.Has("seed") || out.Get("random_seed") != 99 {
 		t.Fatalf("random_seed = %#v, seed present = %v", out.Get("random_seed"), out.Has("seed"))
 	}
 
-	// Sanitized map[string]any without mutating originals.
 	msgs, _ := out.Arr("messages")
 	m0 := msgs[0].(map[string]any)
 	if m0["role"] != "system" {
@@ -290,7 +370,10 @@ func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
 	if _, exists := m0["reasoning_content"]; exists {
 		t.Fatal("reasoning_content must be stripped from map message")
 	}
-	if origMsg["role"] != "developer" || origMsg["reasoning_content"] != "secret" {
+	if _, exists := m0["startsNewUserRequest"]; exists {
+		t.Fatal("startsNewUserRequest must be stripped from map message")
+	}
+	if origMsg["role"] != "developer" || origMsg["reasoning_content"] != "secret" || origMsg["startsNewUserRequest"] != true {
 		t.Fatal("caller's original map message was mutated")
 	}
 	origPart := origMsg["content"].([]any)[0].(map[string]any)
@@ -300,6 +383,9 @@ func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
 	cleanPart := m0["content"].([]any)[0].(map[string]any)
 	if _, exists := cleanPart["cache_control"]; exists {
 		t.Fatal("cache_control must be stripped from map content part")
+	}
+	if _, exists := cleanPart["x_extra"]; exists {
+		t.Fatal("x_extra must be stripped from map content part")
 	}
 
 	tools, _ := out.Arr("tools")
@@ -311,8 +397,8 @@ func TestNormalizeBodyReasoningObjectExtractionAndMapPayloads(t *testing.T) {
 	if _, exists := fn["cache_control"]; exists {
 		t.Fatal("cache_control must be stripped from map tool.function")
 	}
-	if fn["strict"] != true {
-		t.Fatal("strict must be preserved on map tool.function")
+	if _, exists := fn["strict"]; exists {
+		t.Fatal("strict must be stripped from map tool.function")
 	}
 	if _, exists := origTool["cache_control"]; !exists {
 		t.Fatal("caller's original tool map was mutated")
@@ -329,7 +415,6 @@ func TestClassify422FastAPIDetail(t *testing.T) {
 		t.Fatalf("message = %q, want field path body.messages.2.reasoning_content", v.Message)
 	}
 
-	// union_tag_invalid / literal_error on 422 also classify as ClassRejected.
 	unionBody := []byte(`{"detail":[{"type":"union_tag_invalid","loc":["body","messages",0],"msg":"Input tag 'developer' found using 'role' does not match any of the expected tags"}]}`)
 	v2 := Classify(422, unionBody, time.Now())
 	if v2.Class != ClassRejected {

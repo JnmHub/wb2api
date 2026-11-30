@@ -1,6 +1,10 @@
 package mistral
 
-import "strings"
+import (
+	"strings"
+
+	"wb2api/internal/jsonx"
+)
 
 // Images is what the upstream refuses before it ever looks at a prompt:
 // "Total number of images exceeds the maximum allowed of 8." (HTTP 400, code
@@ -90,41 +94,97 @@ func MaxRequestImages(id string) int {
 //	{"type":"image_url","image_url":"..."}            (shortened)
 //	{"type":"image","source":{...}}                   (Anthropic, pre-conversion)
 func ImageURL(part map[string]any) string {
-	if part == nil {
+	return imageURLAny(part)
+}
+
+func imageURLAny(raw any) string {
+	if raw == nil {
 		return ""
 	}
-	switch v := part["image_url"].(type) {
+	iv, _ := objLookup(raw, "image_url")
+	switch v := iv.(type) {
 	case string:
-		return v
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	case *jsonx.Obj:
+		if v != nil {
+			if url, _ := v.Str("url"); strings.TrimSpace(url) != "" {
+				return url
+			}
+		}
 	case map[string]any:
-		if url, _ := v["url"].(string); url != "" {
+		if url, _ := v["url"].(string); strings.TrimSpace(url) != "" {
 			return url
 		}
 	}
-	if url, _ := part["url"].(string); url != "" {
+	if url, ok := objStr(raw, "url"); ok && strings.TrimSpace(url) != "" {
 		return url
 	}
 	return ""
 }
 
-// CountImages walks a whole request body and counts every image part. It reads
-// messages/content/tool results, because a converter may tee an image into a
-// tool result block and the upstream still counts it.
+func isImagePart(raw any) bool {
+	typ, ok := objStr(raw, "type")
+	if !ok || !ImagePartTypes[typ] {
+		return false
+	}
+	return imageURLAny(raw) != "" || typ != "image_url"
+}
+
+func objLookup(raw any, key string) (any, bool) {
+	switch o := raw.(type) {
+	case *jsonx.Obj:
+		if o == nil {
+			return nil, false
+		}
+		return o.Lookup(key)
+	case map[string]any:
+		if o == nil {
+			return nil, false
+		}
+		v, ok := o[key]
+		return v, ok
+	default:
+		return nil, false
+	}
+}
+
+func objStr(raw any, key string) (string, bool) {
+	v, ok := objLookup(raw, key)
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func objArr(raw any, key string) ([]any, bool) {
+	v, ok := objLookup(raw, key)
+	if !ok {
+		return nil, false
+	}
+	arr, ok := v.([]any)
+	return arr, ok
+}
+
+// CountImages walks a whole request body and counts every image part. It accepts
+// both jsonx.UnmarshalObj (*jsonx.Obj) trees and Go map[string]any trees, and
+// descends into nested tool_result content arrays because Mistral counts those
+// against the same per-request image ceiling.
 func CountImages(messages []any) int {
 	n := 0
 	for _, raw := range messages {
-		msg, ok := raw.(map[string]any)
-		if !ok {
+		if raw == nil {
 			continue
 		}
-		n += countInContent(msg["content"])
-		// A tool result may carry its own content array; countInContent already
-		// descends into it, so nothing extra is needed here. Measured: a
-		// conversation with 10 screenshot tool results is refused exactly like
-		// 10 inline images, while 6 such results pass -- tool images share the
-		// same per-request budget.
-		if fc, ok := msg["function_call"].(map[string]any); ok {
-			n += countInContent(fc["arguments"])
+		if content, ok := objLookup(raw, "content"); ok {
+			n += countInContent(content)
+		}
+		if fc, ok := objLookup(raw, "function_call"); ok && fc != nil {
+			if args, ok := objLookup(fc, "arguments"); ok {
+				n += countInContent(args)
+			}
 		}
 	}
 	return n
@@ -135,93 +195,180 @@ func countInContent(content any) int {
 	case []any:
 		n := 0
 		for _, item := range t {
-			part, ok := item.(map[string]any)
-			if !ok {
+			if isImagePart(item) {
+				n++
 				continue
 			}
-			if typ, _ := part["type"].(string); ImagePartTypes[typ] {
-				if ImageURL(part) != "" || typ != "image_url" {
-					n++
-					continue
-				}
-			}
 			// A tool_result may nest a content array of its own.
-			if inner, ok := part["content"].([]any); ok {
+			if inner, ok := objArr(item, "content"); ok {
 				n += countInContent(inner)
 			}
 		}
 		return n
-	case map[string]any:
-		if typ, _ := t["type"].(string); ImagePartTypes[typ] {
-			if ImageURL(t) != "" {
-				return 1
-			}
+	case *jsonx.Obj, map[string]any:
+		if isImagePart(t) {
+			return 1
 		}
-		if inner, ok := t["content"].([]any); ok {
+		if inner, ok := objArr(t, "content"); ok {
 			return countInContent(inner)
 		}
 	}
 	return 0
 }
 
-// TrimImages drops the OLDEST images until the request fits the model's
-// ceiling, and reports what it removed. Only content parts move: text, roles,
-// tool calls and tool results keep their order, and a message whose content
-// array becomes empty is left with a single text placeholder so the upstream
-// never sees a zero-part message.
-//
-// This is deliberately a trim, not a rejection: the upstream fails the whole
-// turn otherwise, and a long conversation that accumulated screenshots is the
-// normal case, not abuse. It returns the number of images dropped.
+const omittedImagePlaceholder = "[image omitted: request exceeded the channel's per-request image limit]"
+
+type imageSlot struct {
+	msg    int
+	part   int
+	nested int // -1 for direct msg.content[part], >= 0 for msg.content[part].content[nested]
+}
+
+func collectImageSlots(messages []any) []imageSlot {
+	var slots []imageSlot
+	for mi, raw := range messages {
+		parts, ok := objArr(raw, "content")
+		if !ok {
+			continue
+		}
+		for pi, item := range parts {
+			if isImagePart(item) {
+				slots = append(slots, imageSlot{msg: mi, part: pi, nested: -1})
+				continue
+			}
+			if inner, ok := objArr(item, "content"); ok {
+				for ni, sub := range inner {
+					if isImagePart(sub) {
+						slots = append(slots, imageSlot{msg: mi, part: pi, nested: ni})
+					}
+				}
+			}
+		}
+	}
+	return slots
+}
+
+func placeholderLike(sample any) any {
+	if _, ok := sample.(*jsonx.Obj); ok {
+		ph := jsonx.NewObj()
+		ph.Set("type", "text")
+		ph.Set("text", omittedImagePlaceholder)
+		return ph
+	}
+	return map[string]any{"type": "text", "text": omittedImagePlaceholder}
+}
+
+// TrimImages drops the OLDEST images in-place until the request fits the model's
+// ceiling, and reports what it removed. Supports both *jsonx.Obj (from
+// jsonx.UnmarshalObj) and map[string]any, including images nested inside
+// tool_result content arrays.
 func TrimImages(messages []any, limit int) (dropped int, kept int) {
+	trimmed, dropped, kept := TrimImagesCopy(messages, limit)
+	if dropped > 0 {
+		copy(messages, trimmed)
+	}
+	return dropped, kept
+}
+
+// TrimImagesCopy drops the OLDEST images until the request fits the model's
+// ceiling, copying modified slices/objects on write so the caller's original
+// payload is never mutated.
+func TrimImagesCopy(messages []any, limit int) (out []any, dropped int, kept int) {
 	if limit <= 0 {
 		// Includes the "model has no image input" case (ImageCapNone < 0):
 		// the default budget applies and the upstream refusal is the answer.
 		limit = DefaultMaxRequestImages
 	}
-	total := CountImages(messages)
+	slots := collectImageSlots(messages)
+	total := len(slots)
 	if total <= limit {
-		return 0, total
+		return messages, 0, total
 	}
-	// Collect the image slots newest-first: we must keep the newest ones
-	// because they describe the turn being asked about.
-	type slot struct{ msg, part int }
-	var slots []slot
-	for mi, raw := range messages {
-		msg, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		parts, ok := msg["content"].([]any)
-		if !ok {
-			continue
-		}
-		for pi, item := range parts {
-			part, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			typ, _ := part["type"].(string)
-			if ImagePartTypes[typ] && (ImageURL(part) != "" || typ != "image_url") {
-				slots = append(slots, slot{mi, pi})
-			}
-		}
+	dropCount := total - limit
+	// Group drops by message -> part -> nested indices.
+	type partDrops struct {
+		direct bool
+		nested map[int]bool
 	}
-	// Keep the last `limit` slots, drop the rest, oldest first.
-	dropCount := len(slots) - limit
+	byMsg := map[int]map[int]*partDrops{}
 	for i := 0; i < dropCount; i++ {
 		s := slots[i]
-		msg, ok := messages[s.msg].(map[string]any)
+		pm := byMsg[s.msg]
+		if pm == nil {
+			pm = map[int]*partDrops{}
+			byMsg[s.msg] = pm
+		}
+		pd := pm[s.part]
+		if pd == nil {
+			pd = &partDrops{}
+			pm[s.part] = pd
+		}
+		if s.nested < 0 {
+			pd.direct = true
+		} else {
+			if pd.nested == nil {
+				pd.nested = map[int]bool{}
+			}
+			pd.nested[s.nested] = true
+		}
+	}
+
+	out = make([]any, len(messages))
+	copy(out, messages)
+	for mi, pm := range byMsg {
+		parts, ok := objArr(out[mi], "content")
 		if !ok {
 			continue
 		}
-		parts, ok := msg["content"].([]any)
-		if !ok || s.part >= len(parts) {
-			continue
+		newParts := make([]any, len(parts))
+		copy(newParts, parts)
+		for pi, pd := range pm {
+			if pi >= len(newParts) {
+				continue
+			}
+			if pd.direct {
+				newParts[pi] = placeholderLike(newParts[pi])
+				dropped++
+				continue
+			}
+			if len(pd.nested) > 0 {
+				inner, ok := objArr(newParts[pi], "content")
+				if !ok {
+					continue
+				}
+				newInner := make([]any, len(inner))
+				copy(newInner, inner)
+				for ni := range pd.nested {
+					if ni < len(newInner) {
+						newInner[ni] = placeholderLike(newInner[ni])
+						dropped++
+					}
+				}
+				newParts[pi] = setObjFieldCopy(newParts[pi], "content", newInner)
+			}
 		}
-		parts[s.part] = map[string]any{"type": "text", "text": "[image omitted: request exceeded the channel's per-request image limit]"}
-		msg["content"] = parts
-		dropped++
+		out[mi] = setObjFieldCopy(out[mi], "content", newParts)
 	}
-	return dropped, limit
+	return out, dropped, total - dropped
+}
+
+func setObjFieldCopy(raw any, key string, val any) any {
+	switch o := raw.(type) {
+	case *jsonx.Obj:
+		if o == nil {
+			return raw
+		}
+		c := o.Clone()
+		c.Set(key, val)
+		return c
+	case map[string]any:
+		if o == nil {
+			return raw
+		}
+		c := cloneMap(o)
+		c[key] = val
+		return c
+	default:
+		return raw
+	}
 }

@@ -1,6 +1,11 @@
 package openai
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -8,6 +13,8 @@ import (
 	"wb2api/internal/pool"
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/mistral"
 )
 
@@ -134,5 +141,159 @@ func TestMistralOutboundMetadataFollowsActiveScopeWithoutMutatingPayload(t *test
 	}
 	if mistral.HasRoutingMetadata(studioObj) {
 		t.Fatalf("studio outbound must not stamp vibe routing metadata: %s", outStudio.body)
+	}
+
+	// Alias model already normalised on q.model (by normaliseModelName) must
+	// still overwrite payload["model"] on the wire body without mutating payload.
+	aliasPayload, err := jsonx.UnmarshalObj([]byte(`{"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qAlias := &request{realm: realm.Mistral, model: "deepseek-v4-1-flash-1017", clientModel: "deepseek-v4.1-flash-1017", payload: aliasPayload}
+	outAlias := h.buildOutbound(qAlias, vibeRec, "req-alias")
+	if outAlias.err != nil {
+		t.Fatalf("alias outbound err: %v", outAlias.err)
+	}
+	aliasOutObj, err := jsonx.UnmarshalObj(outAlias.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := aliasOutObj.Str("model"); got != "deepseek-v4-1-flash-1017" {
+		t.Fatalf("wire model = %q, want deepseek-v4-1-flash-1017", got)
+	}
+	if orig, _ := aliasPayload.Str("model"); orig != "deepseek-v4.1-flash-1017" {
+		t.Fatalf("caller alias payload mutated to %q", orig)
+	}
+}
+
+func TestMistralWhitelistAppliesAcrossAllThreeProtocols(t *testing.T) {
+	t.Setenv("WB_ENABLE_ANTHROPIC_MESSAGES", "1")
+	var captured []map[string]any
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		captured = append(captured, doc)
+		stream, _ := doc["stream"].(bool)
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-v4-1-flash-1017\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`))
+	}))
+	defer upSrv.Close()
+	t.Setenv("WB_MISTRAL_BASE", upSrv.URL)
+
+	rec := mistral.AdoptKey(&accounts.Record{UID: "ms-proto", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_proto_test_key_123456", mistral.ScopeVibe, 300)
+	p := pool.New([]*accounts.Record{rec})
+	st := settings.Open(t.TempDir())
+	up := upstream.NewManager(upstream.DefaultTimeouts())
+	chatH := &Handler{Pool: p, Up: up, Settings: st}
+
+	cases := []struct {
+		name    string
+		handler http.Handler
+		body    string
+	}{
+		{
+			name:    "chat",
+			handler: chatH,
+			body: `{
+				"model":"deepseek-v4.1-flash-1017",
+				"stream":false,
+				"chat_template_kwargs":{"enable_thinking":true},
+				"service_tier":"default",
+				"store":true,
+				"user":"u1",
+				"max_tokens":32,
+				"max_completion_tokens":64,
+				"prompt_cache_key":"pk-1",
+				"messages":[
+					{"role":"developer","content":"sys","startsNewUserRequest":true},
+					{"role":"user","content":"hi","agent":"trae","conversationRequestId":"c1","skipRun":false,"compactType":"auto","isCompactInternal":true},
+					{"role":"assistant","content":"ok","cot_id":"c1","cot_summary":"s","reasoning_content":"r"},
+					{"role":"user","content":"go"}
+				],
+				"tools":[{"type":"function","cache_control":{"type":"ephemeral"},"function":{"name":"f","strict":true,"parameters":{"type":"object","properties":{"cache_control":{"type":"string"}}}}}]
+			}`,
+		},
+		{
+			name:    "responses",
+			handler: &Responses{Chat: chatH},
+			body: `{
+				"model":"deepseek-v4.1-flash-1017",
+				"store":true,
+				"service_tier":"default",
+				"input":[{"role":"developer","content":"sys"},{"role":"user","content":"hi"}]
+			}`,
+		},
+		{
+			name:    "messages",
+			handler: &Messages{Chat: chatH},
+			body: `{
+				"model":"deepseek-v4.1-flash-1017",
+				"max_tokens":32,
+				"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]
+			}`,
+		},
+	}
+
+	for i, tc := range cases {
+		srv := httptest.NewServer(tc.handler)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Realm", realm.Mistral)
+		resp, err := http.DefaultClient.Do(req)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.name, resp.StatusCode, respBody)
+		}
+		if len(captured) <= i {
+			t.Fatalf("%s: upstream did not receive request", tc.name)
+		}
+		doc := captured[i]
+		if doc["model"] != "deepseek-v4-1-flash-1017" {
+			t.Fatalf("%s: wire model = %v, want deepseek-v4-1-flash-1017", tc.name, doc["model"])
+		}
+		for _, badTop := range []string{"chat_template_kwargs", "service_tier", "store", "user", "max_completion_tokens"} {
+			if _, exists := doc[badTop]; exists {
+				t.Fatalf("%s: leaked top-level key %q", tc.name, badTop)
+			}
+		}
+		msgs, _ := doc["messages"].([]any)
+		for mi, rawMsg := range msgs {
+			m, _ := rawMsg.(map[string]any)
+			if m["role"] == "developer" {
+				t.Fatalf("%s: messages[%d] role developer was not normalized", tc.name, mi)
+			}
+			for _, badMsg := range []string{"startsNewUserRequest", "agent", "conversationRequestId", "skipRun", "compactType", "isCompactInternal", "cot_id", "cot_summary", "reasoning_content", "cache_control"} {
+				if _, exists := m[badMsg]; exists {
+					t.Fatalf("%s: messages[%d] leaked %q", tc.name, mi, badMsg)
+				}
+			}
+		}
+		if tc.name == "chat" {
+			if doc["prompt_cache_key"] != "pk-1" {
+				t.Fatalf("chat: prompt_cache_key lost: %v", doc["prompt_cache_key"])
+			}
+			tools, _ := doc["tools"].([]any)
+			t0 := tools[0].(map[string]any)
+			fn := t0["function"].(map[string]any)
+			if _, exists := fn["strict"]; exists {
+				t.Fatal("chat: tools[0].function.strict leaked")
+			}
+			props := fn["parameters"].(map[string]any)["properties"].(map[string]any)
+			if _, exists := props["cache_control"]; !exists {
+				t.Fatal("chat: tools[0].function.parameters.properties.cache_control was modified")
+			}
+		}
 	}
 }

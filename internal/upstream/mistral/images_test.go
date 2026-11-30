@@ -173,3 +173,62 @@ func TestPrepareBodyTrimsBeforeTheUpstreamRefuses(t *testing.T) {
 		t.Fatalf("wire body carries %d images, want %d\n%s", got, DefaultMaxRequestImages, body)
 	}
 }
+
+func TestPrepareBodyTrimsJSONXUnmarshaledDeepSeek25Images(t *testing.T) {
+	// Reproduce exact HTTP ingress: jsonx.UnmarshalObj produces *jsonx.Obj for
+	// every message, content block, nested tool_result block, and image_url.
+	var msgs []map[string]any
+	for i := 0; i < 20; i++ {
+		msgs = append(msgs, map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": "turn"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURL}},
+			},
+		})
+	}
+	// Plus 5 nested tool_result images (total = 25 > DeepSeek's 20 ceiling).
+	var nested []any
+	for i := 0; i < 5; i++ {
+		nested = append(nested, map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURL}})
+	}
+	msgs = append(msgs, map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "t-1", "content": nested},
+		},
+	})
+	rawBytes, err := json.Marshal(map[string]any{
+		"model":    "deepseek-v4.1-flash-1017",
+		"messages": msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := jsonx.UnmarshalObj(rawBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMsgs, _ := payload.Arr("messages")
+	if got := CountImages(origMsgs); got != 25 {
+		t.Fatalf("CountImages(*jsonx.Obj) = %d, want 25", got)
+	}
+
+	body, _, err := PrepareBody(payload, "deepseek-v4-1-flash-1017", 0)
+	if err != nil {
+		t.Fatalf("PrepareBody: %v", err)
+	}
+	// Caller's original payload must not be mutated.
+	if got := CountImages(origMsgs); got != 25 {
+		t.Fatalf("caller payload mutated: CountImages = %d, want 25", got)
+	}
+
+	outObj, err := jsonx.UnmarshalObj(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outMsgs, _ := outObj.Arr("messages")
+	if got := CountImages(outMsgs); got != ImageCapDeepSeek {
+		t.Fatalf("trimmed wire body carries %d images, want %d", got, ImageCapDeepSeek)
+	}
+}

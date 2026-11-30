@@ -1033,21 +1033,16 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		if s := mistral.ScopeName(q.mistralScope); s != "" {
 			activeScope = s
 		}
+		payload = payload.Clone()
+		payload.Set("model", wireModel)
 		if activeScope != mistral.ScopeStudio {
-			payload = mistral.StampMetadata(payload.Clone(), q.sessionKey, q.turnID)
+			payload = mistral.StampMetadata(payload, q.sessionKey, q.turnID)
+		} else {
+			payload.Delete(mistral.MetadataKey)
 		}
 		body, removedPromptTokens, err := mistral.PrepareBody(payload, wireModel, limit)
 		if err != nil {
 			return outbound{err: err}
-		}
-		// The wire body must carry the canonical model id.
-		if wireModel != q.model {
-			if obj, oerr := jsonx.UnmarshalObj(body); oerr == nil {
-				obj.Set("model", wireModel)
-				if raw, merr := jsonx.MarshalPy(obj); merr == nil {
-					body = raw
-				}
-			}
 		}
 		return outbound{body: body, removedPromptTokens: removedPromptTokens}
 	}

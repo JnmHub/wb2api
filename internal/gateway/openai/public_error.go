@@ -61,6 +61,13 @@ func publicUpstreamDetail(status int, body []byte) string {
 	switch {
 	case has("context length", "context_length", "prompt too long", "too many tokens", "maximum context"):
 		return "request context exceeds the model's maximum context length"
+	case has("number of images exceeds", "maximum allowed of", "too many images"):
+		if n := extractMaxImagesLimit(lower); n != "" {
+			return fmt.Sprintf("request exceeds the model's maximum allowed number of images (max %s)", n)
+		}
+		return "request exceeds the model's maximum allowed number of images"
+	case has("image input is not enabled"):
+		return "image input is not supported by this model"
 	case has("no such model", "model not found", "unsupported model"):
 		return "model not found or unsupported by upstream"
 	case has("session") && has("not found", "expired"):
@@ -92,4 +99,20 @@ func withUpstreamCode(message, code string) string {
 		return message
 	}
 	return message + " (" + code + ")"
+}
+
+// extractMaxImagesLimit parses a pure-digit ceiling from phrases like
+// "maximum allowed of 20." without ever echoing arbitrary upstream text.
+func extractMaxImagesLimit(lower string) string {
+	const marker = "maximum allowed of "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := lower[idx+len(marker):]
+	end := 0
+	for end < len(rest) && end < 6 && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	return rest[:end]
 }
