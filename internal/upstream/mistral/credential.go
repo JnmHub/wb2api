@@ -3,6 +3,7 @@ package mistral
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -435,10 +436,10 @@ func Discover(ctx context.Context, client *Client, rec *accounts.Record, save fu
 	return models, nil
 }
 
-// ProbeBalance refreshes the plan/credit figures of one key. The public API
-// answers with the plan name only on most deployments, so a deployment that
-// reports no credit figure returns HasCredit=false and the caller falls back to
-// the local estimate.
+// ProbeBalance refreshes the official budget & plan figures of one key.
+// It queries GET /v1/billing/budget first (which returns real Vibe and API
+// usage_percentage + initial_budget on official api.mistral.ai) and falls back
+// to GET /v1/billing/subscription on deployments that do not route /budget.
 func ProbeBalance(ctx context.Context, client *Client, rec *accounts.Record) (*Plan, error) {
 	cred := CredentialOf(rec)
 	if cred.Key == "" {
@@ -447,7 +448,31 @@ func ProbeBalance(ctx context.Context, client *Client, rec *accounts.Record) (*P
 	if client == nil {
 		client = New(nil)
 	}
-	return client.Subscription(ctx, cred.Key)
+	snap, err := client.Budget(ctx, cred.Key)
+	if err == nil && snap != nil {
+		scope := ScopeOfRecord(rec)
+		active, _ := snap.ActiveDetail(scope)
+		plan := &Plan{
+			Name:        snap.PlanName,
+			Status:      snap.PlanStatus,
+			PaygEnabled: snap.PaygEnabledFor(scope),
+			Budget:      snap,
+		}
+		if active != nil {
+			plan.CreditUSD = active.RemainingUSD
+			plan.HasCredit = true
+		}
+		return plan, nil
+	}
+	if errors.Is(err, ErrKeyRejected) || errors.Is(err, ErrBillingForbidden) {
+		return nil, err
+	}
+	// Fallback to /v1/billing/subscription for non-official proxies or older mocks.
+	subPlan, subErr := client.Subscription(ctx, cred.Key)
+	if subErr == nil {
+		return subPlan, nil
+	}
+	return nil, err
 }
 
 // ChatBody renders the outbound body of one attempt from a decoded

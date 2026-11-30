@@ -143,6 +143,17 @@ export interface Account {
   model_caps?: unknown
 }
 
+export interface MistralOfficialBudgetDetail {
+  initial_budget: number
+  usage_percentage: number
+  used_usd: number
+  remaining_usd: number
+  currency?: string
+  reset_at?: string
+  reset_unix?: number
+  payg_enabled?: boolean
+}
+
 export interface MistralBudget {
   scope: string
   scope_label: string
@@ -156,6 +167,12 @@ export interface MistralBudget {
   last_used: number
   requests: number
   rejected?: string
+  official?: boolean
+  plan?: string
+  payg_enabled?: boolean
+  billing_probed_at?: number
+  vibe_official?: MistralOfficialBudgetDetail
+  api_official?: MistralOfficialBudgetDetail
 }
 
 /** One channel's aggregated state for the accounts page. */

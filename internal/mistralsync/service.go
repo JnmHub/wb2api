@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 // DefaultCatalogueInterval is how long one key's catalogue is trusted.
 const DefaultCatalogueInterval = 12 * time.Hour
 
+// DefaultBalanceInterval is how often Mistral official /v1/billing/budget is refreshed.
+const DefaultBalanceInterval = 1 * time.Hour
+
 // Service is the channel's operation surface, shared by the panel, the scheduler
 // and the background scan so none of them implements the same call twice.
 type Service struct {
@@ -41,8 +45,12 @@ type Service struct {
 
 	// Client overrides the upstream client (tests, staging).
 	Client *mistral.Client
+	// ClientFor leases a proxy-aware HTTP client per account when Client is nil.
+	ClientFor func(*pool.Account) *http.Client
 	// Interval overrides DefaultCatalogueInterval.
 	Interval time.Duration
+	// BalanceInterval overrides DefaultBalanceInterval.
+	BalanceInterval time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
 
@@ -71,9 +79,21 @@ func (s *Service) interval() time.Duration {
 	return DefaultCatalogueInterval
 }
 
-func (s *Service) client() *mistral.Client {
+func (s *Service) balanceInterval() time.Duration {
+	if s.BalanceInterval > 0 {
+		return s.BalanceInterval
+	}
+	return DefaultBalanceInterval
+}
+
+func (s *Service) clientFor(acc *pool.Account) *mistral.Client {
 	if s.Client != nil {
 		return s.Client
+	}
+	if s.ClientFor != nil && acc != nil {
+		if hc := s.ClientFor(acc); hc != nil {
+			return mistral.New(hc)
+		}
 	}
 	return mistral.New(nil)
 }
@@ -94,7 +114,7 @@ func (s *Service) Discover(ctx context.Context, acc *pool.Account) ([]mistral.Mo
 	}
 	defer s.unlock(acc.UID)
 
-	models, err := mistral.Discover(ctx, s.client(), rec, s.persist)
+	models, err := mistral.Discover(ctx, s.clientFor(acc), rec, s.persist)
 	if err != nil {
 		if errors.Is(err, mistral.ErrKeyRejected) && s.Persist != nil {
 			_ = s.Persist(mistral.WithRejection(rec, "Key 被上游拒绝", s.now()))
@@ -109,9 +129,8 @@ func (s *Service) Discover(ctx context.Context, acc *pool.Account) ([]mistral.Mo
 	return models, nil
 }
 
-// Balance refreshes the plan/credit figures of one key. A deployment that
-// reports no credit figure returns a plan with HasCredit=false; the caller keeps
-// its local estimate.
+// Balance refreshes the official /v1/billing/budget (and /v1/billing/subscription)
+// figures of one key, synchronizing both the live pool record and disk storage.
 func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan, error) {
 	if acc == nil {
 		return nil, errors.New("账号不存在")
@@ -120,22 +139,75 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 	if !realm.IsMistral(rec.Realm) {
 		return nil, errors.New("仅 mistral 渠道支持额度查询")
 	}
-	plan, err := mistral.ProbeBalance(ctx, s.client(), rec)
+	plan, err := mistral.ProbeBalance(ctx, s.clientFor(acc), rec)
 	if err != nil {
 		return plan, err
 	}
-	if plan != nil && s.Persist != nil {
-		_ = s.Persist(mistral.WithMistralFields(rec, func(fields map[string]any) {
-			fields["plan"] = plan.Name
-			if plan.HasCredit {
-				fields["creditUsd"] = plan.CreditUSD
-			} else {
-				delete(fields, "creditUsd")
+	now := s.now()
+	if plan != nil {
+		apply := func(r *accounts.Record) {
+			if plan.Budget != nil {
+				*r = *mistral.ApplyBudgetSnapshot(r, plan.Budget, now)
+				return
 			}
-			fields["billingProbedAt"] = s.now().Unix()
-		}))
+			*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
+				if plan.Name != "" {
+					fields["plan"] = plan.Name
+				}
+				if plan.HasCredit {
+					fields["creditUsd"] = plan.CreditUSD
+				} else {
+					delete(fields, "creditUsd")
+				}
+				fields["billingProbedAt"] = now.Unix()
+			})
+		}
+		var updated *accounts.Record
+		if s.Pool != nil {
+			updated, _ = s.Pool.Update(acc.UID, apply)
+		} else {
+			cp := *rec
+			apply(&cp)
+			updated = &cp
+		}
+		if updated != nil && s.Persist != nil {
+			_ = s.Persist(updated)
+		}
+		if (plan.HasCredit && plan.CreditUSD > 0) || plan.PaygEnabled {
+			acc.ReviveBalanceCooldown()
+		}
 	}
-	return plan, err
+	return plan, nil
+}
+
+// BalanceDue reports whether one key's official budget snapshot is stale.
+func (s *Service) BalanceDue(acc *pool.Account, now time.Time) bool {
+	if acc == nil {
+		return false
+	}
+	rec := acc.Record()
+	if !realm.IsMistral(rec.Realm) || !rec.IsEnabled() {
+		return false
+	}
+	if mistral.CredentialOf(rec).Key == "" || mistral.RejectedReason(rec) != "" {
+		return false
+	}
+	fields := mistral.MistralFields(rec)
+	if raw, ok := fields["billingProbedAt"]; ok {
+		var ts int64
+		switch t := raw.(type) {
+		case float64:
+			ts = int64(t)
+		case int64:
+			ts = t
+		case int:
+			ts = int64(t)
+		}
+		if ts > 0 && now.Sub(time.Unix(ts, 0)) < s.balanceInterval() {
+			return false
+		}
+	}
+	return true
 }
 
 // CatalogueDue reports whether one key's catalogue is stale. A key that has
@@ -210,14 +282,24 @@ func (s *Service) Scan(ctx context.Context) int {
 		// Roll the monthly allowance first: a key that came back this month must
 		// not stay parked behind the old period's 402.
 		s.RollAllowance(acc, now)
-		if !s.CatalogueDue(acc, now) {
-			continue
+		did := false
+		if s.CatalogueDue(acc, now) {
+			if _, err := s.Discover(ctx, acc); err != nil {
+				s.logger().Warn("mistral catalogue refresh failed", "account", acc.UID, "err", err)
+			} else {
+				did = true
+			}
 		}
-		if _, err := s.Discover(ctx, acc); err != nil {
-			s.logger().Warn("mistral catalogue refresh failed", "account", acc.UID, "err", err)
-			continue
+		if s.BalanceDue(acc, now) {
+			if _, err := s.Balance(ctx, acc); err != nil {
+				s.logger().Debug("mistral official budget refresh skipped/failed", "account", acc.UID, "err", err)
+			} else {
+				did = true
+			}
 		}
-		n++
+		if did {
+			n++
+		}
 	}
 	return n
 }
@@ -233,7 +315,11 @@ func (s *Service) Run(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	}
-	t := time.NewTicker(s.interval() / 4)
+	tick := s.balanceInterval()
+	if catTick := s.interval() / 4; catTick > 0 && catTick < tick {
+		tick = catTick
+	}
+	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
 		s.Scan(ctx)

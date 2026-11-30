@@ -307,7 +307,12 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                 {/* The heading carries the contract in its own words (a USD
                     allowance, not credits) so the block is unmistakable next to
                     the credit info every other channel shows. */}
-                <Typography.Text type="secondary">Mistral 额度（USD，每月 1 日刷新）</Typography.Text>
+                <Space size={6} wrap style={{ marginBottom: 2 }}>
+                  <Typography.Text type="secondary">Mistral 额度（USD，每月 1 日刷新）</Typography.Text>
+                  {m.official ? <Tag color="green">官方实时</Tag> : <Tag>本地估算</Tag>}
+                  {m.plan && <Tag color="blue">{m.plan}</Tag>}
+                  {m.payg_enabled && <Tag color="purple">PAYG</Tag>}
+                </Space>
                 <div style={{ marginTop: 6 }}>
                   <Space size={6} wrap>
                     <Segmented
@@ -337,8 +342,22 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                   percent={Math.min(100, Math.round(m.used_pct))}
                   size="small"
                   status={m.exhausted ? 'exception' : 'normal'}
-                  format={() => `${usd(m.spent_usd)} / ${usd(m.face_usd, 0)}`}
+                  format={() => `${usd(m.spent_usd)} / ${usd(m.face_usd, m.face_usd >= 10 && Number.isInteger(m.face_usd) ? 0 : 2)}`}
                 />
+                {m.official && (m.vibe_official || m.api_official) && (
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '4px 0' }}>
+                    {[
+                      m.vibe_official
+                        ? `官方 Vibe：剩 ${usd(m.vibe_official.remaining_usd)} / ${usd(m.vibe_official.initial_budget, 0)}（已用 ${m.vibe_official.usage_percentage}%）`
+                        : '',
+                      m.api_official
+                        ? `官方直连：剩 ${usd(m.api_official.remaining_usd)} / ${usd(m.api_official.initial_budget, 0)}（已用 ${m.api_official.usage_percentage}%）`
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </Typography.Paragraph>
+                )}
                 <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: 0 }}>
                   Vibe 额度用尽后网关优先改用直连额度继续服务，两份都为空才冷却到月初。切换后这里随之更新。
                 </Typography.Paragraph>

@@ -589,7 +589,6 @@ func discoverMistralList(ctx context.Context, acc *pool.Account, persist func(*a
 // estimate either way (the only exact budget signal an API key gets is a 402).
 func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[string]any {
 	out := map[string]any{"ok": false, "msg": "", "error": ""}
-	rec := acc.Record()
 	var plan *mistral.Plan
 	if o.Mistral != nil {
 		p, err := o.Mistral.Balance(ctx, acc)
@@ -597,11 +596,19 @@ func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[
 		if err != nil {
 			out["error"] = err.Error()
 		}
-	} else if p, err := mistral.ProbeBalance(ctx, mistral.New(nil), rec); err == nil {
-		plan = p
 	} else {
-		out["error"] = err.Error()
+		var cli *mistral.Client
+		if o.Up != nil {
+			cli = mistral.New(o.Up.LeaseHTTPClient(acc.UID, acc.Proxy()))
+		}
+		if p, err := mistral.ProbeBalance(ctx, cli, acc.Record()); err == nil {
+			plan = p
+		} else {
+			out["error"] = err.Error()
+		}
 	}
+	// Re-read after Balance updated the live pool record with official figures.
+	rec := acc.Record()
 	scope := pool.ScopeLabel(mistral.ScopeOfRecord(rec))
 	face := mistral.FaceUSDOf(rec)
 	spent := mistral.ReadUsage(rec).SpentUSD
@@ -616,6 +623,7 @@ func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[
 	out["ok"] = out["error"] == ""
 	if plan != nil {
 		out["plan"] = plan.Name
+		out["payg_enabled"] = plan.PaygEnabled
 		if plan.HasCredit {
 			out["credit_usd"] = plan.CreditUSD
 		}
@@ -624,7 +632,16 @@ func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[
 		out["msg"] = fmt.Sprintf("%s；本地估算剩 $%.2f / $%.2f", msg, left, face)
 		return out
 	}
-	if plan != nil && plan.HasCredit {
+	if plan != nil && plan.Budget != nil {
+		extra := ""
+		if plan.Name != "" {
+			extra = " · " + plan.Name
+		}
+		if plan.PaygEnabled {
+			extra += " · PAYG"
+		}
+		out["msg"] = fmt.Sprintf("%s：官方实时余额 $%.2f / $%.2f（已用 $%.2f%s）", scope, left, face, spent, extra)
+	} else if plan != nil && plan.HasCredit {
 		out["msg"] = fmt.Sprintf("%s：官方余额 $%.2f，本地估算剩 $%.2f / $%.2f", scope, plan.CreditUSD, left, face)
 	} else {
 		out["msg"] = fmt.Sprintf("%s：本地估算剩 $%.2f / $%.2f（上游不返回余额）", scope, left, face)

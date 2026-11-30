@@ -27,6 +27,13 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 	face := mistral.FaceUSDOf(rec)
 	usage := mistral.ReadUsage(rec)
 	left, _ := mistral.RemainingUSD(rec)
+	fields := mistral.MistralFields(rec)
+	payg, _ := fields["paygEnabled"].(bool)
+	planName := mistral.MistralStringOf(fields, "plan")
+	refreshAt := mistralMonthStart(now).Unix()
+	if rawReset, ok := numberOf(fields["resetAt"]); ok && rawReset > float64(now.Unix()) {
+		refreshAt = int64(rawReset)
+	}
 	usedPct := 0.0
 	if face > 0 {
 		usedPct = math.Min(100, usage.SpentUSD/face*100)
@@ -38,13 +45,27 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 		"spent_usd":   round2(usage.SpentUSD),
 		"left_usd":    round2(left),
 		"used_pct":    round2(usedPct),
-		"exhausted":   left <= 0,
-		// The renewal the panel prints on a parked key: the budgets refresh on
-		// the first day of the next month, UTC.
-		"refresh_at": mistralMonthStart(now).Unix(),
-		"last_used":  usage.LastUsed.Unix(),
-		"requests":   usage.Requests,
-		"rejected":   mistral.RejectedReason(rec),
+		"exhausted":   !payg && left <= 0,
+		// The renewal the panel prints on a parked key: official reset_at when
+		// reported by /v1/billing/budget, otherwise first day of next month UTC.
+		"refresh_at":   refreshAt,
+		"last_used":    usage.LastUsed.Unix(),
+		"requests":     usage.Requests,
+		"rejected":     mistral.RejectedReason(rec),
+		"plan":         planName,
+		"payg_enabled": payg,
+	}
+	if ts, ok := numberOf(fields["billingProbedAt"]); ok && ts > 0 {
+		out["billing_probed_at"] = int64(ts)
+	}
+	if official, ok := fields["officialBudget"].(map[string]any); ok {
+		out["official"] = true
+		if v, ok := official["vibe"].(map[string]any); ok {
+			out["vibe_official"] = v
+		}
+		if a, ok := official["api"].(map[string]any); ok {
+			out["api_official"] = a
+		}
 	}
 	return out
 }

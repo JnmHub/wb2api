@@ -114,14 +114,15 @@ func (c *Client) Models(ctx context.Context, key string) ([]Model, error) {
 	return out, nil
 }
 
-// Plan is the subscription state a Studio key reports. The public API answers
-// with the plan name only for some deployments; everything else is inferred.
+// Plan is the subscription and budget state a Mistral key reports.
 type Plan struct {
 	Name   string
 	Status string
-	// CreditUSD is the wallet figure the deployment reported, when it did.
-	CreditUSD float64
-	HasCredit bool
+	// CreditUSD is the remaining official budget (from /v1/billing/budget or /subscription).
+	CreditUSD   float64
+	HasCredit   bool
+	PaygEnabled bool
+	Budget      *BudgetSnapshot
 }
 
 // Subscription reads GET /v1/billing/subscription.

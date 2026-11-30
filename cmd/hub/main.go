@@ -772,7 +772,17 @@ func main() {
 	// The mistral channel has no chore and no refresh grant: its service only
 	// reads each key's own catalogue and plan figures. One service for the panel
 	// and the background scan.
-	mistralSvc := &mistralsync.Service{Pool: p, Persist: persist, Log: log}
+	mistralSvc := &mistralsync.Service{
+		Pool:    p,
+		Persist: persist,
+		Log:     log,
+		ClientFor: func(acc *pool.Account) *http.Client {
+			if acc == nil {
+				return nil
+			}
+			return up.LeaseHTTPClient(acc.UID, acc.Proxy())
+		},
+	}
 	accountsAPI.Mistral = mistralSvc
 	background.start(func() { mistralSvc.Run(bg) })
 	log.Info("codearts session gate enabled", "slots_per_account", realm.CodeArtsInflight())

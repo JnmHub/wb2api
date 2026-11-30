@@ -878,7 +878,9 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 					return
 				}
 				fields["scope"] = scope
-				fields["faceUsd"] = mistral.FaceFor(scope)
+				if !mistral.SyncScopeFromOfficial(fields, scope) {
+					fields["faceUsd"] = mistral.FaceFor(scope)
+				}
 			})
 		}), nil
 	case "set_product":

@@ -37,6 +37,8 @@ const (
 	ResponsesPath = "/v1/responses"
 	// ModelsPath lists the model catalogue for the key.
 	ModelsPath = "/v1/models"
+	// BudgetPath reports real-time Vibe & API monthly budget usage (mistral-vibe official API).
+	BudgetPath = "/v1/billing/budget"
 	// SubscriptionPath reports the plan of a Studio key.
 	SubscriptionPath = "/v1/billing/subscription"
 	// UsagePath reports month-to-date spend (only routed on some deployments).
