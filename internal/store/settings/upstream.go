@@ -1,33 +1,69 @@
 package settings
 
 import (
+	"encoding/json"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
+
+	"wb2api/internal/realm"
 )
 
 // Defaults of the "upstream" settings group (identical to the legacy values).
 const (
-	DefaultHeaderTimeoutSeconds = 120
-	DefaultIdleTimeoutSeconds   = 300
-	maxHistoryLimitMiB          = 1024
+	DefaultHeaderTimeoutSeconds            = 120
+	DefaultIdleTimeoutSeconds              = 300
+	DefaultRaccoonDeepSeekMinMaxTokens     = 32768
+	DefaultRaccoonDeepSeekDefaultLowEffort = true
+	maxHistoryLimitMiB                     = 1024
+	maxRaccoonDeepSeekMinMaxTokens         = 128000
 )
 
 // UpstreamConfig is the "upstream" settings group.
 type UpstreamConfig struct {
-	HeaderTimeout           time.Duration
-	IdleTimeout             time.Duration
-	CodeArtsHistoryLimitMiB float64
-	RaccoonHistoryLimitMiB  float64
-	DeviceToken             string
-	DeviceTokenFile         string
+	HeaderTimeout                   time.Duration
+	IdleTimeout                     time.Duration
+	CodeArtsHistoryLimitMiB         float64
+	RaccoonHistoryLimitMiB          float64
+	MistralHistoryLimitMiB          float64
+	RaccoonDeepSeekMinMaxTokens     int
+	RaccoonDeepSeekDefaultLowEffort bool
+	DeviceToken                     string
+	DeviceTokenFile                 string
 }
 
 const (
-	codeArtsHistoryLimitKey = "codearts_history_limit_mib"
-	raccoonHistoryLimitKey  = "raccoon_history_limit_mib"
+	codeArtsHistoryLimitKey            = "codearts_history_limit_mib"
+	raccoonHistoryLimitKey             = "raccoon_history_limit_mib"
+	mistralHistoryLimitKey             = "mistral_history_limit_mib"
+	raccoonDeepSeekMinMaxTokensKey     = "raccoon_deepseek_min_max_tokens"
+	raccoonDeepSeekDefaultLowEffortKey = "raccoon_deepseek_default_low_effort"
 )
+
+func parseRaccoonMinMaxTokens(v any) (int, bool) {
+	switch value := v.(type) {
+	case bool, string:
+		return 0, false
+	case int:
+		if value >= 0 && value <= maxRaccoonDeepSeekMinMaxTokens {
+			return value, true
+		}
+		return 0, false
+	case int64:
+		if value >= 0 && value <= maxRaccoonDeepSeekMinMaxTokens {
+			return int(value), true
+		}
+		return 0, false
+	default:
+		f, ok := numberFloat(v)
+		if !ok || f < 0 || f > maxRaccoonDeepSeekMinMaxTokens || float64(int(f)) != f {
+			return 0, false
+		}
+		return int(f), true
+	}
+}
 
 func parseHistoryLimit(v any) (float64, bool) {
 	var size float64
@@ -75,28 +111,66 @@ func (s *Store) UpstreamConfig() UpstreamConfig {
 	g, _ := s.View()["upstream"].(map[string]any)
 	codeArtsHistoryLimit, _ := parseHistoryLimit(g[codeArtsHistoryLimitKey])
 	raccoonHistoryLimit, _ := parseHistoryLimit(g[raccoonHistoryLimitKey])
+	mistralHistoryLimit, _ := parseHistoryLimit(g[mistralHistoryLimitKey])
+	raccoonMinMaxTokens := DefaultRaccoonDeepSeekMinMaxTokens
+	if raw, ok := g[raccoonDeepSeekMinMaxTokensKey]; ok && raw != nil {
+		if n, valid := parseRaccoonMinMaxTokens(raw); valid {
+			raccoonMinMaxTokens = n
+		}
+	}
+	raccoonDefaultLowEffort := DefaultRaccoonDeepSeekDefaultLowEffort
+	if b, ok := g[raccoonDeepSeekDefaultLowEffortKey].(bool); ok {
+		raccoonDefaultLowEffort = b
+	}
 	return UpstreamConfig{
-		HeaderTimeout:           time.Duration(positiveInt(g["header_timeout_seconds"], DefaultHeaderTimeoutSeconds)) * time.Second,
-		IdleTimeout:             time.Duration(positiveInt(g["idle_timeout_seconds"], DefaultIdleTimeoutSeconds)) * time.Second,
-		CodeArtsHistoryLimitMiB: codeArtsHistoryLimit,
-		RaccoonHistoryLimitMiB:  raccoonHistoryLimit,
-		DeviceToken:             trimmedString(g["device_token"]),
-		DeviceTokenFile:         trimmedString(g["device_token_file"]),
+		HeaderTimeout:                   time.Duration(positiveInt(g["header_timeout_seconds"], DefaultHeaderTimeoutSeconds)) * time.Second,
+		IdleTimeout:                     time.Duration(positiveInt(g["idle_timeout_seconds"], DefaultIdleTimeoutSeconds)) * time.Second,
+		CodeArtsHistoryLimitMiB:         codeArtsHistoryLimit,
+		RaccoonHistoryLimitMiB:          raccoonHistoryLimit,
+		MistralHistoryLimitMiB:          mistralHistoryLimit,
+		RaccoonDeepSeekMinMaxTokens:     raccoonMinMaxTokens,
+		RaccoonDeepSeekDefaultLowEffort: raccoonDefaultLowEffort,
+		DeviceToken:                     trimmedString(g["device_token"]),
+		DeviceTokenFile:                 trimmedString(g["device_token_file"]),
 	}
 }
 
-// PromptConfig is the gateway system-prompt mode.
-type PromptConfig struct {
-	Mode string // passthrough | custom | append
-	File string
-	// Sanitize is the structured rewrite strength applied to system prompts:
-	// off | identity | full. Empty reads as identity.
-	Sanitize string
+// PromptRule is one inline system-prompt rule targeting a channel or a
+// (channel, model) pair.
+type PromptRule struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	Realm   string `json:"realm"`           // channel id, or "" / "*" for global
+	Model   string `json:"model,omitempty"` // empty = all models; supports glob patterns
+	Mode    string `json:"mode"`            // append | custom
+	Content string `json:"content"`
+	Enabled bool   `json:"enabled"`
 }
 
-// PromptConfig returns the prompt group; anything invalid reads as passthrough.
+// PromptConfig is the gateway system-prompt configuration.
+type PromptConfig struct {
+	Mode    string // legacy global mode: passthrough | custom | append
+	File    string // legacy prompt file path
+	Content string // inline global prompt content (preferred over File when non-empty)
+	// Sanitize is the WorkBuddy default structured rewrite strength:
+	// off | identity | full. Empty reads as identity.
+	Sanitize string
+	// SanitizeByRealm holds per-channel sanitize overrides (realm -> off | identity | full).
+	SanitizeByRealm map[string]string
+	// Rules holds inline channel / channel+model prompt rules.
+	Rules []PromptRule
+}
+
+// PromptConfig returns the prompt group (O(1) lock-free cached lookup).
 func (s *Store) PromptConfig() PromptConfig {
-	g, _ := s.View()["prompt"].(map[string]any)
+	if s == nil {
+		return PromptConfig{Mode: "passthrough", Sanitize: "identity"}
+	}
+	return s.refresh().promptCfg
+}
+
+func parsePromptConfig(d Doc) PromptConfig {
+	g, _ := d["prompt"].(map[string]any)
 	mode := "passthrough"
 	if m, ok := g["mode"].(string); ok {
 		switch lm := strings.ToLower(strings.TrimSpace(m)); lm {
@@ -111,7 +185,174 @@ func (s *Store) PromptConfig() PromptConfig {
 			sanitize = lv
 		}
 	}
-	return PromptConfig{Mode: mode, File: trimmedString(g["file"]), Sanitize: sanitize}
+	byRealm := map[string]string{}
+	if rawMap, ok := g["sanitize_by_realm"].(map[string]any); ok {
+		for k, v := range rawMap {
+			rn := strings.ToLower(strings.TrimSpace(k))
+			sv, _ := v.(string)
+			sv = strings.ToLower(strings.TrimSpace(sv))
+			if rn != "" && (sv == "off" || sv == "identity" || sv == "full") {
+				byRealm[rn] = sv
+			}
+		}
+	}
+	var rules []PromptRule
+	if rawRules, ok := g["rules"]; ok && rawRules != nil {
+		if b, err := json.Marshal(rawRules); err == nil {
+			var parsed []PromptRule
+			if json.Unmarshal(b, &parsed) == nil {
+				for i, r := range parsed {
+					r = normalizePromptRule(r, i+1)
+					if r.Mode != "" {
+						rules = append(rules, r)
+					}
+				}
+			}
+		}
+	}
+	content, _ := g["content"].(string)
+	return PromptConfig{
+		Mode:            mode,
+		File:            trimmedString(g["file"]),
+		Content:         content,
+		Sanitize:        sanitize,
+		SanitizeByRealm: byRealm,
+		Rules:           rules,
+	}
+}
+
+func normalizePromptRule(r PromptRule, idx int) PromptRule {
+	r.ID = strings.TrimSpace(r.ID)
+	if r.ID == "" {
+		r.ID = "rule-" + randHex(4)
+		_ = idx
+	}
+	r.Name = strings.TrimSpace(r.Name)
+	r.Realm = strings.ToLower(strings.TrimSpace(r.Realm))
+	if r.Realm == "all" {
+		r.Realm = "*"
+	}
+	r.Model = strings.TrimSpace(r.Model)
+	switch strings.ToLower(strings.TrimSpace(r.Mode)) {
+	case "custom", "append":
+		r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
+	default:
+		r.Mode = ""
+	}
+	return r
+}
+
+// SanitizeFor returns the effective system-prompt sanitization level for one
+// channel. Only WorkBuddy (intl/cn) defaults to enabled (inheriting the global
+// sanitize setting, default "identity"); all other channels default to "off"
+// unless explicitly configured in SanitizeByRealm.
+func (c PromptConfig) SanitizeFor(realmName string) string {
+	rn := strings.ToLower(strings.TrimSpace(realmName))
+	if v, ok := c.SanitizeByRealm[rn]; ok && v != "" {
+		return v
+	}
+	if realm.Family(rn) == "workbuddy" {
+		if c.Sanitize != "" {
+			return c.Sanitize
+		}
+		return "identity"
+	}
+	return "off"
+}
+
+func matchPromptModel(pattern, model string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	m := strings.ToLower(strings.TrimSpace(model))
+	if p == "" || p == "*" {
+		return true
+	}
+	if p == m {
+		return true
+	}
+	ok, err := path.Match(p, m)
+	return err == nil && ok
+}
+
+// ResolvePromptFor resolves the effective (mode, text) for a given (realm, model).
+// Inline rules are checked first (most specific custom rule wins; matching
+// append rules are concatenated in order). If no inline rule matches, WorkBuddy
+// channels fall back to legacy global Mode/Content/File while non-WorkBuddy
+// channels remain passthrough.
+func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile func(PromptConfig) string) (string, string) {
+	rn := strings.ToLower(strings.TrimSpace(realmName))
+	type matched struct {
+		rule PromptRule
+		rank int // 0=global+all, 1=global+model, 2=realm+all, 3=realm+model
+		idx  int
+	}
+	var hits []matched
+	for i, r := range c.Rules {
+		if !r.Enabled || strings.TrimSpace(r.Content) == "" {
+			continue
+		}
+		isGlobal := r.Realm == "" || r.Realm == "*"
+		if !isGlobal && r.Realm != rn {
+			continue
+		}
+		hasModel := strings.TrimSpace(r.Model) != "" && strings.TrimSpace(r.Model) != "*"
+		if hasModel && !matchPromptModel(r.Model, model) {
+			continue
+		}
+		rank := 0
+		if !isGlobal {
+			rank += 2
+		}
+		if hasModel {
+			rank++
+		}
+		hits = append(hits, matched{rule: r, rank: rank, idx: i})
+	}
+	if len(hits) > 0 {
+		// Find highest-specificity custom rule, if any.
+		bestCustom := -1
+		for i, h := range hits {
+			if h.rule.Mode == "custom" {
+				if bestCustom < 0 || h.rank >= hits[bestCustom].rank {
+					bestCustom = i
+				}
+			}
+		}
+		if bestCustom >= 0 {
+			baseRank := hits[bestCustom].rank
+			parts := []string{hits[bestCustom].rule.Content}
+			for _, h := range hits {
+				if h.rule.Mode == "append" && h.rank >= baseRank {
+					parts = append(parts, h.rule.Content)
+				}
+			}
+			return "custom", strings.Join(parts, "\n\n")
+		}
+		// Only append rules matched: combine from broader to more specific.
+		parts := make([]string, 0, len(hits))
+		for targetRank := 0; targetRank <= 3; targetRank++ {
+			for _, h := range hits {
+				if h.rank == targetRank && h.rule.Mode == "append" {
+					parts = append(parts, h.rule.Content)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return "append", strings.Join(parts, "\n\n")
+		}
+	}
+	// Legacy global prompt fallback applies to WorkBuddy (and global inline content when set).
+	if realm.Family(rn) == "workbuddy" {
+		if c.Mode == "custom" || c.Mode == "append" {
+			if strings.TrimSpace(c.Content) != "" {
+				return c.Mode, c.Content
+			}
+			if fallbackFile != nil {
+				return c.Mode, fallbackFile(c)
+			}
+		}
+		return c.Mode, ""
+	}
+	return "passthrough", ""
 }
 
 type deviceTokenCache struct {

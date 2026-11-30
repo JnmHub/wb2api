@@ -160,7 +160,15 @@ body {
   margin-bottom: 12px;
 }
 
+/* The channel cards carry different amounts of detail (mistral adds two
+   allowance bars), so the row must equalise heights rather than letting each
+   card size to its own content. */
+.credit-row > .ant-col {
+  display: flex;
+}
+
 .credit-card {
+  width: 100%;
   height: 100%;
   border-radius: var(--ant-border-radius-lg, 10px);
 }

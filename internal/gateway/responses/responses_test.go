@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,6 +204,57 @@ func TestStream(t *testing.T) {
 		if got := s.Usage(); (got == nil) != (wantUsage == nil) {
 			t.Errorf("case %d usage presence: got %v want %v", i, got, wantUsage)
 		}
+	}
+}
+
+func TestStreamReasoningResumesAfterVisibleText(t *testing.T) {
+	env, _ := newEnv()
+	s := NewStream("m", Info{}, env)
+	var frames []Frame
+	for _, delta := range []*jsonx.Obj{
+		obj("reasoning_content", "先"),
+		obj("content", "甲"),
+		obj("reasoning_content", "又"),
+		obj("reasoning_content", "想"),
+		obj("content", "乙"),
+		obj("reasoning_content", "末"),
+	} {
+		frames = append(frames, s.Chunk(obj("choices", []any{obj("delta", delta)}))...)
+	}
+	frames = append(frames, s.Finish()...)
+
+	var transitions, summaries []string
+	for _, frame := range frames {
+		_, data, _ := strings.Cut(string(frame), "\ndata: ")
+		event := parse(t, []byte(data)).(*jsonx.Obj)
+		switch event.Get("type") {
+		case "response.reasoning_summary_text.delta":
+			transitions = append(transitions, jsonx.PyStr(event.Get("item_id"))+":"+jsonx.PyStr(event.Get("delta")))
+		case "response.reasoning_summary_text.done":
+			transitions = append(transitions, jsonx.PyStr(event.Get("item_id"))+":done")
+		case "response.output_text.delta":
+			transitions = append(transitions, "text:"+jsonx.PyStr(event.Get("delta")))
+		case "response.completed":
+			resp, _ := asObj(event.Get("response"))
+			if resp.Get("output_text") != "甲乙" {
+				t.Fatalf("visible output = %v", resp.Get("output_text"))
+			}
+			for _, raw := range resp.Get("output").([]any) {
+				item, _ := asObj(raw)
+				if item.Get("type") == "reasoning" {
+					summary, _ := asObj(item.Get("summary").([]any)[0])
+					summaries = append(summaries, jsonx.PyStr(summary.Get("text")))
+				}
+			}
+		}
+	}
+	want := []string{"rs_1:先", "rs_1:done", "text:甲", "rs_2:又", "rs_2:想", "rs_2:done", "text:乙", "rs_3:末", "rs_3:done"}
+	if !slices.Equal(transitions, want) || !slices.Equal(summaries, []string{"先", "又想", "末"}) {
+		t.Fatalf("reasoning transitions %v, final summaries %v", transitions, summaries)
+	}
+	details, _ := asObj(s.Usage().Get("completion_tokens_details"))
+	if !s.Estimated() || numOf(details.Get("reasoning_tokens")) != float64(estimateTokens("先又想末")) {
+		t.Fatalf("estimated usage did not retain all reasoning: %v", s.Usage())
 	}
 }
 

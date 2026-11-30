@@ -43,6 +43,8 @@ type Record struct {
 	ProxyLegacy        string
 	Enabled            any // legacy files may hold any JSON value; nil/absent means true
 	Weight             int
+	// MaxInflight is an optional per-account concurrency override (0 = inherit channel default).
+	MaxInflight        int
 	Note               string
 	DisabledModels     []string
 	RestrictedUntil    float64
@@ -128,7 +130,7 @@ var knownKeys = map[string]bool{
 	"uid": true, "nickname": true, "domain": true, "realm": true, "platform": true,
 	"product": true, "enterpriseId": true, "accessToken": true, "refreshToken": true,
 	"expiresAt": true, "addedAt": true, "source": true, "proxySlot": true, "proxy": true,
-	"enabled": true, "weight": true, "note": true, "disabledModels": true,
+	"enabled": true, "weight": true, "maxInflight": true, "note": true, "disabledModels": true,
 	"restrictedUntil": true, "credits": true, "lastCheckin": true, "lastDailyChat": true,
 	"lastActivityReport": true, "modelCaps": true, "modelCool": true, "modelCoolWhy": true,
 	"tasksEnabled": true, "tier": true,
@@ -271,6 +273,13 @@ func FromMap(data map[string]any, path string, now time.Time) *Record {
 			w = 100
 		}
 		r.Weight = w
+	}
+	if f, ok := toFloat(data["maxInflight"]); ok && f > 0 {
+		n := int(f)
+		if n > 10000 {
+			n = 10000
+		}
+		r.MaxInflight = n
 	}
 	if s, ok := data["note"].(string); ok {
 		s = strings.TrimSpace(s)

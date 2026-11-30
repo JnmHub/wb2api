@@ -13,6 +13,7 @@ import (
 	"wb2api/internal/gateway/openai"
 	"wb2api/internal/pool"
 	"wb2api/internal/pricing"
+	"wb2api/internal/realm"
 	"wb2api/internal/usage"
 	"wb2api/internal/usagedb"
 	"wb2api/internal/usageest"
@@ -55,7 +56,9 @@ func EventFromGateway(ev openai.UsageEvent, realmOf func(uid string) string) usa
 	if b, err := json.Marshal(latency); err == nil && string(b) != "{}" {
 		e.Extra = b
 	}
-	if ev.Outcome == "failed" && ev.Status >= 400 {
+	if ev.UpstreamDiagnostic != "" && (ev.Outcome == "failed" || ev.Outcome == "upstream_aborted") {
+		e.Error = ev.UpstreamDiagnostic
+	} else if ev.Outcome == "failed" && ev.Status >= 400 {
 		// The upstream business code is what tells two 400s apart; without it
 		// every rejection is the same string.
 		if ev.UpstreamCode != "" {
@@ -294,6 +297,11 @@ func (u *Usage) summary(w http.ResponseWriter, r *http.Request) {
 		out["by_"+by] = list
 		out["by_"+by+"_truncated"] = truncated
 	}
+	// Per-channel breakdown. A usage row only stores the realm string, so the
+	// panel used to render "intl / cn / codearts / …" as bare keys; this adds
+	// the display name, the family and a share of the totals so the usage page
+	// can group by channel without duplicating the label table in TypeScript.
+	out["channels"] = channelRows(out["by_realm"], total)
 	qs := u.DB.Stats()
 	out["queue"] = map[string]any{
 		"written": qs.Written, "dropped": qs.Dropped, "last_error": qs.LastError,
@@ -304,6 +312,55 @@ func (u *Usage) summary(w http.ResponseWriter, r *http.Request) {
 	// sink delivery/pending state are separately visible to dashboard operators.
 	out["durability"] = u.DB.Health()
 	writeJSON(w, http.StatusOK, out)
+}
+
+// channelRows decorates the realm grouping with what the panel needs to call it
+// a channel: a display label, its upstream family, and the share of the total.
+// Rows keep their order (highest usage first), and an unknown realm is passed
+// through with its raw key instead of being dropped.
+func channelRows(rows any, total usagedb.Agg) []map[string]any {
+	list, _ := rows.([]map[string]any)
+	out := make([]map[string]any, 0, len(list))
+	for _, row := range list {
+		key, _ := row["key"].(string)
+		name := realmLabelFor(key)
+		row["realm"] = key
+		row["label"] = name
+		row["family"] = realm.Family(key)
+		// Token share is the honest denominator for "how much did this channel
+		// cost me": credits are zero on free models and on channels that do not
+		// price calls at all.
+		if total.Total > 0 {
+			if v, ok := numberOf(row["total_tokens"]); ok {
+				row["token_share_pct"] = round2(v / float64(total.Total) * 100)
+			}
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// realmLabelFor is the server-side label table, kept identical to the panel's
+// realmLabel. Unknown realms read as their own key.
+func realmLabelFor(r string) string {
+	switch r {
+	case realm.Intl:
+		return "WorkBuddy 国际版"
+	case realm.CN:
+		return "WorkBuddy 国内版"
+	case realm.CodeArts:
+		return "华为 CodeArts"
+	case realm.Raccoon:
+		return "小浣熊"
+	case realm.Mistral:
+		return "Mistral"
+	case "":
+		return "未知渠道"
+	}
+	if c, ok := realm.CustomChannel(r); ok && c.Name != "" {
+		return c.Name
+	}
+	return r
 }
 
 func (u *Usage) series(w http.ResponseWriter, r *http.Request) {

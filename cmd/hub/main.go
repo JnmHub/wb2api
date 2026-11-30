@@ -42,6 +42,7 @@ import (
 	"wb2api/internal/jobs"
 	"wb2api/internal/leader"
 	"wb2api/internal/logbuf"
+	"wb2api/internal/mistralsync"
 	"wb2api/internal/ops"
 	"wb2api/internal/panelauth"
 	"wb2api/internal/platform/pg"
@@ -196,6 +197,43 @@ func main() {
 	bg, stopBG := context.WithCancel(context.Background())
 	var background backgroundTasks
 	var backgroundJoins []func()
+
+	// Open settings and sync custom channels into the realm registry BEFORE
+	// loading accounts, so custom-channel records resolve their channel metadata
+	// cleanly on restart.
+	var st *settings.Store
+	if pgDB != nil {
+		initialSettings, err := pgsettings.Load(startupCtx, pgDB.Pool, *accountsDir)
+		if err != nil {
+			log.Error("cannot seed settings from PostgreSQL", "err", err)
+			os.Exit(1)
+		}
+		st = settings.OpenWithUpdaterInitial(initialSettings,
+			func() (settings.Doc, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return pgsettings.Load(ctx, pgDB.Pool, "")
+			},
+			func(doc settings.Doc) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return pgsettings.Save(ctx, pgDB.Pool, doc)
+			},
+			func(fn func(settings.Doc) error) (settings.Doc, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return pgsettings.Update(ctx, pgDB.Pool, fn)
+			},
+		)
+	} else {
+		st = settings.Open(*accountsDir)
+	}
+	if err := st.ProtectRaccoonKeys(); err != nil {
+		log.Error("cannot migrate Raccoon API keys for safe rollback", "err", err)
+		os.Exit(1)
+	}
+	st.SyncCustomChannels()
+
 	var recs []*accounts.Record
 	var errs []accounts.LoadError
 	var accountMu sync.Mutex
@@ -210,9 +248,6 @@ func main() {
 				switch {
 				case latest != nil:
 					accountPool.ApplyChanges([]*accounts.Record{latest}, nil)
-					if a := accountPool.Get(latest.UID); a != nil {
-						a.SetMaxInflight(realm.InflightFor(latest.Realm, *perAccount))
-					}
 				case errors.Is(err, accounts.ErrDeleted):
 					accountPool.ApplyChanges(nil, []string{rec.UID})
 				}
@@ -259,9 +294,6 @@ func main() {
 			// Never advance the poll cursor from a one-row reconciliation.
 			if latest, loadErr := pgaccounts.LoadOne(reloadCtx, pgDB.Pool, rec.UID); loadErr == nil && accountPool != nil {
 				accountPool.ApplyChanges([]*accounts.Record{latest}, nil)
-				if a := accountPool.Get(latest.UID); a != nil {
-					a.SetMaxInflight(realm.InflightFor(latest.Realm, *perAccount))
-				}
 			} else if errors.Is(loadErr, pgx.ErrNoRows) && accountPool != nil {
 				accountPool.ApplyChanges(nil, []string{rec.UID})
 			} else if loadErr != nil {
@@ -295,43 +327,9 @@ func main() {
 	p := pool.New(recs)
 	accountPool = p
 	p.SetTopK(*topK)
-	if *perAccount > 0 || realm.InflightFor(realm.CodeArts, 0) > 0 || realm.InflightFor(realm.Raccoon, 0) > 0 {
-		// Each channel's ceiling applies even when the global limit is off.
-		for _, a := range p.All() {
-			a.SetMaxInflight(realm.InflightFor(a.Realm, *perAccount))
-		}
-	}
-	var st *settings.Store
-	if pgDB != nil {
-		initialSettings, err := pgsettings.Load(startupCtx, pgDB.Pool, *accountsDir)
-		if err != nil {
-			log.Error("cannot seed settings from PostgreSQL", "err", err)
-			os.Exit(1)
-		}
-		st = settings.OpenWithUpdaterInitial(initialSettings,
-			func() (settings.Doc, error) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				return pgsettings.Load(ctx, pgDB.Pool, "")
-			},
-			func(doc settings.Doc) error {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				return pgsettings.Save(ctx, pgDB.Pool, doc)
-			},
-			func(fn func(settings.Doc) error) (settings.Doc, error) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				return pgsettings.Update(ctx, pgDB.Pool, fn)
-			},
-		)
-	} else {
-		st = settings.Open(*accountsDir)
-	}
-	if err := st.ProtectRaccoonKeys(); err != nil {
-		log.Error("cannot migrate Raccoon API keys for safe rollback", "err", err)
-		os.Exit(1)
-	}
+	p.SetInflightResolver(func(rec *accounts.Record) int {
+		return st.EffectiveAccountInflight(rec, *perAccount)
+	})
 	applyProxySlots := func() {
 		var slots []pool.ProxySlot
 		for _, sl := range st.ProxySlots() {
@@ -435,11 +433,6 @@ func main() {
 							p.SyncSnapshot(latest)
 						} else {
 							p.ApplyChanges(latest, deleted)
-						}
-						for _, rec := range latest {
-							if a := p.Get(rec.UID); a != nil {
-								a.SetMaxInflight(realm.InflightFor(rec.Realm, *perAccount))
-							}
 						}
 						accountCursor = next
 						for _, e := range bad {
@@ -640,9 +633,11 @@ func main() {
 	infoH.Register(mux)
 	mux.HandleFunc("GET /realm", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"current": realmSw.Get(), "options": []string{"intl", "cn"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"current": realmSw.Get(),
+			"options": realm.AllRealms()})
 	})
 	pricingStore := pricing.Open(*accountsDir)
+	h.Pricing = pricingStore
 	if pgDB != nil {
 		if err := pricingStore.UsePolicySource(pgpricing.New(pgDB.Pool, *accountsDir)); err != nil {
 			log.Warn("cannot load shared pricing policies; keeping the local file", "err", err)
@@ -741,14 +736,24 @@ func main() {
 	// The upstream gates each account to three concurrent conversations and
 	// rejects the fourth with TM.00001041, so the gateway registers a busy
 	// lease per attempt instead of firing blindly.
-	h.Sessions = &codeartsync.Sessions{Pool: p, Log: log, Base: *upstreamOverride, Client: up.LeaseHTTPClient}
+	h.Sessions = &codeartsync.Sessions{
+		Pool: p, Log: log, Base: *upstreamOverride, Client: up.LeaseHTTPClient,
+		Limit: func(rec *accounts.Record) int { return st.EffectiveAccountInflight(rec, *perAccount) },
+	}
+	// The mistral channel has no chore and no refresh grant: its service only
+	// reads each key's own catalogue and plan figures. One service for the panel
+	// and the background scan.
+	mistralSvc := &mistralsync.Service{Pool: p, Persist: persist, Log: log}
+	accountsAPI.Mistral = mistralSvc
+	background.start(func() { mistralSvc.Run(bg) })
 	log.Info("codearts session gate enabled", "slots_per_account", realm.CodeArtsInflight())
 	background.start(func() {
 		(&codeartsync.Scanner{Service: codeArtsSvc}).Run(bg)
 	})
-	(&api.Operations{Ops: opsClient, Pool: p, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc,
+	(&api.Operations{Ops: opsClient, Pool: p, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
 		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
-	(&api.Settings{Store: st, Pool: p, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate}).Register(mux, auth.Require)
+	(&api.Settings{Store: st, Pool: p, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: *perAccount}).Register(mux, auth.Require)
+	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
 	checker := &updates.Checker{Current: version, Enabled: st.UpdateCheckEnabled, Store: st, Log: log}
 	(&api.Updates{Checker: checker}).Register(mux, auth.Require)
 	background.start(func() {

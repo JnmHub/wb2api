@@ -116,6 +116,16 @@ function GrowthCard() {
   if (q.isError) {
     return <Card style={{ marginBottom: 12 }}>{String(q.error)}</Card>
   }
+  // The gateway answers 200 with available=false when no WorkBuddy 国内版 account
+  // exists, so this card says "no account yet" instead of showing an empty table
+  // whose buttons all do nothing.
+  if (snap && snap.account === null) {
+    return (
+      <Card title="国内成长任务" style={{ marginBottom: 12 }}>
+        <Typography.Text type="secondary">{snap.reason ?? '该网关没有任何 WorkBuddy 国内版账号'}</Typography.Text>
+      </Card>
+    )
+  }
   const travelState: Record<string, string> = { idle: '在家', traveling: '旅行中', arrived: '已归来（待领奖）', unknown: '未知' }
   const columns: ColumnsType<TasksSnapshot['tasks'][number]> = [
     { title: '任务', dataIndex: 'title', ellipsis: true, render: (v: string, t) => v || t.code },
@@ -136,7 +146,7 @@ function GrowthCard() {
       style={{ marginBottom: 12 }}
       extra={
         <Space wrap>
-          {snap && snap.accounts.length > 1 && (
+          {snap && snap.account && snap.accounts.length > 1 && (
             <Select
               size="small"
               style={{ width: 160 }}
@@ -166,7 +176,7 @@ function GrowthCard() {
             <Typography.Text>能量 {snap.summary.energy}</Typography.Text>
             <Typography.Text>猫猫：{travelState[snap.summary.travel.state] ?? snap.summary.travel.state}</Typography.Text>
             {snap.summary.travel.daily_limit_reached && <Tag>今日旅行额度已用完</Tag>}
-            {snap.account.enterprise && <Tag color="warning">企业版无成长体系</Tag>}
+            {snap.account?.enterprise && <Tag color="warning">企业版无成长体系</Tag>}
           </Space>
           <Table<TasksSnapshot['tasks'][number]>
             rowKey="code"
@@ -248,7 +258,7 @@ function SchedulerCard({ query: q }: { query: UseQueryResult<SchedulerStatus> })
       }
     >
       <Typography.Paragraph type="secondary">
-        Token 保活、国内版每日签到与活跃上报、国际版每日活跃对话，账号之间随机错峰 2–5 秒；受风控限制的账号和被暂停的区域会被跳过。
+        Token 保活、WorkBuddy 国内版每日签到与活跃上报、WorkBuddy 国际版每日活跃对话，账号之间随机错峰 2–5 秒；受风控限制的账号和被暂停的区域会被跳过。
         每类任务只在各自的整点执行，错过最后一个整点后当天后续巡检会补跑；「立即巡检」不受整点限制。
       </Typography.Paragraph>
       <Toggle label="启用定时任务" checked={s.enabled} onChange={(v) => update.mutate({ enabled: v })} />
@@ -258,7 +268,7 @@ function SchedulerCard({ query: q }: { query: UseQueryResult<SchedulerStatus> })
           <Input value={edit.checkin} onChange={(e) => setHours({ ...edit, checkin: e.target.value })} placeholder="9, 21" />
         </Col>
         <Col xs={24} md={8}>
-          <Typography.Text type="secondary">国际版每日活跃对话的整点</Typography.Text>
+          <Typography.Text type="secondary">WorkBuddy 国际版每日活跃对话的整点</Typography.Text>
           <Input value={edit.daily_chat} onChange={(e) => setHours({ ...edit, daily_chat: e.target.value })} placeholder="9, 21" />
         </Col>
         <Col xs={24} md={8}>

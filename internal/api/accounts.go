@@ -16,6 +16,7 @@ import (
 	"wb2api/internal/events"
 	"wb2api/internal/fingerprint"
 	"wb2api/internal/jobs"
+	"wb2api/internal/mistralsync"
 	"wb2api/internal/ops"
 	"wb2api/internal/pool"
 	"wb2api/internal/raccoonsync"
@@ -23,6 +24,8 @@ import (
 	"wb2api/internal/refresh"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream/custom"
+	"wb2api/internal/upstream/mistral"
 )
 
 // TokenRefresher is what the accounts API needs from the refresher.
@@ -55,6 +58,10 @@ type Accounts struct {
 	// Raccoon is the 小浣熊 channel's operations service (nil = channel
 	// disabled): catalogue, daily points link and the sign-up grants.
 	Raccoon *raccoonsync.Service
+	// Mistral is the mistral.ai channel's operations service (nil = channel
+	// disabled): per-key catalogue and plan figures. It has no chore and no
+	// refresh grant -- an API key is opaque.
+	Mistral *mistralsync.Service
 
 	changes events.Coalescer
 }
@@ -111,12 +118,22 @@ func (a *Accounts) view(acc *pool.Account, now time.Time, detail bool) map[strin
 	v := map[string]any{
 		"uid": rec.UID, "short_id": shortID(rec.UID), "nickname": nick, "realm": rec.Realm, "product": rec.Product,
 		"enterprise_id": rec.EnterpriseID, "enabled": acc.Enabled(), "weight": acc.Weight(), "note": rec.Note,
+		"max_inflight": rec.MaxInflight, "effective_max_inflight": acc.MaxInflight(),
 		"disabled_models": disabledModels, "source": rec.Source, "proxy_slot": rec.ProxySlot, "proxy": rec.ProxyLegacy,
 		"expires_at": rec.ExpiresAt, "status": string(status), "need_login": status == pool.StatusNeedLogin,
 		"has_refresh_token": rec.RefreshToken != "", "added_at": rec.AddedAt, "inflight": acc.Inflight(),
 		"today":         map[string]any{"requests": today.Requests, "tokens": today.Tokens, "credit": today.Credit},
 		"tasks_enabled": rec.TasksOn(), "tier": tierOf(rec),
 		"checkin": checkinView(rec.LastCheckin),
+	}
+	if realm.IsCustom(rec.Realm) {
+		defBase := ""
+		if a.Store != nil {
+			if ch, ok := a.Store.CustomChannel(rec.Realm); ok {
+				defBase = ch.DefaultBaseURL
+			}
+		}
+		v["base_url"] = custom.BaseURLOf(rec, defBase)
 	}
 	if until := acc.CooldownUntil(); until.After(now) {
 		v["cooldown_for"] = int(until.Sub(now).Seconds()) + 1
@@ -136,6 +153,16 @@ func (a *Accounts) view(acc *pool.Account, now time.Time, detail bool) map[strin
 	}
 	if rec.Credits != nil {
 		v["credits"] = summarizeCredits(rec.Credits)
+	}
+	// The mistral channel has no credits document: its budget is the monthly
+	// allowance its key spends from, and the panel marks a spent key right in
+	// the list so the operator sees which budget is gone before the pool has to
+	// switch.
+	if b := mistralBudgetView(rec, now); b != nil {
+		v["mistral"] = b
+		if b["exhausted"] == true {
+			v["budget_exhausted"] = b["scope"]
+		}
 	}
 	if a.Refresher != nil {
 		if st := a.Refresher.StatusOf(rec.UID); st.LastErr != "" {
@@ -495,11 +522,18 @@ func (a *Accounts) summary(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// One row per channel that actually holds a key, each in its own unit. The
+	// old shape (credits only, intl/cn hard-coded on the panel) left CodeArts,
+	// raccoon and mistral invisible, which is exactly what the accounts page
+	// must not do once the pool has more than two channels.
+	realmRows := a.buildRealmRows(now, a.realmKeys())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total": a.Pool.Len(), "by_status": byStatus, "by_realm": byRealm,
 		"today":   map[string]any{"tokens": tokens, "requests": requests, "credit": todayCredit},
 		"credits": credits, "by_realm_credits": realmCredits, "keys": keys,
 		"model_cooling": modelCooling, "cooling_total": coolingTotal,
+		"mistral": a.mistralSummary(now),
+		"realms":  realmRows,
 	})
 }
 
@@ -517,17 +551,34 @@ func (a *Accounts) get(w http.ResponseWriter, r *http.Request) {
 type patch struct {
 	Enabled        *bool     `json:"enabled"`
 	Weight         *int      `json:"weight"`
+	MaxInflight    *int      `json:"max_inflight"`
 	Note           *string   `json:"note"`
 	DisabledModels *[]string `json:"disabled_models"`
 	TasksEnabled   *bool     `json:"tasks_enabled"`
 	ProxySlot      *string   `json:"proxy_slot"`
 	Proxy          *string   `json:"proxy"`
 	Product        *string   `json:"product"`
+	// Custom channel editable fields (ignored for non-custom channels).
+	BaseURL *string `json:"base_url"`
+	APIKey  *string `json:"api_key"`
+	// Mistral APIKey / MistralScope replace the credential of a mistral account:
+	// an opaque key has no refresh, so rotating it is the only repair besides
+	// deleting the account. Ignored for every other channel.
+	MistralKey   *string `json:"mistral_key"`
+	MistralScope *string `json:"mistral_scope"`
 }
 
 func (p patch) validate() error {
 	if p.Weight != nil && (*p.Weight < 1 || *p.Weight > 100) {
 		return errors.New("weight must be between 1 and 100")
+	}
+	if p.MaxInflight != nil && (*p.MaxInflight < 0 || *p.MaxInflight > 10000) {
+		return errors.New("max_inflight must be between 0 and 10000")
+	}
+	if p.BaseURL != nil && strings.TrimSpace(*p.BaseURL) != "" {
+		if _, err := custom.NormalizeBaseURL(*p.BaseURL); err != nil {
+			return errors.New("base_url 格式无效: " + err.Error())
+		}
 	}
 	if p.Note != nil && len([]rune(*p.Note)) > 200 {
 		return errors.New("note is limited to 200 characters")
@@ -539,6 +590,14 @@ func (p patch) validate() error {
 			return errors.New("product must be workbuddy, vscode or cli")
 		}
 	}
+	if p.MistralKey != nil && !mistral.LooksLikeKey(*p.MistralKey) {
+		return errors.New("mistral_key 格式无效（需要 mstrl_ 开头的 Key，不接受 JWT）")
+	}
+	if p.MistralScope != nil {
+		if strings.TrimSpace(*p.MistralScope) != "" && mistral.ScopeName(*p.MistralScope) == "" {
+			return errors.New("mistral_scope 只能是 vibe、studio 或留空")
+		}
+	}
 	return nil
 }
 
@@ -548,6 +607,9 @@ func (p patch) apply(r *accounts.Record) {
 	}
 	if p.Weight != nil {
 		r.Weight = *p.Weight
+	}
+	if p.MaxInflight != nil {
+		r.MaxInflight = *p.MaxInflight
 	}
 	if p.Note != nil {
 		r.Note = strings.TrimSpace(*p.Note)
@@ -606,10 +668,62 @@ func (a *Accounts) patch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rec, ok := a.Pool.Update(uid, p.apply)
+	rec, ok := a.Pool.Update(uid, func(r *accounts.Record) {
+		p.apply(r)
+		if r != nil && realm.IsCustom(r.Realm) {
+			if p.BaseURL != nil {
+				clean, _ := custom.NormalizeBaseURL(*p.BaseURL)
+				*r = *custom.WithBaseURL(r, clean)
+			}
+			if p.APIKey != nil {
+				if k := custom.StripBearer(*p.APIKey); k != "" {
+					r.AccessToken = k
+				}
+			}
+		}
+		// The mistral credential lives in the provider metadata namespace, so it
+		// is written after the plain fields and only for a mistral record: a
+		// stray mistral_key on another channel must never overwrite its token.
+		if r == nil || !realm.IsMistral(r.Realm) {
+			return
+		}
+		if p.MistralKey != nil {
+			key := mistral.StripBearer(*p.MistralKey)
+			scope := mistral.ScopeOfRecord(r)
+			if p.MistralScope != nil {
+				scope = mistral.ScopeName(*p.MistralScope)
+			}
+			face := mistral.FaceUSDOf(r)
+			if scope != mistral.ScopeOfRecord(r) {
+				// A scope change means a different allowance: reset the face
+				// value to that allowance's own figure.
+				face = mistral.FaceFor(scope)
+			}
+			*r = *mistral.AdoptKey(r, key, scope, face)
+			*r = *mistral.WithRejection(r, "", time.Now())
+			return
+		}
+		if p.MistralScope != nil {
+			scope := mistral.ScopeName(*p.MistralScope)
+			if scope == "" {
+				scope = mistral.ScopeOfKey(mistral.CredentialOf(r).Key)
+			}
+			if scope != mistral.ScopeOfRecord(r) {
+				*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
+					fields["scope"] = scope
+					fields["faceUsd"] = mistral.FaceFor(scope)
+				})
+			}
+		}
+	})
 	if !ok {
 		writeErr(w, http.StatusNotFound, "no such account")
 		return
+	}
+	if p.APIKey != nil && realm.IsCustom(rec.Realm) {
+		if acc := a.Pool.Get(uid); acc != nil {
+			acc.ClearCooldowns(false)
+		}
 	}
 	if err := a.save(rec); err != nil {
 		writeErr(w, http.StatusInternalServerError, "changed in memory but could not be saved: "+err.Error())
@@ -724,6 +838,12 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 			return nil, errors.New("params.weight must be 1..100")
 		}
 		return update(func(r *accounts.Record) { r.Weight = w }), nil
+	case "set_max_inflight":
+		n, ok := intParam(b.Params, "max_inflight")
+		if !ok || n < 0 || n > 10000 {
+			return nil, errors.New("params.max_inflight must be 0..10000")
+		}
+		return update(func(r *accounts.Record) { r.MaxInflight = n }), nil
 	case "set_note":
 		n, _ := b.Params["note"].(string)
 		if len([]rune(n)) > 200 {
@@ -735,6 +855,26 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 		s, _ := b.Params["proxy_slot"].(string)
 		s = strings.TrimSpace(s)
 		return update(func(r *accounts.Record) { r.ProxySlot = s }), nil
+	case "set_mistral_scope":
+		// Which budget a key spends from. Written into the record's provider
+		// metadata so routing (pool.EligibleScopes) reads it without a second
+		// lookup.
+		scope, err := pool.ParseScope(strOf(b.Params, "scope"))
+		if err != nil {
+			return nil, err
+		}
+		return update(func(r *accounts.Record) {
+			if !realm.IsMistral(r.Realm) {
+				return
+			}
+			*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
+				if scope == "" {
+					delete(fields, "scope")
+					return
+				}
+				fields["scope"] = scope
+			})
+		}), nil
 	case "set_product":
 		p, _ := b.Params["product"].(string)
 		if pp := (patch{Product: &p}); pp.validate() != nil {
@@ -767,7 +907,7 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 			}
 			return nil
 		}, nil
-	case "refresh_credits", "checkin", "daily_chat", "daily_chat_web", "report_activity", "sync_profile", "test":
+	case "refresh_credits", "checkin", "daily_chat", "daily_chat_web", "report_activity", "sync_profile", "test", "discover_models":
 		return a.upstreamAction(b)
 	case "refresh_token":
 		if a.Refresher == nil {
@@ -864,6 +1004,30 @@ func fullCreditSweep(b batchReq) bool {
 // batch is built from the selection, which usually spans every channel;
 // previously every miss became a job failure.
 func (a *Accounts) filterBatchRealm(action string, uids []string) ([]string, string) {
+	if action == "refresh_credits" {
+		out := make([]string, 0, len(uids))
+		for _, uid := range uids {
+			if acc := a.Pool.Get(uid); acc != nil && !realm.IsCustom(acc.Realm) && !realm.IsMistral(acc.Realm) {
+				out = append(out, uid)
+			}
+		}
+		if len(out) == 0 {
+			return out, "所选账号所属渠道不支持刷新积分。"
+		}
+		return out, ""
+	}
+	if action == "refresh_token" {
+		out := make([]string, 0, len(uids))
+		for _, uid := range uids {
+			if acc := a.Pool.Get(uid); acc != nil && realm.NeedsTokenRefresh(acc.Realm) {
+				out = append(out, uid)
+			}
+		}
+		if len(out) == 0 {
+			return out, "所选账号使用固定 API Key，无需刷新 Token。"
+		}
+		return out, ""
+	}
 	if action == "checkin" {
 		out := make([]string, 0, len(uids))
 		for _, uid := range uids {
@@ -985,6 +1149,8 @@ func (a *Accounts) Register(mux *http.ServeMux, wrap func(http.Handler) http.Han
 	mux.Handle("GET /api/v2/accounts/summary", h(a.summary))
 	mux.Handle("GET /api/v2/models/cooldowns", h(a.modelCooling))
 	mux.Handle("POST /api/v2/accounts/batch", h(a.batch))
+	mux.Handle("POST /api/v2/proxy-slots/assign", h(a.assignProxies))
+	mux.Handle("POST /api/v2/proxy-slots/clear", h(a.clearChannelProxies))
 	mux.Handle("GET /api/v2/accounts/{uid}", h(a.get))
 	mux.Handle("PATCH /api/v2/accounts/{uid}", h(a.patch))
 	mux.Handle("DELETE /api/v2/accounts/{uid}", h(a.remove))

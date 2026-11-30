@@ -149,8 +149,13 @@ func PrepareBodyWithHistoryAccounting(shaped *jsonx.Obj, model, chatID string, l
 	if len(tools) > 0 {
 		cp := append([]any(nil), tools...)
 		for i, tool := range tools {
-			if name := toolFunctionName(tool); len([]rune(name)) > MaxToolNameChars {
+			parameters := stringToolSchema(tool)
+			if name := toolFunctionName(tool); parameters != nil || len([]rune(name)) > MaxToolNameChars {
 				cp[i] = cloneWithFunction(tool)
+				if parameters != nil {
+					fn, _ := objGet(cp[i], "function")
+					objSet(fn, "parameters", parameters)
+				}
 			}
 		}
 		names = ShortenTools(cp)
@@ -161,6 +166,9 @@ func PrepareBodyWithHistoryAccounting(shaped *jsonx.Obj, model, chatID string, l
 			cp = cp[selected : selected+1]
 		}
 		out.Set("tools", cp)
+	}
+	if err := normalizeToolArguments(out); err != nil {
+		return nil, nil, 0, 0, err
 	}
 	budget := sanitiseParams(out)
 	out.Set("model", model)

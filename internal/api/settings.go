@@ -14,22 +14,26 @@ import (
 	"wb2api/internal/guards"
 	"wb2api/internal/jsonx"
 	"wb2api/internal/pool"
+	"wb2api/internal/pricing"
 	"wb2api/internal/realm"
 	"wb2api/internal/realmswitch"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
 // Settings serves the settings page: realm switch, API keys, limits, switches,
 // timeouts, prompt mode, proxy slots and the model catalogue.
 type Settings struct {
-	Store   *settings.Store
-	Pool    *pool.Pool
-	Realm   *realmswitch.Switch
-	Guards  *guards.Scanner
-	Catalog *catalog.Service
-	Ops     *OpsGate
+	Store           *settings.Store
+	Pool            *pool.Pool
+	Realm           *realmswitch.Switch
+	Guards          *guards.Scanner
+	Catalog         *catalog.Service
+	Ops             *OpsGate
+	Pricing         *pricing.Store
+	DefaultInflight int
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -62,6 +66,7 @@ func keyView(k settings.APIKey) map[string]any {
 	return map[string]any{
 		"id": k.ID, "name": k.Name, "key_preview": mask(k.Key), "realm": k.Realm, "models": k.Models,
 		"accounts":          k.Accounts,
+		"mistral_scope":     k.MistralScope,
 		"concurrency_limit": k.ConcurrencyLimit, "tps_limit": k.TPSLimit,
 		"enabled": k.Enabled, "created_at": k.CreatedAt,
 		"deleted_at": k.DeletedAt, "deleted": k.DeletedAt != "",
@@ -72,6 +77,7 @@ var switchNames = []string{
 	"auto_switch_product", "egress_backoff_enabled", "free_model_credit_fallback", "enable_anthropic_messages",
 	"auth_disabled", "remaining_priority_enabled", "local_web_tools", "update_check_enabled",
 	"daily_chat_web", "daily_chat_web_retry", "filter_models_by_key", "models_only_available",
+	"mistral_auto_switch_channel",
 }
 
 func (s *Settings) snapshot() map[string]any {
@@ -93,8 +99,48 @@ func (s *Settings) snapshot() map[string]any {
 	if slots == nil {
 		slots = []settings.ProxySlot{}
 	}
+	slotCounts := map[string]int{}
+	if s.Pool != nil {
+		for _, a := range s.Pool.All() {
+			if a != nil {
+				if sl := a.Record().ProxySlot; sl != "" {
+					slotCounts[sl]++
+				}
+			}
+		}
+	}
+	customChannels := s.Store.CustomChannels()
+	if customChannels == nil {
+		customChannels = []settings.CustomChannel{}
+	}
+	promptCfg := s.Store.PromptConfig()
+	sanitizeByRealm := promptCfg.SanitizeByRealm
+	if sanitizeByRealm == nil {
+		sanitizeByRealm = map[string]string{}
+	}
+	promptRules := promptCfg.Rules
+	if promptRules == nil {
+		promptRules = []settings.PromptRule{}
+	}
+	inflightOverrides := s.Store.ChannelInflight()
+	inflightEffective := map[string]int{
+		"global": s.Store.EffectiveGlobalInflight(s.DefaultInflight),
+	}
+	inflightDefaults := map[string]int{
+		"global": settings.BuiltInDefaultInflight("global", s.DefaultInflight),
+	}
+	for _, r := range realm.AllRealms() {
+		inflightEffective[r] = s.Store.EffectiveChannelInflight(r, s.DefaultInflight)
+		inflightDefaults[r] = settings.BuiltInDefaultInflight(r, s.DefaultInflight)
+	}
 	out := map[string]any{
-		"realm":                map[string]any{"current": s.Realm.Get(), "options": []string{"intl", "cn", "codearts"}},
+		"realm":                map[string]any{"current": s.Realm.Get(), "options": realm.AllRealms()},
+		"custom_channels":      customChannels,
+		"channel_inflight": map[string]any{
+			"overrides": inflightOverrides,
+			"effective": inflightEffective,
+			"defaults":  inflightDefaults,
+		},
 		"keys":                 keys,
 		"auth_required":        !s.Store.AuthDisabled() && len(s.Store.APIKeys(false)) > 0,
 		"limits":               s.Store.Limits(),
@@ -102,17 +148,24 @@ func (s *Settings) snapshot() map[string]any {
 		"auto_switch_products": s.Store.AutoSwitchProducts(),
 		"upstream": map[string]any{
 			"header_timeout_seconds": int(up.HeaderTimeout.Seconds()), "idle_timeout_seconds": int(up.IdleTimeout.Seconds()),
-			"codearts_history_limit_mib": up.CodeArtsHistoryLimitMiB,
-			"raccoon_history_limit_mib":  up.RaccoonHistoryLimitMiB,
-			"device_token_set":           up.DeviceToken != "", "device_token_file": up.DeviceTokenFile,
+			"codearts_history_limit_mib":          up.CodeArtsHistoryLimitMiB,
+			"raccoon_history_limit_mib":           up.RaccoonHistoryLimitMiB,
+			"mistral_history_limit_mib":           up.MistralHistoryLimitMiB,
+			"raccoon_deepseek_min_max_tokens":     up.RaccoonDeepSeekMinMaxTokens,
+			"raccoon_deepseek_default_low_effort": up.RaccoonDeepSeekDefaultLowEffort,
+			"device_token_set":                    up.DeviceToken != "", "device_token_file": up.DeviceTokenFile,
 		},
 		"prompt": map[string]any{
-			"mode":     s.Store.PromptConfig().Mode,
-			"file":     s.Store.PromptConfig().File,
-			"sanitize": s.Store.PromptConfig().Sanitize,
+			"mode":              promptCfg.Mode,
+			"file":              promptCfg.File,
+			"content":           promptCfg.Content,
+			"sanitize":          promptCfg.Sanitize,
+			"sanitize_by_realm": sanitizeByRealm,
+			"rules":             promptRules,
 		},
 		"credits_refresh_hours":   s.Store.CreditsRefreshHours(),
 		"proxy_slots":             slots,
+		"proxy_slot_counts":       slotCounts,
 		"window_probe":            s.Store.WindowProbe(),
 		"quota_scan_models":       s.Store.QuotaScanModels(),
 		"banned_models":           s.Store.BannedModels(),
@@ -126,8 +179,35 @@ func (s *Settings) snapshot() map[string]any {
 		"models_only_available":   s.Store.ModelsOnlyAvailable(),
 		"model_fallbacks":         s.Store.ModelFallbacks(),
 	}
+	// The pool is the live authority for the mistral budget fallback: report
+	// what it will actually do, not only what the file says.
+	if s.Pool != nil {
+		out["mistral_auto_switch"] = s.Pool.MistralAutoSwitchEnabled()
+	}
 	if s.Catalog != nil {
-		out["catalog"] = s.Catalog.Status()
+		// The mistral catalogue is per key, not a console document: report it in
+		// the same list so the settings page shows every channel in one place.
+		// Count is the union of the shipped presets and the ids the pool's keys
+		// discovered.
+		status := s.Catalog.Status()
+		models, fetched := s.mistralCatalogue()
+		source := "bundled"
+		if fetched > 0 {
+			source = "remote"
+		}
+		status = append(status, catalog.Status{
+			Realm: realm.Mistral, Source: source, FetchedAt: float64(fetched), Count: len(models),
+		})
+		for _, ch := range customChannels {
+			src := "custom"
+			if ch.ModelsFetchedAt == 0 && len(ch.Models) == 0 {
+				src = "not built yet"
+			}
+			status = append(status, catalog.Status{
+				Realm: ch.ID, Source: src, FetchedAt: float64(ch.ModelsFetchedAt), Count: len(ch.Models),
+			})
+		}
+		out["catalog"] = status
 	}
 	return out
 }
@@ -149,6 +229,7 @@ func (s *Settings) models(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case realm.IsCodeArts(realmName):
 		models, fetched := s.channelCatalogue(realmName)
+		s.attachModelPrices(models)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"realm": realmName, "source": "codearts", "fetched_at": fetched, "models": models,
 			"accounts": s.channelAccounts(realmName),
@@ -156,8 +237,25 @@ func (s *Settings) models(w http.ResponseWriter, r *http.Request) {
 		return
 	case realm.IsRaccoon(realmName):
 		models, fetched := s.channelCatalogue(realmName)
+		s.attachModelPrices(models)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"realm": realmName, "source": "raccoon", "fetched_at": fetched, "models": models,
+			"accounts": s.channelAccounts(realmName),
+		})
+		return
+	case realm.IsMistral(realmName):
+		models, fetched := s.mistralCatalogue()
+		s.attachModelPrices(models)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"realm": realmName, "source": "mistral", "fetched_at": fetched, "models": models,
+			"accounts": s.channelAccounts(realmName),
+		})
+		return
+	case realm.IsCustom(realmName):
+		models, fetched := s.customCatalogue(realmName)
+		s.attachModelPrices(models)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"realm": realmName, "source": "custom", "fetched_at": fetched, "models": models,
 			"accounts": s.channelAccounts(realmName),
 		})
 		return
@@ -180,6 +278,7 @@ func (s *Settings) models(w http.ResponseWriter, r *http.Request) {
 			models = append(models, v)
 		}
 	}
+	s.attachModelPrices(models)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"realm": realmName, "source": meta.Source, "fetched_at": meta.FetchedAt, "models": models,
 	})
@@ -330,13 +429,144 @@ func (s *Settings) channelCatalogue(rl string) ([]any, int64) {
 	return out, fetched
 }
 
+// mistralCatalogue renders the mistral channel's model table: the shipped
+// presets (context window, max output, thinking ladder, price) plus every id a
+// pool key discovered. Nothing is invented -- an id with no preset reports the
+// prefix completion instead of a zero limit.
+func (s *Settings) mistralCatalogue() ([]any, int64) {
+	seen := map[string]bool{}
+	out := make([]any, 0, 24)
+	var fetched int64
+	add := func(id string) {
+		id = mistral.Canonical(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		p := mistral.CompleteModel(id)
+		entry := map[string]any{
+			"id": id, "name": p.Name,
+			"context_length":      p.ContextWindow,
+			"max_output_tokens":   p.MaxTokens,
+			"supports_vision":     len(p.Input) > 1,
+			"supports_tool_calls": true,
+			"supports_reasoning":  len(p.Efforts) > 0,
+			"reasoning_efforts":   append([]string(nil), p.Efforts...),
+		}
+		if price, ok := mistral.PriceFor(id); ok {
+			entry["price_usd_per_mtok"] = map[string]any{"in": price.In, "out": price.Out, "cached": price.Cached}
+		}
+		out = append(out, entry)
+	}
+	for _, p := range mistral.DefaultModels() {
+		add(p.ID)
+	}
+	if s.Pool != nil {
+		for _, acc := range s.Pool.All() {
+			if acc == nil || !realm.IsMistral(acc.Realm) {
+				continue
+			}
+			rec := acc.Record()
+			for _, id := range mistral.ModelsDiscovered(rec) {
+				add(id)
+			}
+			if at := mistral.ModelsDiscoveredAt(rec); at.Unix() > fetched {
+				fetched = at.Unix()
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, _ := out[i].(map[string]any)["id"].(string)
+		b, _ := out[j].(map[string]any)["id"].(string)
+		return a < b
+	})
+	return out, fetched
+}
+
+func (s *Settings) customCatalogue(rl string) ([]any, int64) {
+	ch, ok := s.Store.CustomChannel(rl)
+	if !ok {
+		return []any{}, 0
+	}
+	out := make([]any, 0, len(ch.Models))
+	for _, m := range ch.Models {
+		entry := map[string]any{
+			"id":                         m.ID,
+			"name":                       m.Name,
+			"supports_tool_calls":        true,
+			"supports_vision":            m.Vision,
+			"max_request_images":         ch.MaxImagesFor(m.ID),
+			"channel_default_max_images": ch.MaxRequestImages,
+		}
+		for mk, mv := range ch.ModelMaxImages {
+			if strings.EqualFold(strings.TrimSpace(mk), m.ID) {
+				entry["model_max_images"] = mv
+				break
+			}
+		}
+		if m.ContextWindow > 0 {
+			entry["context_length"] = m.ContextWindow
+		}
+		if m.MaxOutput > 0 {
+			entry["max_output_tokens"] = m.MaxOutput
+		}
+		out = append(out, entry)
+	}
+	return out, ch.ModelsFetchedAt
+}
+
+// attachModelPrices enriches model rows with resolved pricing (custom policy
+// overrides take precedence over OpenRouter / built-in presets).
+func (s *Settings) attachModelPrices(models []any) {
+	if s.Pricing == nil {
+		return
+	}
+	policies := s.Pricing.Policies()
+	for _, raw := range models {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		if id == "" {
+			continue
+		}
+		if pol, has := policies[id]; has {
+			m["price_policy"] = pol
+			if pol.Mode == "ignore" {
+				delete(m, "price_usd_per_mtok")
+				m["price_source"] = "ignore"
+				continue
+			}
+		}
+		if p, src, ok := s.Pricing.Price(id); ok {
+			if src == "policy" || m["price_usd_per_mtok"] == nil {
+				m["price_usd_per_mtok"] = map[string]any{
+					"in":          p.Input,
+					"out":         p.Output,
+					"cached":      p.CacheRead,
+					"cache_write": p.CacheWrite,
+				}
+				m["price_source"] = src
+			} else if _, has := m["price_source"]; !has {
+				m["price_source"] = "preset"
+			}
+		} else if m["price_usd_per_mtok"] != nil {
+			m["price_source"] = "preset"
+		}
+	}
+}
+
 // applyRuntime pushes settings that the pool or guards cache into them.
 func (s *Settings) applyRuntime() {
 	var slots []pool.ProxySlot
 	for _, sl := range s.Store.ProxySlots() {
 		slots = append(slots, pool.ProxySlot{ID: sl.ID, URL: sl.URL, Enabled: sl.Enabled})
 	}
-	s.Pool.ApplyProxySlots(slots)
+	if s.Pool != nil {
+		s.Pool.ApplyProxySlots(slots)
+		s.Pool.RefreshInflight()
+	}
 	if s.Guards != nil {
 		s.Guards.Apply(true)
 	}
@@ -362,6 +592,7 @@ type settingsPatch struct {
 	ModelAliases         *map[string]string     `json:"model_aliases"`
 	ModelsOnlyAvailable  *bool                  `json:"models_only_available"`
 	ModelFallbacks       *map[string][]string   `json:"model_fallbacks"`
+	ChannelInflight      map[string]*int        `json:"channel_inflight"`
 }
 
 type limitChange struct {
@@ -379,13 +610,19 @@ func (s *Settings) patch(w http.ResponseWriter, r *http.Request) {
 	}
 	fail := func(err error) { writeErr(w, http.StatusBadRequest, err.Error()) }
 	if p.Realm != nil && !s.Realm.Set(*p.Realm) {
-		writeErr(w, http.StatusBadRequest, "realm must be intl, cn or codearts, and the switch must be persisted")
+		writeErr(w, http.StatusBadRequest, "realm must be a valid built-in or custom channel, and the switch must be persisted")
 		return
 	}
 	for k, v := range p.Switches {
 		if err := s.Store.SetSwitch(k, v); err != nil {
 			fail(err)
 			return
+		}
+		// The mistral budget fallback lives in the pool, which the gateway
+		// reads per request; mirror the stored flag into it so a flip applies
+		// without a restart.
+		if k == "mistral_auto_switch_channel" && s.Pool != nil {
+			s.Pool.SetMistralAutoSwitch(v)
 		}
 	}
 	if p.AutoSwitchProducts != nil {
@@ -513,6 +750,12 @@ func (s *Settings) patch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if p.ChannelInflight != nil {
+		if _, err := s.Store.SetChannelInflight(p.ChannelInflight); err != nil {
+			fail(err)
+			return
+		}
+	}
 	s.applyRuntime()
 	writeJSON(w, http.StatusOK, s.snapshot())
 }
@@ -528,11 +771,14 @@ type keyBody struct {
 	ConcurrencyLimit *int      `json:"concurrency_limit"`
 	TPSLimit         *float64  `json:"tps_limit"`
 	Enabled          *bool     `json:"enabled"`
+	// MistralScope pins a key to one mistral budget ("vibe" | "studio").
+	MistralScope *string `json:"mistral_scope"`
 }
 
 func (b keyBody) input() settings.KeyInput {
 	return settings.KeyInput{Name: b.Name, Key: b.Key, Realm: b.Realm, Models: b.Models, Accounts: b.Accounts,
-		ConcurrencyLimit: b.ConcurrencyLimit, TPSLimit: b.TPSLimit, Enabled: b.Enabled}
+		ConcurrencyLimit: b.ConcurrencyLimit, TPSLimit: b.TPSLimit, Enabled: b.Enabled,
+		MistralScope: b.MistralScope}
 }
 
 func (s *Settings) createKey(w http.ResponseWriter, r *http.Request) {
@@ -614,6 +860,16 @@ func (s *Settings) refreshCatalog(w http.ResponseWriter, r *http.Request) {
 		Realm string `json:"realm"`
 	}
 	if !decode(w, r, &in) {
+		return
+	}
+	// Mistral has no console catalogue: each key reports its own /v1/models, so
+	// "refresh" there means asking every key again, exactly like the model
+	// page's discover button. Answering with the WorkBuddy pull would be a lie.
+	if realm.IsMistral(strings.ToLower(strings.TrimSpace(in.Realm))) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "realm": realm.Mistral,
+			"msg": "Mistral 的模型目录来自每把 Key 自己的 /v1/models，请在模型页点「重新发现」",
+		})
 		return
 	}
 	res := s.Catalog.Refresh(context.WithoutCancel(r.Context()), in.Realm)

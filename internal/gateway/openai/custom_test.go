@@ -1,0 +1,413 @@
+package openai
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"wb2api/internal/pool"
+	"wb2api/internal/realm"
+	"wb2api/internal/store/accounts"
+	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream"
+	"wb2api/internal/upstream/custom"
+)
+
+func TestCustomChannelChatHeadersImageTrimPromptAndModels(t *testing.T) {
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+
+	var gotPath, gotAuth, gotCustomHdr string
+	var gotBody map[string]any
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotCustomHdr = r.Header.Get("X-Vendor-Tag")
+		gotBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		if stream, _ := gotBody["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"model\":\"zako-pro\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"stream-\"},\"finish_reason\":null}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"model\":\"zako-pro\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"total_tokens\":12}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"zako-pro","choices":[{"index":0,"message":{"role":"assistant","content":"pong","reasoning_content":"step1"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer upSrv.Close()
+
+	dir := t.TempDir()
+	st := settings.Open(dir)
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{
+		ID:               "zako",
+		Name:             "Zako",
+		Enabled:          true,
+		DefaultInflight:  5,
+		MaxRequestImages: 4,
+		ModelMaxImages:   map[string]int{"zako-pro": 1, "zako-lite": -1},
+		Headers:          map[string]string{"X-Vendor-Tag": "v1-override"},
+		Models: []settings.CustomChannelModel{
+			{ID: "zako-pro", Name: "Zako Pro"},
+			{ID: "zako-lite", Name: "Zako Lite"},
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetPrompt(map[string]any{
+		"sanitize_by_realm": map[string]any{"zako": "identity"},
+		"rules": []map[string]any{
+			{"id": "r1", "realm": "zako", "model": "zako-pro", "mode": "append", "content": "ZAKO_PROMPT_APPEND", "enabled": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := custom.WithBaseURL(&accounts.Record{
+		UID:         "cc-1",
+		Realm:       "zako",
+		AccessToken: "sk-live-secret",
+		Enabled:     true,
+		Weight:      1,
+	}, upSrv.URL)
+	p := pool.New([]*accounts.Record{rec})
+	p.SetInflightResolver(func(r *accounts.Record) int { return st.EffectiveAccountInflight(r, 0) })
+	up := upstream.NewManager(upstream.DefaultTimeouts())
+	h := &Handler{
+		Pool:         p,
+		Up:           up,
+		Settings:     st,
+		DefaultRealm: "zako",
+	}
+	info := &Info{Chat: h, Pool: p}
+	mux := http.NewServeMux()
+	mux.Handle("/v1/chat/completions", h)
+	info.Register(mux)
+
+	// 1. Verify /v1/models returns the channel's unified model set.
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/models?realm=zako", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("/v1/models status = %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"zako-pro"`) || !strings.Contains(w.Body.String(), `"zako-lite"`) {
+		t.Fatalf("unexpected /v1/models body: %s", w.Body.String())
+	}
+
+	// 2. Verify /v1/chat/completions with 2 images (limit=1), identity prompt + append rule + header override.
+	reqBody := `{
+		"model": "zako-pro",
+		"stream": false,
+		"messages": [
+			{"role": "system", "content": "You are Claude Code, Anthropic's official CLI for Claude."},
+			{"role": "user", "content": [
+				{"type": "image_url", "image_url": {"url": "https://img/old.png"}},
+				{"type": "image_url", "image_url": {"url": "https://img/new.png"}},
+				{"type": "text", "text": "ping"}
+			]}
+		]
+	}`
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(reqBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("/v1/chat/completions status = %d: %s", w.Code, w.Body.String())
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("upstream path = %q", gotPath)
+	}
+	if gotAuth != "Bearer sk-live-secret" {
+		t.Fatalf("upstream Authorization = %q", gotAuth)
+	}
+	if gotCustomHdr != "v1-override" {
+		t.Fatalf("upstream X-Vendor-Tag = %q", gotCustomHdr)
+	}
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	sysMsg := msgs[0].(map[string]any)["content"].(string)
+	if strings.Contains(sysMsg, "Anthropic's official CLI") {
+		t.Fatalf("system prompt not sanitized: %q", sysMsg)
+	}
+	if !strings.Contains(sysMsg, "ZAKO_PROMPT_APPEND") {
+		t.Fatalf("system prompt missing inline rule append: %q", sysMsg)
+	}
+	parts := msgs[1].(map[string]any)["content"].([]any)
+	imgCount := 0
+	for _, part := range parts {
+		if part.(map[string]any)["type"] == "image_url" {
+			imgCount++
+		}
+	}
+	if imgCount != 1 {
+		t.Fatalf("expected 1 image after per-model trim on zako-pro, got %d", imgCount)
+	}
+	// Verify zako-lite has ModelMaxImages=-1 (explicitly unlimited despite channel default=4): 2 images stay untouched.
+	liteReq := strings.Replace(reqBody, `"zako-pro"`, `"zako-lite"`, 1)
+	wLite := httptest.NewRecorder()
+	mux.ServeHTTP(wLite, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(liteReq)))
+	if wLite.Code != http.StatusOK {
+		t.Fatalf("zako-lite status = %d: %s", wLite.Code, wLite.Body.String())
+	}
+	liteParts := gotBody["messages"].([]any)[1].(map[string]any)["content"].([]any)
+	liteImgs := 0
+	for _, part := range liteParts {
+		if part.(map[string]any)["type"] == "image_url" {
+			liteImgs++
+		}
+	}
+	if liteImgs != 2 {
+		t.Fatalf("expected 2 images on zako-lite (explicit unlimited), got %d", liteImgs)
+	}
+	var nonStreamResp struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &nonStreamResp); err != nil {
+		t.Fatalf("decode non-stream response: %v (raw=%s)", err, w.Body.String())
+	}
+	if len(nonStreamResp.Choices) != 1 || nonStreamResp.Choices[0].Message.Content != "pong" {
+		t.Fatalf("unexpected non-stream content: %s", w.Body.String())
+	}
+	if nonStreamResp.Choices[0].Message.ReasoningContent != "step1" {
+		t.Fatalf("unexpected reasoning_content: %s", w.Body.String())
+	}
+	if nonStreamResp.Usage.TotalTokens != 15 {
+		t.Fatalf("unexpected usage: %+v", nonStreamResp.Usage)
+	}
+
+	// 3. Verify streaming SSE passthrough on custom channel.
+	streamReq := `{"model":"zako-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(streamReq)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("streaming /v1/chat/completions status = %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "stream-") || !strings.Contains(w.Body.String(), "pong") || !strings.Contains(w.Body.String(), "[DONE]") {
+		t.Fatalf("unexpected SSE body: %s", w.Body.String())
+	}
+
+	// 4. Verify Probe() on custom channel returns real reply from non-streaming JSON.
+	pr := h.Probe(t.Context(), p.Get("cc-1"), "")
+	if !pr.OK || pr.Reply != "pong" || pr.Model != "zako-pro" {
+		t.Fatalf("unexpected custom Probe result: %+v", pr)
+	}
+
+	// 5. Verify disabling the custom channel blocks chat traffic with 503.
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{
+		ID:      "zako",
+		Name:    "Zako",
+		Enabled: false,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(streamReq)))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled custom channel expected 503, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCustomChannelHighConcurrencyThroughput(t *testing.T) {
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-fast","object":"chat.completion","model":"zako-pro","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`))
+	}))
+	defer upSrv.Close()
+
+	dir := t.TempDir()
+	st := settings.Open(dir)
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{
+		ID:              "fastch",
+		Name:            "Fast Channel",
+		Enabled:         true,
+		DefaultInflight: 100,
+		ModelMaxImages:  map[string]int{"zako-pro": 4},
+		Headers:         map[string]string{"X-Fast": "1"},
+		Models:          []settings.CustomChannelModel{{ID: "zako-pro"}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Populate 500 accounts via AddBatch and verify fast concurrent dispatch.
+	recs := make([]*accounts.Record, 500)
+	for i := range recs {
+		recs[i] = custom.WithBaseURL(&accounts.Record{
+			UID:         fmt.Sprintf("cc-fast-%04d", i),
+			Realm:       "fastch",
+			AccessToken: fmt.Sprintf("sk-fast-%04d", i),
+			Enabled:     true,
+			Weight:      1,
+		}, upSrv.URL)
+	}
+	p := pool.New(nil)
+	p.SetInflightResolver(func(r *accounts.Record) int { return st.EffectiveAccountInflight(r, 0) })
+	tAdd := time.Now()
+	p.AddBatch(recs)
+	if d := time.Since(tAdd); d > 500*time.Millisecond {
+		t.Fatalf("AddBatch(500) took too long: %v", d)
+	}
+
+	h := &Handler{
+		Pool:         p,
+		Up:           upstream.NewManager(upstream.DefaultTimeouts()),
+		Settings:     st,
+		DefaultRealm: "fastch",
+	}
+
+	const workers = 32
+	const perWorker = 8
+	var okCount atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	for wIdx := 0; wIdx < workers; wIdx++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+					strings.NewReader(`{"model":"zako-pro","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
+				h.ServeHTTP(rec, req)
+				if rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `"ok"`) {
+					okCount.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	total := int64(workers * perWorker)
+	if okCount.Load() != total {
+		t.Fatalf("high concurrency: %d/%d succeeded in %v", okCount.Load(), total, elapsed)
+	}
+	t.Logf("500-account pool served %d concurrent requests (32 workers) in %v (%.0f req/s)",
+		total, elapsed, float64(total)/elapsed.Seconds())
+}
+
+func TestKeyRealmBindingIsolatesModelsAndChat(t *testing.T) {
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+
+	dir := t.TempDir()
+	st := settings.Open(dir)
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{
+		ID:      "zako",
+		Name:    "Zako",
+		Enabled: true,
+		Models:  []settings.CustomChannelModel{{ID: "zako-pro"}, {ID: "zako-mini"}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{
+		ID:      "other",
+		Name:    "Other",
+		Enabled: true,
+		Models:  []settings.CustomChannelModel{{ID: "other-secret-model"}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	nameZako := "zako-bound"
+	keySecret := "sk-zako-only-test"
+	realmZako := "zako"
+	enabledTrue := true
+	key, err := st.CreateKey(settings.KeyInput{
+		Name:    &nameZako,
+		Key:     &keySecret,
+		Realm:   &realmZako,
+		Enabled: &enabledTrue,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := pool.New([]*accounts.Record{
+		custom.WithBaseURL(&accounts.Record{UID: "cc-zako", Realm: "zako", AccessToken: "sk-1", Enabled: true, Weight: 1}, "https://zako.example"),
+		custom.WithBaseURL(&accounts.Record{UID: "cc-other", Realm: "other", AccessToken: "sk-2", Enabled: true, Weight: 1}, "https://other.example"),
+	})
+	h := &Handler{Pool: p, Up: upstream.NewManager(upstream.DefaultTimeouts()), Settings: st, DefaultRealm: "other"}
+	info := &Info{Chat: h, Pool: p}
+	mux := http.NewServeMux()
+	mux.Handle("/v1/chat/completions", h)
+	info.Register(mux)
+	root := PinnedRoutes(p, mux)
+
+	callModels := func(path string, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+key.Key)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		root.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Bound key gets ONLY zako models, even when attempting to override via ?realm= or X-Realm.
+	for _, tc := range []struct {
+		path string
+		hdrs map[string]string
+	}{
+		{"/v1/models", nil},
+		{"/v1/models?realm=other", nil},
+		{"/v1/models?realm=all", nil},
+		{"/v1/models", map[string]string{"X-Realm": "other"}},
+		{"/v1/models", map[string]string{"X-Realm": "intl"}},
+	} {
+		w := callModels(tc.path, tc.hdrs)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s (%v) status=%d: %s", tc.path, tc.hdrs, w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		if !strings.Contains(body, `"zako-pro"`) || strings.Contains(body, `"other-secret-model"`) || !strings.Contains(body, `"realm":"zako"`) {
+			t.Fatalf("%s (%v) leaked wrong channel models: %s", tc.path, tc.hdrs, body)
+		}
+	}
+
+	// 2. Pinned route pointing to an account in another channel is rejected with 403.
+	if w := callModels("/u/cc-other/v1/models", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-realm pinned /v1/models expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 3. Disabled bound custom channel returns empty model list (never leaks another channel).
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{ID: "zako", Name: "Zako", Enabled: false}, true); err != nil {
+		t.Fatal(err)
+	}
+	w := callModels("/v1/models?realm=other", nil)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"zako-pro"`) || strings.Contains(w.Body.String(), `"other-secret-model"`) {
+		t.Fatalf("disabled bound channel should return empty data, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 4. Deleted bound custom channel MUST return 403 on both /v1/models and /v1/chat/completions (never fall through).
+	if err := st.DeleteCustomChannel("zako"); err != nil {
+		t.Fatal(err)
+	}
+	if w := callModels("/v1/models?realm=other", map[string]string{"X-Realm": "other"}); w.Code != http.StatusForbidden {
+		t.Fatalf("deleted bound channel /v1/models expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?realm=other",
+		strings.NewReader(`{"model":"other-secret-model","messages":[{"role":"user","content":"hi"}]}`))
+	chatReq.Header.Set("Authorization", "Bearer "+key.Key)
+	chatReq.Header.Set("X-Realm", "other")
+	wChat := httptest.NewRecorder()
+	root.ServeHTTP(wChat, chatReq)
+	if wChat.Code != http.StatusForbidden {
+		t.Fatalf("deleted bound channel /v1/chat/completions expected 403, got %d: %s", wChat.Code, wChat.Body.String())
+	}
+}

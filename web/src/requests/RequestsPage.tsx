@@ -4,7 +4,7 @@ import { Badge, Button, Card, Descriptions, Drawer, Grid, Input, Segmented, Sele
 import type { ColumnsType } from 'antd/es/table'
 import { Download, RefreshCw, Search } from 'lucide-react'
 import { get, type UsageRequest, type UsageRequestPage } from '../api'
-import { credit, ms, num, pct, realmLabel, tokens } from '../format'
+import { credit, ms, num, pct, realmLabel, realmOptions, tokens } from '../format'
 
 const RANGES = [
   { value: 'today', label: '今天' },
@@ -160,13 +160,7 @@ export function RequestsPage() {
             value={realm}
             onChange={setRealm}
             style={{ width: 126 }}
-            options={[
-              { value: '', label: '全部渠道' },
-              { value: 'intl', label: '国际版' },
-              { value: 'cn', label: '国内版' },
-              { value: 'codearts', label: '华为 CodeArts' },
-              { value: 'raccoon', label: '小浣熊' },
-            ]}
+            options={[{ value: '', label: '全部渠道' }, ...realmOptions]}
           />
           <Input allowClear prefix={<Search size={14} />} placeholder="模型" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 180 }} />
           <Input allowClear placeholder="账号 UID" value={account} onChange={(e) => setAccount(e.target.value)} style={{ width: 220 }} />

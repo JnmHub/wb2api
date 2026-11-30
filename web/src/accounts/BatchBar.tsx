@@ -14,9 +14,11 @@ export interface Selection {
 
 type Dialog =
   | { kind: 'weight' }
+  | { kind: 'max_inflight' }
   | { kind: 'note' }
   | { kind: 'proxy' }
   | { kind: 'product' }
+  | { kind: 'mistral' }
   | { kind: 'confirm'; action: string; title: string; text: string }
   | null
 
@@ -34,14 +36,16 @@ export function targetOf(sel: Selection, f: Filters) {
 
 const MORE_ACTIONS = [
   { key: 'set_weight', label: '设置权重…' },
+  { key: 'set_max_inflight', label: '设置单账号并发…' },
   { key: 'set_note', label: '设置备注…' },
   { key: 'set_proxy_slot', label: '绑定代理槽…' },
   { key: 'set_product', label: '切换出站身份…' },
+  { key: 'set_mistral_scope', label: '设置 Mistral 额度…' },
   { key: 'refresh_token', label: '刷新 Token' },
   { key: 'refresh_credits', label: '刷新积分' },
   { key: 'test', label: '测试账号' },
-  { key: 'checkin', label: '签到（国内版 / 华为 CodeArts / 小浣熊，自动跳过其他渠道）' },
-  { key: 'daily_chat', label: '每日活跃（仅国际版，自动跳过国内版）' },
+  { key: 'checkin', label: '签到（WorkBuddy 国内版 / 华为 CodeArts / 小浣熊，自动跳过其他渠道）' },
+  { key: 'daily_chat', label: '每日活跃（仅 WorkBuddy 国际版，自动跳过国内版）' },
   { key: 'clear_cooldown', label: '清除冷却' },
   { key: 'clear_restriction', label: '解除风控…', danger: true },
   { key: 'delete', label: '删除账号…', danger: true },
@@ -77,6 +81,8 @@ export function BatchBar(props: {
 
   const more = (key: string) => {
     if (key === 'set_weight') return setDialog({ kind: 'weight' })
+    if (key === 'set_max_inflight') return setDialog({ kind: 'max_inflight' })
+    if (key === 'set_mistral_scope') return setDialog({ kind: 'mistral' })
     if (key === 'set_note') return setDialog({ kind: 'note' })
     if (key === 'set_proxy_slot') return setDialog({ kind: 'proxy' })
     if (key === 'set_product') return setDialog({ kind: 'product' })
@@ -146,6 +152,16 @@ export function BatchBar(props: {
           onOk={(v) => run('set_weight', { weight: Number(v) })}
         />
       )}
+      {dialog?.kind === 'max_inflight' && (
+        <PromptDialog
+          title="设置单账号并发上限"
+          label="并发上限（0 = 继承渠道默认，1–10000 = 单账号上限）"
+          initial="0"
+          type="number"
+          onCancel={() => setDialog(null)}
+          onOk={(v) => run('set_max_inflight', { max_inflight: Number(v) })}
+        />
+      )}
       {dialog?.kind === 'note' && (
         <PromptDialog title="设置备注" label="备注（最多 200 字，留空即清除）" initial="" onCancel={() => setDialog(null)} onOk={(v) => run('set_note', { note: v })} />
       )}
@@ -167,6 +183,22 @@ export function BatchBar(props: {
           onOk={(v) => run('set_product', { product: v })}
         />
       )}
+      {dialog?.kind === 'mistral' && (
+        <PromptDialog
+          title="设置 Mistral 额度"
+          label="vibe（$300 额度）/ studio（直连 $30）/ 留空 = 自动判断"
+          initial="vibe"
+          onCancel={() => setDialog(null)}
+          onOk={(v) => {
+            const scope = v.trim().toLowerCase()
+            if (scope !== '' && scope !== 'vibe' && scope !== 'studio') {
+              setError('只能填 vibe、studio 或留空')
+              return
+            }
+            void run('set_mistral_scope', { scope })
+          }}
+        />
+      )}
       {dialog?.kind === 'confirm' && (
         <Confirm title={dialog.title} text={dialog.text} onCancel={() => setDialog(null)} onOk={() => run(dialog.action, undefined, true)} />
       )}
@@ -182,6 +214,7 @@ const kindLabel: Record<string, string> = {
   set_note: '设置备注',
   set_proxy_slot: '绑定代理槽',
   set_product: '切换出站身份',
+  set_mistral_scope: '设置 Mistral 额度',
   refresh_token: '刷新 Token',
   clear_cooldown: '清除冷却',
   clear_restriction: '解除风控',

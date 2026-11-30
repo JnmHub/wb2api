@@ -19,6 +19,7 @@ import (
 
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -87,6 +88,7 @@ func (a *Account) SetRecord(rec *accounts.Record) {
 	a.mu.Unlock()
 	a.restoreCaps(rec, time.Now())
 	if p := a.owner.Load(); p != nil {
+		p.applyInflightTo(a)
 		p.prefDirty.Store(true)
 	}
 	a.touch()
@@ -95,10 +97,14 @@ func (a *Account) SetRecord(rec *accounts.Record) {
 // Record returns the current persisted record (treat as read-only).
 func (a *Account) Record() *accounts.Record { return a.rec.Load() }
 
-// modelKey puts equivalent Raccoon names in the same cooldown and deny-list slot.
+// modelKey puts equivalent Raccoon/Mistral names in the same cooldown and
+// deny-list slot.
 func (a *Account) modelKey(model string) string {
-	if realm.IsRaccoon(a.Realm) {
+	switch {
+	case realm.IsRaccoon(a.Realm):
 		return raccoon.WireName(model)
+	case realm.IsMistral(a.Realm):
+		return mistral.WireName(model)
 	}
 	return model
 }
@@ -150,6 +156,11 @@ func (a *Account) ready(model string, now time.Time, checkCapacity bool) bool {
 	if realm.IsRaccoon(a.Realm) && !a.Record().RaccoonAccessUsable(now) {
 		return false
 	}
+	// A mistral key is parked when the upstream refused it (401/402/403) or
+	// when its estimated budget is spent: there is no refresh to repair either.
+	if realm.IsMistral(a.Realm) && !MistralKeyUsable(a.Record()) {
+		return false
+	}
 	ns := now.UnixNano()
 	if a.cooldownTo.Load() > ns || a.restrictedTo.Load() > ns || a.breakerTo.Load() > ns ||
 		a.degradeTo.Load() > ns || a.balanceTo.Load() > ns {
@@ -179,7 +190,8 @@ func (a *Account) ready(model string, now time.Time, checkCapacity bool) bool {
 	}
 	// A token inside its last 120 seconds is treated as unusable until the
 	// background refresher replaces it; the request path never refreshes.
-	if exp := a.expiresAt.Load(); !realm.IsRaccoon(a.Realm) && exp != 0 && exp-now.Unix() <= 120 {
+	// Opaque API keys (mistral) have no expiry at all.
+	if exp := a.expiresAt.Load(); realm.NeedsTokenRefresh(a.Realm) && exp != 0 && exp-now.Unix() <= 120 {
 		return false
 	}
 	return true
@@ -320,6 +332,52 @@ type Pool struct {
 	slots          atomic.Pointer[map[string]string]         // enabled proxy slot id -> URL
 	topK           atomic.Int32                              // select among the K least-loaded ready accounts (1 = strict least-loaded)
 	scorer         atomic.Pointer[Scorer]                    // optional feedback-aware rank; lower is better
+	// mistralAutoSwitch is 0 when a spent mistral budget falls through to the
+	// other allowance (default) and 1 when the operator disabled it. Stored as a
+	// counter so a zero-value Pool keeps the documented default.
+	mistralAutoSwitch atomic.Int32
+	// inflightFn optionally computes each account's effective maxInflight cap.
+	inflightFn atomic.Pointer[func(*accounts.Record) int]
+}
+
+// SetInflightResolver installs a function that computes each account's
+// effective max-inflight limit and immediately applies it to all accounts.
+func (p *Pool) SetInflightResolver(fn func(*accounts.Record) int) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.inflightFn.Store(nil)
+		return
+	}
+	p.inflightFn.Store(&fn)
+	p.RefreshInflight()
+}
+
+// RefreshInflight recomputes maxInflight on every live account in the pool.
+func (p *Pool) RefreshInflight() {
+	if p == nil {
+		return
+	}
+	fp := p.inflightFn.Load()
+	if fp == nil || *fp == nil {
+		return
+	}
+	fn := *fp
+	for _, a := range p.snap.Load().all {
+		if a != nil {
+			a.SetMaxInflight(fn(a.Record()))
+		}
+	}
+}
+
+func (p *Pool) applyInflightTo(a *Account) {
+	if p == nil || a == nil {
+		return
+	}
+	if fp := p.inflightFn.Load(); fp != nil && *fp != nil {
+		a.SetMaxInflight((*fp)(a.Record()))
+	}
 }
 
 // Scorer ranks an account for a model. Lower scores are preferred. It must be
@@ -348,6 +406,7 @@ func (p *Pool) Replace(list []*Account) {
 func (p *Pool) replaceLocked(list []*Account) {
 	for _, a := range list {
 		a.owner.Store(p)
+		p.applyInflightTo(a)
 	}
 	s := &snapshot{
 		all:     list,

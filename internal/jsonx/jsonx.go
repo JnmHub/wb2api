@@ -287,6 +287,39 @@ func writeX(b *bytes.Buffer, v any, itemSep, keySep string, sorted bool) error {
 		b.WriteByte('}')
 	case json.RawMessage:
 		b.Write(t)
+	case map[string]any:
+		// A plain map reaches here whenever a caller mixes a decoded payload
+		// into an ordered object (the mistral history trim does). Keys are
+		// emitted in sorted order: a Go map has no order to preserve, and a
+		// stable one keeps the output reproducible.
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteString(itemSep)
+			}
+			writeString(b, k)
+			b.WriteString(keySep)
+			if err := writeX(b, t[k], itemSep, keySep, sorted); err != nil {
+				return err
+			}
+		}
+		b.WriteByte('}')
+	case []map[string]any:
+		b.WriteByte('[')
+		for i, x := range t {
+			if i > 0 {
+				b.WriteString(itemSep)
+			}
+			if err := writeX(b, x, itemSep, keySep, sorted); err != nil {
+				return err
+			}
+		}
+		b.WriteByte(']')
 	default:
 		return fmt.Errorf("jsonx: unsupported type %T", v)
 	}

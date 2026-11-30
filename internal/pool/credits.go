@@ -3,6 +3,9 @@ package pool
 import (
 	"fmt"
 	"math"
+	"time"
+
+	"wb2api/internal/store/accounts"
 )
 
 // SoonestExpiringDays is the days until the earliest credit package that still
@@ -109,6 +112,38 @@ func (a *Account) ConsumeCredit(amount float64) {
 	next.Credits = cr
 	a.rec.Store(&next)
 	a.touch()
+}
+
+// MarkCreditsExhausted zeroes the cached remaining balance once upstream
+// explicitly reports that the account has no credits left, returning the
+// updated record to persist when the cached value changed.
+func (a *Account) MarkCreditsExhausted(now time.Time) *accounts.Record {
+	a.updMu.Lock()
+	defer a.updMu.Unlock()
+	cur := a.Record()
+	if remain, ok := toNumber(cur.Credits["remain"]); ok && remain <= 0 {
+		return nil
+	}
+	next := *cur
+	cr := make(map[string]any, len(cur.Credits)+4)
+	for k, v := range cur.Credits {
+		cr[k] = v
+	}
+	cr["remain"] = 0.0
+	if total, ok := toNumber(cr["total"]); ok && total > 0 {
+		cr["used"] = round2(total)
+	} else if size, ok := toNumber(cr["size"]); ok && size > 0 {
+		cr["used"] = round2(size)
+		cr["remain_percent"] = "0.0%"
+		cr["used_percent"] = "100.0%"
+	}
+	if !now.IsZero() {
+		cr["updated_at"] = float64(now.Unix())
+	}
+	next.Credits = cr
+	a.rec.Store(&next)
+	a.touch()
+	return &next
 }
 
 func round2(f float64) float64 { return math.Round(f*100) / 100 }

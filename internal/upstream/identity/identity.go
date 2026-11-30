@@ -108,6 +108,13 @@ func Endpoint(r, product string) (base, domain string) {
 	if r == realm.Raccoon {
 		return realm.RaccoonLLMBase(), ""
 	}
+	// Mistral too. Without this branch a mistral pick fell through to the
+	// WorkBuddy exit below, so the key travelled to www.workbuddy.ai and every
+	// call -- including the panel's 测试账号 -- answered "upstream 404"
+	// {"error_msg":"404 Route Not Found"} (measured 2026-11-30).
+	if r == realm.Mistral {
+		return realm.MistralLLMBase(), ""
+	}
 	if r == realm.CN {
 		cnBase, _ := realm.CNChatBase()
 		if product == ProductVSCode {

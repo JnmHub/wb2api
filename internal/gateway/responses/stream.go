@@ -33,7 +33,8 @@ type Stream struct {
 
 	textParts, reasonParts []string
 	outputs                []*jsonx.Obj
-	reasonIndex, msgIndex  int // -1 = not started
+	reasonIndex, msgIndex  int // -1 = not open
+	reasonStart            int // start of the current item within reasonParts
 	finish                 string
 	usage                  *jsonx.Obj
 	tools                  map[int]*toolEntry
@@ -123,9 +124,9 @@ func (s *Stream) ev(etype string, payload *jsonx.Obj) Frame {
 	return Frame("event: " + etype + "\ndata: " + dumps(data) + "\n\n")
 }
 
-func (s *Stream) reasonItem(status string) *jsonx.Obj {
+func (s *Stream) reasonItem(status, text string) *jsonx.Obj {
 	return obj("id", s.rsID, "type", "reasoning", "status", status,
-		"summary", []any{obj("type", "summary_text", "text", strings.Join(s.reasonParts, ""))})
+		"summary", []any{obj("type", "summary_text", "text", text)})
 }
 
 func (s *Stream) msgItem(status string) *jsonx.Obj {
@@ -175,13 +176,17 @@ func (s *Stream) Start() []Frame {
 }
 
 func (s *Stream) closeReasoning(out *[]Frame) {
-	full := strings.Join(s.reasonParts, "")
+	if s.reasonIndex < 0 {
+		return
+	}
+	full := strings.Join(s.reasonParts[s.reasonStart:], "")
 	*out = append(*out,
 		s.ev("response.reasoning_summary_text.done", obj("item_id", s.rsID, "output_index", num(int64(s.reasonIndex)), "summary_index", num(0), "text", full)),
 		s.ev("response.reasoning_summary_part.done", obj("item_id", s.rsID, "output_index", num(int64(s.reasonIndex)), "summary_index", num(0),
 			"part", obj("type", "summary_text", "text", full))))
-	s.outputs[s.reasonIndex] = s.reasonItem("completed")
+	s.outputs[s.reasonIndex] = s.reasonItem("completed", full)
 	*out = append(*out, s.ev("response.output_item.done", obj("output_index", num(int64(s.reasonIndex)), "item", s.outputs[s.reasonIndex])))
+	s.reasonIndex, s.rsID = -1, ""
 }
 
 func (s *Stream) textDelta(out *[]Frame, text string) {
@@ -219,9 +224,13 @@ func (s *Stream) Chunk(chunk *jsonx.Obj) []Frame {
 		}
 		if piece := jsonx.PyStrIfTruthy(delta.Get("reasoning_content")); piece != "" {
 			if s.reasonIndex < 0 {
+				if s.rsID == "" {
+					s.rsID = s.env.id("rs_")
+				}
+				s.reasonStart = len(s.reasonParts)
 				s.reasonIndex = s.addOutput(nil)
 				out = append(out,
-					s.ev("response.output_item.added", obj("output_index", num(int64(s.reasonIndex)), "item", s.reasonItem("in_progress"))),
+					s.ev("response.output_item.added", obj("output_index", num(int64(s.reasonIndex)), "item", s.reasonItem("in_progress", ""))),
 					s.ev("response.reasoning_summary_part.added", obj("item_id", s.rsID, "output_index", num(int64(s.reasonIndex)),
 						"summary_index", num(0), "part", obj("type", "summary_text", "text", ""))))
 			}
@@ -286,10 +295,8 @@ func (s *Stream) Chunk(chunk *jsonx.Obj) []Frame {
 			}
 		}
 		if piece := jsonx.PyStrIfTruthy(delta.Get("content")); piece != "" {
+			s.closeReasoning(&out)
 			if s.msgIndex < 0 {
-				if s.reasonIndex >= 0 {
-					s.closeReasoning(&out)
-				}
 				s.msgIndex = s.addOutput(nil)
 				out = append(out,
 					s.ev("response.output_item.added", obj("output_index", num(int64(s.msgIndex)),
@@ -322,9 +329,7 @@ func (s *Stream) Finish() []Frame {
 		}
 	}
 	var out []Frame
-	if s.reasonIndex >= 0 && s.outputs[s.reasonIndex] == nil {
-		s.closeReasoning(&out)
-	}
+	s.closeReasoning(&out)
 	for _, idx := range sortedKeys(s.tools) {
 		e := s.tools[idx]
 		var item *jsonx.Obj

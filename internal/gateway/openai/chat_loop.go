@@ -23,7 +23,9 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/custom"
 	"wb2api/internal/upstream/identity"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -130,6 +132,17 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 	q.at.charged = map[string]bool{}
 	q.at.full = map[string]*pool.Account{}
 	pinned := PinnedFrom(r.Context())
+	if key != nil && key.BoundRealmMissing != "" {
+		q.httpErr(http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除。", "permission_error")
+		return
+	}
+	if key != nil && strings.TrimSpace(key.Realm) != "" {
+		bound := strings.ToLower(strings.TrimSpace(key.Realm))
+		if !realm.Valid(bound) {
+			q.httpErr(http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除。", "permission_error")
+			return
+		}
+	}
 	switch explicit := requestRealm(r, key); {
 	case explicit != "":
 		q.realm = explicit
@@ -138,7 +151,9 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 	default:
 		q.realm = h.activeRealm()
 	}
-	if !realm.IsRaccoon(q.realm) {
+	// Mistral and custom channels are plain OpenAI endpoints too: the WorkBuddy
+	// "background" hint and system-prompt shaping below must not touch them.
+	if !realm.IsRaccoon(q.realm) && !realm.IsMistral(q.realm) && !realm.IsCustom(q.realm) {
 		applyBackgroundAlias(payload, h.logger())
 	}
 	q.model, _ = payload.Get("model").(string)
@@ -154,7 +169,8 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 	// The local model deny-list: refuse before touching the upstream (legacy
 	// is_model_banned), in whatever envelope the endpoint speaks.
 	if h.Settings != nil && (h.Settings.ModelBanned(q.model) ||
-		(realm.IsRaccoon(q.realm) && h.Settings.ModelBanned(raccoon.WireName(q.model)))) {
+		(realm.IsRaccoon(q.realm) && h.Settings.ModelBanned(raccoon.WireName(q.model))) ||
+		(realm.IsMistral(q.realm) && h.Settings.ModelBanned(mistral.WireName(q.model)))) {
 		q.httpErr(http.StatusBadRequest,
 			fmt.Sprintf("模型 %s 已被本机代理封锁（依 ALLOWED_MODELS / BANNED_SUBSTRING 设定）。", q.model),
 			"invalid_request_error")
@@ -201,6 +217,26 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		if h.raccoonRejectsModel(q, pinned) {
 			q.httpErr(http.StatusBadRequest,
 				fmt.Sprintf("model %q is not available on the selected raccoon route; GET /v1/models?realm=raccoon lists the channel's models", q.viewModel()),
+				"invalid_request_error")
+			return
+		}
+	}
+	if realm.IsCustom(q.realm) {
+		if ch, ok := h.customChannel(q.realm); ok && !ch.Enabled {
+			q.httpErr(http.StatusServiceUnavailable,
+				fmt.Sprintf("自定义渠道 %s 已停用。", ch.Name),
+				"invalid_request_error")
+			return
+		}
+	}
+	if realm.IsMistral(q.realm) {
+		q.mistralScope = mistral.ScopeName(mistralScopeRequest(r, payload))
+		if key != nil {
+			q.keyMistralScope = mistral.ScopeName(key.MistralScope)
+		}
+		if h.mistralRejectsModel(q, pinned) {
+			q.httpErr(http.StatusBadRequest,
+				fmt.Sprintf("model %q is not available on the selected mistral route; GET /v1/models?realm=mistral lists the channel's models", q.viewModel()),
 				"invalid_request_error")
 			return
 		}
@@ -259,7 +295,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		}
 	}
 	q.vscodeConv = identity.NewMessageID()
-	if realm.IsCodeArts(q.realm) || realm.IsRaccoon(q.realm) {
+	if realm.IsCodeArts(q.realm) || realm.IsRaccoon(q.realm) || realm.IsMistral(q.realm) || realm.IsCustom(q.realm) {
 		q.shaped = q.payload
 	} else {
 		h.reshape(q)
@@ -628,11 +664,22 @@ func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 		typ = "invalid_request_error"
 	}
 	code := upstreamCodeOf(body)
+	msg := withUpstreamCode(fmt.Sprintf("upstream %d: %s", res.status, detail), code)
+	diagnostic := ""
+	if realm.IsCodeArts(acc.Realm) && res.status == http.StatusBadRequest {
+		if fault := codearts.ParseChatError(body); fault != nil && fault.Code == codearts.ModelArtsInvalidRequestCode {
+			code, diagnostic = fault.Code, fault.Diagnostic
+			msg = diagnostic
+			if msg == "" {
+				msg = withUpstreamCode("upstream 400: invalid request parameters", code)
+			}
+		}
+	}
 	q.upstreamCode = code
 	h.emitWithLatency(q.r.Context(), UsageEvent{At: q.start, Model: q.model, Account: acc.UID, KeyID: q.keyID, Stream: q.stream,
 		Outcome: "failed", Status: res.status, Elapsed: time.Since(q.start),
-		UpstreamCode: code, RequestID: q.requestID, Shape: q.shape})
-	q.httpErr(res.status, withUpstreamCode(fmt.Sprintf("upstream %d: %s", res.status, detail), code), typ)
+		UpstreamCode: code, UpstreamDiagnostic: diagnostic, RequestID: q.requestID, Shape: q.shape})
+	q.httpErr(res.status, msg, typ)
 }
 
 func truncate(s string, n int) string {
@@ -662,6 +709,9 @@ func (h *Handler) chatURL(acc *pool.Account, product string) string {
 	if h.UpstreamOverride != "" {
 		return strings.TrimRight(h.UpstreamOverride, "/") + chatPathFor(acc.Realm)
 	}
+	if realm.IsCustom(acc.Realm) {
+		return h.customChatURL(acc.Record())
+	}
 	base, _ := identity.Endpoint(acc.Realm, product)
 	return base + chatPathFor(acc.Realm)
 }
@@ -680,6 +730,10 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	if realm.IsRaccoon(rec.Realm) && !raccoon.AllowsModel(rec, q.model) {
 		// Discovery can change after selection. This attempt never reached the
 		// upstream, so continue with another compatible account.
+		return result{kind: retry}
+	}
+	if realm.IsMistral(rec.Realm) && !mistral.AllowsModel(mistral.ModelsDiscovered(rec), q.model) {
+		// Same rule: a model one key cannot call is not a failure of the turn.
 		return result{kind: retry}
 	}
 	isCodeArts := realm.IsCodeArts(rec.Realm)
@@ -776,6 +830,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	wireReq := upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs,
 		Body: out.body, HeaderTimeout: cfg.HeaderTimeout,
+		FreshConnection: isCodeArts || realm.IsRaccoon(rec.Realm),
 	}
 	if isCodeArts {
 		// The pre-output timer is the CodeArts header cap as well. Its longer
@@ -834,6 +889,14 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		}
 		body = staged
 		noteCodeArtsOutcome(q.r.Context(), "accepted")
+	} else {
+		body = deepSeekReasoningBody(q, body)
+		// Mistral's SSE carries typed content arrays and an undocumented "p"
+		// padding field on every frame; both break a strict OpenAI client.
+		body = mistralStreamBody(q, body)
+		// Custom OpenAI-compatible upstreams return JSON for stream=false and
+		// SSE for stream=true; adapt plain JSON completions into SSE frames.
+		body = customResponseBody(q, body)
 	}
 	acc.NoteResult(true)
 	if lifted := acc.NoteSuccess(q.model); lifted != nil {
@@ -844,7 +907,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	}
 	h.resetSwitch(acc.UID, q.model)
 	if q.stream && !isCodeArts {
-		staged, serr := h.stageFirstOutput(q, resp.Body, cancel)
+		staged, serr := h.stageFirstOutput(q, body, cancel)
 		if serr != nil {
 			if q.r.Context().Err() != nil {
 				return result{kind: done}
@@ -906,6 +969,9 @@ func chatPathFor(r string) string {
 	if realm.IsRaccoon(r) {
 		return raccoon.ChatPath
 	}
+	if realm.IsMistral(r) || realm.IsCustom(r) {
+		return mistral.ChatPath
+	}
 	return ChatPath
 }
 
@@ -918,23 +984,76 @@ func historyLimitBytes(mib float64) int {
 
 // buildOutbound renders the body of one attempt for the account's channel.
 func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string) outbound {
+	if realm.IsCustom(rec.Realm) {
+		if strings.TrimSpace(q.model) == "" {
+			return outbound{err: fmt.Errorf("model is required on custom channel %s", rec.Realm)}
+		}
+		maxImages := 0
+		if ch, ok := h.customChannel(rec.Realm); ok {
+			maxImages = ch.MaxImagesFor(q.model)
+		}
+		payload := h.channelPayload(q, rec.Realm)
+		body, err := custom.PrepareBody(payload, q.model, maxImages)
+		if err != nil {
+			return outbound{err: err}
+		}
+		return outbound{body: body}
+	}
+	if realm.IsMistral(rec.Realm) {
+		// Mistral is a plain OpenAI endpoint: no WorkBuddy shaping, no gzip.
+		// Per-channel prompt rules / sanitization (off by default) run before
+		// Mistral's model-specific thinking/history preparation.
+		wireModel := mistral.WireName(q.model)
+		if wireModel == "" {
+			return outbound{err: fmt.Errorf("model is required on the mistral channel")}
+		}
+		if !mistral.AllowsModel(mistral.ModelsDiscovered(rec), q.model) {
+			return outbound{err: fmt.Errorf("model %q is not available on the mistral channel", q.model)}
+		}
+		limit := 0
+		if h.Settings != nil {
+			limit = historyLimitBytes(h.Settings.UpstreamConfig().MistralHistoryLimitMiB)
+		}
+		payload := h.channelPayload(q, rec.Realm)
+		if h.Catalog != nil && !payload.Has("max_tokens") && !payload.Has("max_completion_tokens") {
+			n := h.Catalog.MaxOutputTokens(wireModel)
+			if n > 0 {
+				payload = payload.Clone()
+				payload.Set("max_tokens", n)
+			}
+		}
+		body, removedPromptTokens, err := mistral.PrepareBody(payload, wireModel, limit)
+		if err != nil {
+			return outbound{err: err}
+		}
+		// The wire body must carry the canonical model id.
+		if wireModel != q.model {
+			if obj, oerr := jsonx.UnmarshalObj(body); oerr == nil {
+				obj.Set("model", wireModel)
+				if raw, merr := jsonx.MarshalPy(obj); merr == nil {
+					body = raw
+				}
+			}
+		}
+		return outbound{body: body, removedPromptTokens: removedPromptTokens}
+	}
 	if realm.IsRaccoon(rec.Realm) {
-		// Raccoon is a plain OpenAI endpoint: no WorkBuddy shaping (no injected
-		// system prompt, no sanitising, no tool renaming), no gzip. The only
-		// rewrite is the thinking field of the model family.
-		//
-		// The upstream answers an unknown model with its own default instead of
-		// an error, so a model outside the discovered catalogue is rejected here
-		// rather than silently served by a different model.
 		wireModel, ok := raccoon.ResolveChatModel(rec, q.model)
 		if !ok {
 			return outbound{err: fmt.Errorf("model %q is not available on the raccoon channel", q.model)}
 		}
 		limit := 0
+		var budget raccoon.BudgetPolicy
 		if h.Settings != nil {
-			limit = historyLimitBytes(h.Settings.UpstreamConfig().RaccoonHistoryLimitMiB)
+			up := h.Settings.UpstreamConfig()
+			limit = historyLimitBytes(up.RaccoonHistoryLimitMiB)
+			budget = raccoon.BudgetPolicy{
+				MinMaxTokens:     up.RaccoonDeepSeekMinMaxTokens,
+				DefaultLowEffort: up.RaccoonDeepSeekDefaultLowEffort,
+			}
 		}
-		body, removedPromptTokens, err := raccoon.PrepareBodyWithHistoryAccounting(q.payload, wireModel, limit)
+		payload := h.channelPayload(q, rec.Realm)
+		body, removedPromptTokens, err := raccoon.PrepareBodyWithOptions(payload, wireModel, limit, budget)
 		if err != nil {
 			return outbound{err: err}
 		}
@@ -942,7 +1061,7 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 	}
 	if realm.IsCodeArts(rec.Realm) {
 		wire := codearts.WireName(rec, q.model)
-		payload := q.payload
+		payload := h.channelPayload(q, rec.Realm)
 		if h.Catalog != nil && !payload.Has("max_tokens") && !payload.Has("max_completion_tokens") {
 			n := h.Catalog.MaxOutputTokens(wire)
 			if n == 0 && wire != q.model {
@@ -971,6 +1090,30 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 // identity: the conversation id is stable per (account, session key), the turn
 // request id is shared by every retry of one user turn.
 func (h *Handler) chatHeaders(q *request, rec *accounts.Record, product string, out outbound, sessionID string) identity.Headers {
+	if realm.IsCustom(rec.Realm) {
+		requestID := q.turnID
+		if requestID == "" {
+			requestID = custom.RequestID()
+		}
+		var overrides map[string]string
+		if ch, ok := h.customChannel(rec.Realm); ok {
+			overrides = ch.Headers
+		}
+		return custom.ChatHeaders(custom.KeyOf(rec), requestID, overrides)
+	}
+	if realm.IsMistral(rec.Realm) {
+		// Prompt caching is per conversation: forwarding the affinity id keeps a
+		// chat's prefix cacheable while it stays on one key.
+		requestID := q.turnID
+		if requestID == "" {
+			requestID = mistral.RequestID()
+		}
+		hdrs := mistral.ChatHeaders(mistral.CredentialOf(rec).Key, requestID)
+		if q.sessionKey != "" {
+			hdrs.Set(mistral.SessionHeader, q.sessionKey)
+		}
+		return hdrs
+	}
 	if realm.IsRaccoon(rec.Realm) {
 		return raccoon.ChatHeaders(raccoon.CredentialOf(rec), raccoon.RequestID())
 	}
@@ -1088,6 +1231,16 @@ func (h *Handler) classify(q *request, acc *pool.Account, status int, body []byt
 			return res
 		}
 	}
+	if realm.IsMistral(acc.Realm) {
+		if res, handled := h.classifyMistral(q, acc, status, body, observed, now); handled {
+			return res
+		}
+	}
+	if realm.IsCustom(acc.Realm) {
+		if res, handled := h.classifyCustom(q, acc, status, body, observed, now); handled {
+			return res
+		}
+	}
 	if realm.IsCodeArts(acc.Realm) {
 		if fault := codearts.ParseChatError(body); fault != nil && fault.Status == http.StatusPaymentRequired {
 			status = fault.Status
@@ -1134,13 +1287,18 @@ func (h *Handler) classify(q *request, acc *pool.Account, status int, body []byt
 			q.demote(h, acc)
 			return result{kind: retry, status: status, body: body}
 		}
-		if codearts.IsGatewayRejection(body) {
-			acc.CoolDown(now.Add(gatewayRejectionCooldown))
+		if status == http.StatusPaymentRequired {
+			until := acc.NoteBalanceCooled("CodeArts quota exhausted", now)
+			if rec := acc.MarkCreditsExhausted(now); rec != nil {
+				h.persistRecord(rec)
+			}
+			q.demote(h, acc)
+			h.logger().Warn("codearts account out of credits; parked",
+				"account", short(acc.UID), "code", code, "until", until.Format(time.RFC3339))
 			return result{kind: retry, status: status, body: body}
 		}
-		if status == http.StatusPaymentRequired {
-			acc.NoteBalanceCooled("CodeArts quota exhausted", now)
-			q.demote(h, acc)
+		if codearts.IsGatewayRejection(body) {
+			acc.CoolDown(now.Add(gatewayRejectionCooldown))
 			return result{kind: retry, status: status, body: body}
 		}
 		if status != http.StatusTooManyRequests {

@@ -1,10 +1,13 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Card, Checkbox, Col, Input, InputNumber, Row, Segmented, Select, Space, Switch, Tag, Typography } from 'antd'
-import { ApiError, get, patch, post, type SettingsView, type UpdateStatus } from '../api'
-import { realmLabel } from '../format'
+import { Button, Card, Checkbox, Col, Divider, Input, InputNumber, Row, Select, Space, Switch, Tag, Typography } from 'antd'
+import { Plus, Trash2 } from 'lucide-react'
+import { ApiError, get, patch, post, type PromptRule, type SettingsView, type UpdateStatus } from '../api'
+import { buildRealmOptions, getRealmLabel, isBuiltInRealm } from '../format'
 import { Toggle } from '../components/Modal'
 import { AgentsSection } from './AgentsSection'
+import { ConcurrencySection } from './ConcurrencySection'
+import { CustomChannelsSection } from './CustomChannelsSection'
 import { KeysSection } from './KeysSection'
 import { ProxySection } from './ProxySection'
 
@@ -32,11 +35,11 @@ const limitInfo: Record<string, { label: string; hint: string; unit: string }> =
 const switchInfo: { key: string; label: string; hint: string }[] = [
   { key: 'auto_switch_product', label: '429 时自动切换出站身份', hint: '同一账号在 桌面端 → VSCode → CLI 之间换身份重试，等于换一条配额线；会占用重试次数。' },
   { key: 'egress_backoff_enabled', label: '出口级瞬时失败退避', hint: '502/503/504 与连接抖动记在出口上做秒级退避，而不是让每个账号吃 30 分钟熔断。' },
-  { key: 'free_model_credit_fallback', label: '免费模型用尽后回退到付费同款', hint: '仅国际版 deepseek-v4.1-flash → -sg：所有账号的免费窗口都用尽后才会触发一次，会真实消耗积分。' },
+  { key: 'free_model_credit_fallback', label: '免费模型用尽后回退到付费同款', hint: '仅 WorkBuddy 国际版 deepseek-v4.1-flash → -sg：所有账号的免费窗口都用尽后才会触发一次，会真实消耗积分。' },
   { key: 'remaining_priority_enabled', label: '剩余用量优先调度', hint: '估计剩余越接近耗尽的「账号×模型」分到越多请求，先把快用完的额度用掉；默认关闭，需要先真实撞过限额才有预算样本。' },
   { key: 'local_web_tools', label: '本地执行 web_search / web_fetch', hint: '仅 /v1/responses：网关自己搜索/抓取并把结果喂回模型，默认关闭。搜索走 DuckDuckGo / Wikipedia / Google News，抓取只允许公网 http(s) 文本页。' },
   { key: 'filter_models_by_key', label: '按 API Key 过滤 /v1/models', hint: '打开后，配了模型限制的 Key 在 /v1/models 里只看到允许的模型；未限制的 Key 和面板仍看全部。默认关闭，保持全量目录。' },
-  { key: 'daily_chat_web', label: '国际版每日活跃：网页会话', hint: '除桌面端轻量对话外，再建一条网页端 agent 会话并驱动它跑完。网页会话才计入每日活跃积分；默认开启，30/50 积分的官方任务依赖它。' },
+  { key: 'daily_chat_web', label: 'WorkBuddy 国际版每日活跃：网页会话', hint: '除桌面端轻量对话外，再建一条网页端 agent 会话并驱动它跑完。网页会话才计入每日活跃积分；默认开启，30/50 积分的官方任务依赖它。' },
   { key: 'daily_chat_web_retry', label: '网页会话失败重试', hint: '会话没在首轮等待时间内跑完时再试，等待时间每轮翻倍（首轮 120s → 240s → 480s），默认开启。' },
   { key: 'enable_anthropic_messages', label: '启用 Anthropic Messages（/v1/messages）', hint: '网关会忽略 cache_control，可能多耗积分，默认关闭。' },
   { key: 'auth_disabled', label: '关闭 API Key 校验', hint: '危险：任何能访问端口的人都能使用你的账号。仅限可信内网。' },
@@ -63,20 +66,30 @@ export function SettingsPage() {
 
       <Card title="出口">
         <Typography.Paragraph type="secondary">
-          未绑定渠道的 Key、也没有 X-Realm / ?realm= 的请求，走这里选的渠道。模型名只在各自厂商内比较：WorkBuddy 的 gpt-* / gemini-* 选国际版，deepseek-v4-pro 选国内版，华为云 CodeArts 的模型选 CodeArts，小浣熊的 sn-* / raccoon-* 选小浣熊。
+          未绑定渠道的 Key、也没有 X-Realm / ?realm= 的请求，走这里选的渠道。模型名只在各自厂商内比较：WorkBuddy
+          的 gpt-* / gemini-* 选 WorkBuddy 国际版，deepseek-v4-pro 选 WorkBuddy 国内版，华为云 CodeArts 的模型选 CodeArts，小浣熊的 sn-* /
+          raccoon-* 选小浣熊，Mistral 的 mistral-* / magistral-* / codestral-* / devstral-* 选 Mistral。
+          渠道本身不需要额外的密钥：出口密钥就是账号池里该渠道账号自己的凭据。
         </Typography.Paragraph>
-        <Segmented
+        <Select
+          style={{ minWidth: 260 }}
           value={s.realm.current}
           onChange={(r) => save.mutate({ realm: String(r) })}
-          options={[
-            { value: 'intl', label: '国际版 (Global)' },
-            { value: 'cn', label: '国内版 (China)' },
-            { value: 'codearts', label: '华为 CodeArts' },
-            { value: 'raccoon', label: '小浣熊' },
-          ]}
+          options={buildRealmOptions(s.custom_channels)}
         />
+        <Divider style={{ margin: '16px 0 12px' }} />
+        <div className="switches">
+          <Toggle
+            label="Mistral 额度用完后自动换另一份额度"
+            hint="Vibe $300 用尽后改用直连 $30 继续服务，反之亦然；两份都为空才把账号冷却到月初刷新。关闭后任一额度用尽即停该账号。"
+            checked={s.mistral_auto_switch ?? !!s.switches.mistral_auto_switch_channel}
+            onChange={(v) => save.mutate({ switches: { mistral_auto_switch_channel: v } })}
+          />
+        </div>
       </Card>
 
+      <CustomChannelsSection s={s} />
+      <ConcurrencySection s={s} />
       <CatalogSection s={s} />
       <KeysSection s={s} />
 
@@ -86,8 +99,8 @@ export function SettingsPage() {
           <div className="lhead">
             <span />
             <span>全局</span>
-            <span>国际版</span>
-            <span>国内版</span>
+            <span>WorkBuddy 国际版</span>
+            <span>WorkBuddy 国内版</span>
           </div>
           {Object.entries(limitInfo)
             .filter(([key]) => s.limits[key])
@@ -209,7 +222,7 @@ function DailyChatSection({ s }: { s: SettingsView }) {
   const dirty = attempts !== String(s.daily_chat_web_attempts) || timeout !== String(s.daily_chat_web_timeout)
   return (
     <Card
-      title="国际版每日活跃"
+      title="WorkBuddy 国际版每日活跃"
       extra={
         <Button size="small" type="primary" disabled={!dirty} loading={save.isPending} onClick={() => save.mutate({ daily_chat_web_attempts: Number(attempts), daily_chat_web_timeout: Number(timeout) })}>
           保存
@@ -256,8 +269,8 @@ function LimitRow(props: { name: string; info: { label: string; hint: string; un
         <div className="dim hint">{props.info.hint}</div>
       </div>
       <InputNumber min={0} value={g === '' ? null : Number(g)} onChange={(v) => setG(v == null ? '' : String(v))} aria-label={props.info.label + ' 全局'} />
-      <InputNumber min={0} value={i === '' ? null : Number(i)} placeholder="继承" onChange={(v) => setI(v == null ? '' : String(v))} aria-label={props.info.label + ' 国际版'} />
-      <InputNumber min={0} value={c === '' ? null : Number(c)} placeholder="继承" onChange={(v) => setC(v == null ? '' : String(v))} aria-label={props.info.label + ' 国内版'} />
+      <InputNumber min={0} value={i === '' ? null : Number(i)} placeholder="继承" onChange={(v) => setI(v == null ? '' : String(v))} aria-label={props.info.label + ' WorkBuddy 国际版'} />
+      <InputNumber min={0} value={c === '' ? null : Number(c)} placeholder="继承" onChange={(v) => setC(v == null ? '' : String(v))} aria-label={props.info.label + ' WorkBuddy 国内版'} />
       <Button size="small" type="primary" disabled={!dirty} onClick={submit}>
         保存
       </Button>
@@ -282,7 +295,14 @@ function CatalogSection({ s }: { s: SettingsView }) {
       qc.invalidateQueries({ queryKey: ['settings'] })
     },
   })
-  const label: Record<string, string> = { remote: '上游 API 实时', cache: '本机桌面缓存文件', legacy: '桌面缓存（宽松解析）', bundled: '内置快照', 'not built yet': '尚未加载' }
+  const label: Record<string, string> = {
+    remote: '上游 API 实时',
+    cache: '本机桌面缓存文件',
+    legacy: '桌面缓存（宽松解析）',
+    bundled: '内置快照',
+    custom: '自定义渠道目录',
+    'not built yet': '尚未加载',
+  }
   return (
     <Card title="模型清单" extra={<Typography.Text type="secondary">同一出口 30 秒冷却</Typography.Text>}>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
@@ -291,15 +311,21 @@ function CatalogSection({ s }: { s: SettingsView }) {
       <Space direction="vertical" size={0} style={{ width: '100%' }}>
         {(s.catalog ?? []).map((c) => (
           <div key={c.realm} className="catline">
-            <b>{realmLabel[c.realm] ?? c.realm}</b>
+            <b>{getRealmLabel(c.realm, s.custom_channels)}</b>
             <span>{label[c.source] ?? c.source}</span>
             <span className="dim">{c.count ? c.count + ' 个模型' : '暂无'}</span>
             <span className="dim">{c.fetched_at ? new Date(c.fetched_at * 1000).toLocaleString() : ''}</span>
             <span className="spacer" />
             {msg[c.realm] && <span className="dim">{msg[c.realm]}</span>}
-            <Button size="small" loading={refresh.isPending} onClick={() => refresh.mutate(c.realm)}>
-              刷新
-            </Button>
+            {c.realm === 'mistral' || !isBuiltInRealm(c.realm) ? (
+              <Button size="small" href="/#/models" title="去模型页刷新或获取模型">
+                去模型页
+              </Button>
+            ) : (
+              <Button size="small" loading={refresh.isPending} onClick={() => refresh.mutate(c.realm)}>
+                刷新
+              </Button>
+            )}
           </div>
         ))}
       </Space>
@@ -505,14 +531,24 @@ function UpstreamSection({ s }: { s: SettingsView }) {
   const [tokenFile, setTokenFile] = useState(s.upstream.device_token_file)
   const [mode, setMode] = useState(s.prompt.mode)
   const [file, setFile] = useState(s.prompt.file)
+  const [globalContent, setGlobalContent] = useState(s.prompt.content ?? '')
   const [sanitize, setSanitize] = useState(s.prompt.sanitize ?? 'identity')
+  const [sanitizeByRealm, setSanitizeByRealm] = useState<Record<string, string>>(s.prompt.sanitize_by_realm ?? {})
+  const [rules, setRules] = useState<PromptRule[]>(s.prompt.rules ?? [])
   const [credits, setCredits] = useState(String(s.credits_refresh_hours))
+
+  const allChannels = buildRealmOptions(s.custom_channels)
   const upstream: Record<string, unknown> = {
     header_timeout_seconds: Number(hdr), idle_timeout_seconds: Number(idle), device_token_file: tokenFile,
   }
   if (token) upstream.device_token = token
   if (codeArtsHistoryLimit !== undefined) upstream.codearts_history_limit_mib = codeArtsHistoryLimit
   if (raccoonHistoryLimit !== undefined) upstream.raccoon_history_limit_mib = raccoonHistoryLimit
+
+  const updateRule = (idx: number, patchRule: Partial<PromptRule>) => {
+    setRules((cur) => cur.map((r, i) => (i === idx ? { ...r, ...patchRule } : r)))
+  }
+
   return (
     <Card
       title="上游与提示词"
@@ -522,12 +558,33 @@ function UpstreamSection({ s }: { s: SettingsView }) {
           size="small"
           loading={save.isPending}
           onClick={() => {
-            save.mutate({ upstream, prompt: { mode, file, sanitize }, credits_refresh_hours: Number(credits) }, {
-              onSuccess: () => {
-                setCodeArtsHistoryLimit((current) => current === codeArtsHistoryLimit ? undefined : current)
-                setRaccoonHistoryLimit((current) => current === raccoonHistoryLimit ? undefined : current)
+            const cleanByRealm: Record<string, string> = {}
+            for (const ch of allChannels) {
+              const v = sanitizeByRealm[ch.value]
+              if (v === 'off' || v === 'identity' || v === 'full') {
+                cleanByRealm[ch.value] = v
+              }
+            }
+            save.mutate(
+              {
+                upstream,
+                prompt: {
+                  mode,
+                  file,
+                  content: globalContent,
+                  sanitize,
+                  sanitize_by_realm: cleanByRealm,
+                  rules,
+                },
+                credits_refresh_hours: Number(credits),
               },
-            })
+              {
+                onSuccess: () => {
+                  setCodeArtsHistoryLimit((current) => (current === codeArtsHistoryLimit ? undefined : current))
+                  setRaccoonHistoryLimit((current) => (current === raccoonHistoryLimit ? undefined : current))
+                },
+              },
+            )
             setToken('')
           }}
         >
@@ -549,42 +606,12 @@ function UpstreamSection({ s }: { s: SettingsView }) {
           <InputNumber min={0} step={0.5} style={{ width: '100%' }} value={Number(credits)} onChange={(v) => setCredits(String(v ?? 0))} />
         </Col>
         <Col xs={24} md={12}>
-          <Typography.Text type="secondary">X-Device-Token（仅国内版发送）{s.upstream.device_token_set ? ' — 已设置' : ''}</Typography.Text>
+          <Typography.Text type="secondary">X-Device-Token（仅 WorkBuddy 国内版发送）{s.upstream.device_token_set ? ' — 已设置' : ''}</Typography.Text>
           <Input.Password placeholder={s.upstream.device_token_set ? '留空 = 保持不变' : '可选'} value={token} onChange={(e) => setToken(e.target.value)} />
         </Col>
         <Col xs={24} md={12}>
           <Typography.Text type="secondary">或设备 Token 文件路径</Typography.Text>
           <Input value={tokenFile} onChange={(e) => setTokenFile(e.target.value)} />
-        </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">系统提示词模式</Typography.Text>
-          <Select
-            style={{ width: '100%' }}
-            value={mode}
-            onChange={(v) => setMode(v as typeof mode)}
-            options={[
-              { value: 'passthrough', label: '透传客户端的系统提示词（默认）' },
-              { value: 'append', label: '追加网关提示词' },
-              { value: 'custom', label: '用网关提示词替换' },
-            ]}
-          />
-        </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">提示词文件（custom / append 模式，留空 = 内置中性提示词）</Typography.Text>
-          <Input value={file} onChange={(e) => setFile(e.target.value)} disabled={mode === 'passthrough'} />
-        </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">系统提示词净化（对付 403 内容审核）</Typography.Text>
-          <Select
-            style={{ width: '100%' }}
-            value={sanitize}
-            onChange={(v) => setSanitize(v as typeof sanitize)}
-            options={[
-              { value: 'identity', label: '只中性化身份句，保留工具与流程规则（默认）' },
-              { value: 'full', label: '整段替换为中性提示词（丢客户端规则）' },
-              { value: 'off', label: '不改写（只做最小指纹补丁）' },
-            ]}
-          />
         </Col>
         <Col xs={24} md={12}>
           <Typography.Text type="secondary">CodeArts 历史裁剪阈值（MiB，0 = 关闭）</Typography.Text>
@@ -618,6 +645,176 @@ function UpstreamSection({ s }: { s: SettingsView }) {
             从最旧的完整轮次开始裁剪，保留系统提示、当前轮及其工具链和工具定义。保留内容仍超过阈值时继续转发。
           </Typography.Text>
         </Col>
+      </Row>
+
+      <Divider style={{ margin: '18px 0 12px' }}>系统提示词净化（按渠道独立配置）</Divider>
+      <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
+        默认仅 <b>WorkBuddy 国际版 / 国内版</b> 开启身份句净化（应对 403 内容审核），其余渠道（CodeArts / 小浣熊 / Mistral / 自定义渠道）默认关闭，可按单个渠道独立设置。
+      </Typography.Paragraph>
+      <Row gutter={[12, 10]}>
+        <Col xs={24} md={12}>
+          <Typography.Text type="secondary">WorkBuddy 默认净化策略</Typography.Text>
+          <Select
+            style={{ width: '100%', marginTop: 4 }}
+            value={sanitize}
+            onChange={(v) => setSanitize(v as typeof sanitize)}
+            options={[
+              { value: 'identity', label: '只中性化身份句，保留工具与流程规则（默认）' },
+              { value: 'full', label: '整段替换为中性提示词（丢客户端规则）' },
+              { value: 'off', label: '不改写（只做最小指纹补丁）' },
+            ]}
+          />
+        </Col>
+        {allChannels.map((ch) => {
+          const isWB = ch.value === 'intl' || ch.value === 'cn'
+          return (
+            <Col xs={24} md={12} key={ch.value}>
+              <Typography.Text type="secondary">
+                {ch.label}
+                <span className="mono dim"> ({ch.value})</span>
+              </Typography.Text>
+              <Select
+                style={{ width: '100%', marginTop: 4 }}
+                value={sanitizeByRealm[ch.value] ?? ''}
+                onChange={(v) => setSanitizeByRealm((cur) => ({ ...cur, [ch.value]: v }))}
+                options={[
+                  { value: '', label: isWB ? `跟随默认 (${sanitize})` : '默认（关闭）' },
+                  { value: 'off', label: '关闭（不改写）' },
+                  { value: 'identity', label: '身份句中性化 (identity)' },
+                  { value: 'full', label: '整段替换中性提示词 (full)' },
+                ]}
+              />
+            </Col>
+          )
+        })}
+      </Row>
+
+      <Divider style={{ margin: '18px 0 12px' }}>系统提示词规则（支持多条、直接在线编写）</Divider>
+      <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }} wrap>
+        <Typography.Text type="secondary">
+          可针对单个渠道或单渠道下的单个模型（支持 <code>*</code> 通配，留空 = 该渠道全部模型）配置多条追加/替换规则；单模型规则优先于渠道通用规则。
+        </Typography.Text>
+        <Button
+          size="small"
+          icon={<Plus size={14} />}
+          onClick={() =>
+            setRules((cur) => [
+              ...cur,
+              {
+                id: `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                name: '',
+                realm: s.realm.current || 'intl',
+                model: '',
+                mode: 'append',
+                content: '',
+                enabled: true,
+              },
+            ])
+          }
+        >
+          新增提示词规则
+        </Button>
+      </Space>
+
+      {rules.length === 0 ? (
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+          还没有自定义提示词规则，点击「新增提示词规则」即可直接在页面编写。
+        </Typography.Paragraph>
+      ) : (
+        <Space direction="vertical" size={10} style={{ width: '100%', marginBottom: 12 }}>
+          {rules.map((r, i) => (
+            <Card
+              key={r.id || i}
+              size="small"
+              title={
+                <Space wrap size={8}>
+                  <Switch size="small" checked={r.enabled} onChange={(v) => updateRule(i, { enabled: v })} />
+                  <Input
+                    size="small"
+                    style={{ width: 160 }}
+                    placeholder="规则名称（可选）"
+                    value={r.name ?? ''}
+                    onChange={(e) => updateRule(i, { name: e.target.value })}
+                  />
+                  <Select
+                    size="small"
+                    style={{ width: 180 }}
+                    value={r.realm || '*'}
+                    onChange={(v) => updateRule(i, { realm: v })}
+                    options={[{ value: '*', label: '全部渠道 (*)' }, ...allChannels]}
+                  />
+                  <Input
+                    size="small"
+                    className="mono"
+                    style={{ width: 180 }}
+                    placeholder="模型（留空=全部，可写 gpt-*）"
+                    value={r.model ?? ''}
+                    onChange={(e) => updateRule(i, { model: e.target.value })}
+                  />
+                  <Select
+                    size="small"
+                    style={{ width: 115 }}
+                    value={r.mode}
+                    onChange={(v) => updateRule(i, { mode: v as 'append' | 'custom' })}
+                    options={[
+                      { value: 'append', label: '追加' },
+                      { value: 'custom', label: '替换' },
+                    ]}
+                  />
+                </Space>
+              }
+              extra={
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  icon={<Trash2 size={14} />}
+                  onClick={() => setRules((cur) => cur.filter((_, j) => j !== i))}
+                  aria-label="删除提示词规则"
+                />
+              }
+            >
+              <Input.TextArea
+                rows={3}
+                value={r.content}
+                onChange={(e) => updateRule(i, { content: e.target.value })}
+                placeholder="在这里直接编写系统提示词正文…"
+              />
+            </Card>
+          ))}
+        </Space>
+      )}
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} md={12}>
+          <Typography.Text type="secondary">WorkBuddy 默认提示词模式（无匹配规则时的兜底）</Typography.Text>
+          <Select
+            style={{ width: '100%', marginTop: 4 }}
+            value={mode}
+            onChange={(v) => setMode(v as typeof mode)}
+            options={[
+              { value: 'passthrough', label: '透传客户端的系统提示词（默认）' },
+              { value: 'append', label: '追加默认提示词' },
+              { value: 'custom', label: '用默认提示词替换' },
+            ]}
+          />
+        </Col>
+        <Col xs={24} md={12}>
+          <Typography.Text type="secondary">兼容文件路径（可选，正文留空时读取）</Typography.Text>
+          <Input style={{ marginTop: 4 }} value={file} onChange={(e) => setFile(e.target.value)} disabled={mode === 'passthrough'} />
+        </Col>
+        {mode !== 'passthrough' && (
+          <Col xs={24}>
+            <Typography.Text type="secondary">WorkBuddy 默认提示词正文（直接编写，留空且无文件时使用内置中性提示词）</Typography.Text>
+            <Input.TextArea
+              rows={3}
+              style={{ marginTop: 4 }}
+              value={globalContent}
+              onChange={(e) => setGlobalContent(e.target.value)}
+              placeholder="在这里直接编写默认提示词正文…"
+            />
+          </Col>
+        )}
       </Row>
       {save.isError && <Typography.Text type="danger">{String(save.error)}</Typography.Text>}
     </Card>

@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react'
-import { useQuery, useMutation } from '@tanstack/react-query'
-import { Button, Card, Input, Segmented, Space, Table, Tag, Typography } from 'antd'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { Alert, Button, Card, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { RefreshCw, Search } from 'lucide-react'
-import { get, post, type CatalogModel, type ModelCatalogue, type ModelCoolingRow, type Realm } from '../api'
-import { num, tokens } from '../format'
+import { Pencil, RefreshCw, Search } from 'lucide-react'
+import { get, patch, post, type CatalogModel, type ModelCatalogue, type ModelCoolingRow, type Realm, type SettingsView } from '../api'
+import { PricingPolicyModal, type PricingPolicyTarget } from '../components/PricingPolicyModal'
+import { buildRealmOptions, getRealmLabel, isBuiltInRealm, num, tokens, usd } from '../format'
 
 const REASON_LABEL: Record<string, string> = {
   soft: '上游限流',
@@ -69,39 +70,81 @@ const SOURCE_LABEL: Record<string, string> = {
   'not built yet': '尚未加载',
   codearts: '华为 CodeArts 账号目录',
   raccoon: '小浣熊账号目录',
+  mistral: 'Mistral 渠道目录（内置预设 + Key 自报）',
+  custom: '自定义渠道统一目录（/v1/models）',
 }
 
 /** The model catalogue the gateway advertises on /v1/models. */
 export function ModelsPage() {
+  const qc = useQueryClient()
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
+  const customChannels = settings.data?.custom_channels
+  const allOptions = useMemo(() => buildRealmOptions(customChannels), [customChannels])
   const [realm, setRealm] = useState<Realm>('intl')
   const [q, setQ] = useState('')
   const [discoverMsg, setDiscoverMsg] = useState('')
+  const [pricingTarget, setPricingTarget] = useState<PricingPolicyTarget | null>(null)
+  const [imgLimitTarget, setImgLimitTarget] = useState<{ model: string; override?: number; channelDefault: number } | null>(null)
+  const [imgLimitDraft, setImgLimitDraft] = useState<number>(0)
+  const isCustom = !isBuiltInRealm(realm)
+
+  const saveImgLimit = useMutation({
+    mutationFn: (v: { model: string; max_request_images: number }) =>
+      patch(`/api/v2/custom-channels/${realm}/models/image-limit`, v),
+    onSuccess: () => {
+      setImgLimitTarget(null)
+      void qc.invalidateQueries({ queryKey: ['models', realm] })
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+    },
+  })
+
   const discover = useMutation({
-    mutationFn: () =>
-      realm === 'raccoon'
-        ? post<{ ok: boolean; accounts: { uid: string; models: string[]; error?: string }[] }>(
-            '/api/v2/raccoon/models/refresh',
-            {},
-          )
-        : post<{ ok: boolean; count: number; accounts: { uid: string; ok: boolean; models: string[] }[] }>(
-            '/api/v2/codearts/models/refresh',
-            {},
-          ),
-    onSuccess: (r) => {
-      const models = (r.accounts ?? []).reduce((n, a) => n + (a.models?.length ?? 0), 0)
-      const failed = (r.accounts ?? []).filter((a) => 'error' in a && a.error).length
-      setDiscoverMsg(
-        `已发现 ${r.accounts?.length ?? 0} 个账号 / ${models} 个模型` + (failed ? `（${failed} 个失败）` : ''),
+    mutationFn: async () => {
+      if (isCustom) {
+        const r = await post<{ ok: boolean; count: number; used_nickname?: string; used_uid?: string }>(
+          `/api/v2/custom-channels/${realm}/models/refresh`,
+          {},
+        )
+        return `已随机选用 Key（${r.used_nickname || r.used_uid || '—'}）获取 ${r.count} 个模型`
+      }
+      if (realm === 'raccoon') {
+        const r = await post<{ ok: boolean; accounts: { uid: string; models: string[]; error?: string }[] }>(
+          '/api/v2/raccoon/models/refresh',
+          {},
+        )
+        const models = (r.accounts ?? []).reduce((n, a) => n + (a.models?.length ?? 0), 0)
+        const failed = (r.accounts ?? []).filter((a) => a.error).length
+        return `已发现 ${r.accounts?.length ?? 0} 个账号 / ${models} 个模型` + (failed ? `（${failed} 个失败）` : '')
+      }
+      if (realm === 'mistral') {
+        const r = await post<{ ok: boolean; accounts: { uid: string; ok: boolean; models: string[]; error?: string }[] }>(
+          '/api/v2/mistral/models/refresh',
+          {},
+        )
+        const models = (r.accounts ?? []).reduce((n, a) => n + (a.models?.length ?? 0), 0)
+        const failed = (r.accounts ?? []).filter((a) => a.error).length
+        return `已发现 ${r.accounts?.length ?? 0} 个账号 / ${models} 个模型` + (failed ? `（${failed} 个失败）` : '')
+      }
+      const r = await post<{ ok: boolean; count: number; accounts: { uid: string; ok: boolean; models: string[] }[] }>(
+        '/api/v2/codearts/models/refresh',
+        {},
       )
-      query.refetch()
+      const models = (r.accounts ?? []).reduce((n, a) => n + (a.models?.length ?? 0), 0)
+      return `已发现 ${r.accounts?.length ?? 0} 个账号 / ${models} 个模型`
+    },
+    onSuccess: (msg) => {
+      setDiscoverMsg(msg)
+      void query.refetch()
     },
     onError: (e) => setDiscoverMsg(String(e)),
   })
+
   const query = useQuery({
     queryKey: ['models', realm],
     queryFn: () => get<ModelCatalogue>(`/api/v2/models?realm=${realm}`),
     retry: false,
   })
+
   const rows = useMemo(() => {
     const list = query.data?.models ?? []
     const needle = q.trim().toLowerCase()
@@ -126,7 +169,7 @@ export function ModelsPage() {
     },
     {
       title: '能力',
-      width: 220,
+      width: 200,
       render: (_, m) => (
         <Space wrap size={4}>
           {m.supports_vision && <Tag color="purple">视觉</Tag>}
@@ -139,7 +182,7 @@ export function ModelsPage() {
     {
       title: '上下文',
       dataIndex: 'context_length',
-      width: 110,
+      width: 100,
       align: 'right',
       render: (v?: number, m?: CatalogModel) =>
         v ? (
@@ -151,14 +194,14 @@ export function ModelsPage() {
     {
       title: '最大输出',
       dataIndex: 'max_output_tokens',
-      width: 110,
+      width: 100,
       align: 'right',
       render: (v?: number) => (v ? tokens(v) : '—'),
     },
     {
       title: '思考档位',
       dataIndex: 'reasoning_efforts',
-      width: 190,
+      width: 170,
       render: (v: CatalogModel['reasoning_efforts']) => {
         const list = Array.isArray(v) ? v : v ? Object.keys(v) : []
         return list.length ? (
@@ -172,22 +215,90 @@ export function ModelsPage() {
         )
       },
     },
+    ...(isCustom
+      ? [
+          {
+            title: '最大图片数',
+            width: 170,
+            render: (_: unknown, m: CatalogModel) => {
+              const eff = m.max_request_images ?? 0
+              const hasOverride = m.model_max_images != null && m.model_max_images !== 0
+              return (
+                <Space size={4} wrap>
+                  {eff > 0 ? <Tag color={hasOverride ? 'blue' : 'default'}>{eff} 张</Tag> : <Typography.Text type="secondary">不限</Typography.Text>}
+                  {hasOverride && m.model_max_images === -1 && <Tag color="blue">模型不限</Tag>}
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<Pencil size={12} />}
+                    onClick={() => {
+                      saveImgLimit.reset()
+                      setImgLimitDraft(m.model_max_images ?? 0)
+                      setImgLimitTarget({
+                        model: m.id,
+                        override: m.model_max_images,
+                        channelDefault: m.channel_default_max_images ?? 0,
+                      })
+                    }}
+                    aria-label={`设置 ${m.id} 最大图片数`}
+                  >
+                    设置
+                  </Button>
+                </Space>
+              )
+            },
+          },
+        ]
+      : []),
+    {
+      title: '价格 / 百万 token',
+      width: 240,
+      render: (_, m) => {
+        const p = m.price_usd_per_mtok
+        return (
+          <Space size={6} wrap>
+            {p ? (
+              <span className="mono" style={{ fontSize: 12 }}>
+                入 {usd(p.in)} · 出 {usd(p.out)}
+                {p.cached != null && <span className="dim"> · 缓 {usd(p.cached)}</span>}
+              </span>
+            ) : m.price_source === 'ignore' ? (
+              <Tag>忽略计价</Tag>
+            ) : (
+              <Typography.Text type="secondary">未定价</Typography.Text>
+            )}
+            {m.price_source === 'policy' && <Tag color="blue" style={{ margin: 0 }}>自定义</Tag>}
+            <Button
+              type="text"
+              size="small"
+              icon={<Pencil size={13} />}
+              onClick={() => setPricingTarget({ model: m.id, current: m.price_usd_per_mtok, policy: m.price_policy })}
+              aria-label={`修改 ${m.id} 定价`}
+            >
+              定价
+            </Button>
+          </Space>
+        )
+      },
+    },
   ]
 
-  // An empty table has two very different causes; say which one it is.
-  const channel = realm === 'codearts' ? '华为 CodeArts' : realm === 'raccoon' ? '小浣熊' : ''
+  const channel =
+    realm === 'codearts' || realm === 'raccoon' || realm === 'mistral' || isCustom
+      ? getRealmLabel(realm, customChannels)
+      : ''
   const emptyText =
     channel && query.data && query.data.models.length === 0 ? (
       <div style={{ padding: '16px 8px' }}>
         <div>
           {query.data.accounts === 0
             ? `${channel} 渠道还没有账号。`
-            : `${channel} 渠道还没有发现可展示的模型。`}
+            : `${channel} 渠道还没有获取可展示的模型。`}
         </div>
         <div className="dim" style={{ marginTop: 4 }}>
           {query.data.accounts === 0
-            ? `在「账号 → 添加账号」里接入一个 ${channel} 账号后，可在这里重新发现。`
-            : '可点击「重新发现」查看账号的发现结果。'}
+            ? `在「账号 → 导入 / 添加账号」里接入 ${channel} 账号后，点击「获取模型」即可拉取。`
+            : '点击右上角「获取模型 / 重新发现」即可从上游拉取可用模型列表。'}
         </div>
       </div>
     ) : (
@@ -208,20 +319,19 @@ export function ModelsPage() {
           </Typography.Text>
         </div>
         <Space wrap>
-          <Segmented
+          <Select
+            style={{ minWidth: 200 }}
             value={realm}
-            onChange={(v) => setRealm(v as Realm)}
-            options={[
-              { value: 'intl', label: '国际版' },
-              { value: 'cn', label: '国内版' },
-              { value: 'codearts', label: '华为 CodeArts' },
-              { value: 'raccoon', label: '小浣熊' },
-            ]}
+            onChange={(v) => {
+              setRealm(v as Realm)
+              setDiscoverMsg('')
+            }}
+            options={allOptions}
           />
-          <Input allowClear prefix={<Search size={14} />} placeholder="搜索模型 / 名称 / 描述" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 260 }} />
-          {(realm === 'codearts' || realm === 'raccoon') && (
+          <Input allowClear prefix={<Search size={14} />} placeholder="搜索模型 / 名称 / 描述" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 240 }} />
+          {(realm === 'codearts' || realm === 'raccoon' || realm === 'mistral' || isCustom) && (
             <Button icon={<RefreshCw size={14} />} loading={discover.isPending} onClick={() => discover.mutate()}>
-              重新发现
+              {isCustom ? '随机 Key 获取模型' : '重新发现'}
             </Button>
           )}
           <Button icon={<RefreshCw size={14} />} loading={query.isFetching} onClick={() => query.refetch()}>
@@ -233,18 +343,48 @@ export function ModelsPage() {
 
       {query.isError && <Card>{String(query.error)}</Card>}
       <ModelCoolingBoard realm={realm} />
+
       <Card styles={{ body: { padding: 0 } }}>
         <Table<CatalogModel>
           rowKey="id"
           size="middle"
+          loading={query.isPending}
           columns={columns}
           dataSource={rows}
-          loading={query.isFetching}
-          pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (n) => `共 ${num(n)} 个模型` }}
-          locale={{ emptyText: emptyText }}
-          scroll={{ x: 900 }}
+          pagination={false}
+          locale={{ emptyText }}
         />
       </Card>
+
+      {pricingTarget && <PricingPolicyModal target={pricingTarget} onClose={() => setPricingTarget(null)} />}
+      <Modal
+        title={imgLimitTarget ? `设置模型最大图片数：${imgLimitTarget.model}` : '设置模型最大图片数'}
+        open={!!imgLimitTarget}
+        onCancel={() => setImgLimitTarget(null)}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={saveImgLimit.isPending}
+        onOk={() =>
+          imgLimitTarget && saveImgLimit.mutate({ model: imgLimitTarget.model, max_request_images: imgLimitDraft })
+        }
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Typography.Text type="secondary">
+            针对渠道 <b className="mono">{realm}</b> 下的单个模型设置单次请求最大图片数量（超出时自动裁剪最旧图片）。
+            <br />
+            <code>0</code> = 继承渠道默认（当前默认：{imgLimitTarget?.channelDefault ? `${imgLimitTarget.channelDefault} 张` : '不限'}），<code>-1</code> = 该模型明确不限，<code>1–1000</code> = 最多保留 N 张。
+          </Typography.Text>
+          <InputNumber
+            min={-1}
+            max={1000}
+            style={{ width: '100%' }}
+            value={imgLimitDraft}
+            onChange={(v) => setImgLimitDraft(v ?? 0)}
+            aria-label="模型最大图片数"
+          />
+          {saveImgLimit.isError && <Alert type="error" showIcon message={String(saveImgLimit.error)} />}
+        </Space>
+      </Modal>
     </div>
   )
 }

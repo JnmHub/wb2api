@@ -101,3 +101,33 @@ func TestTasksTravelAndStreak(t *testing.T) {
 		t.Fatalf("%d %s", code, body)
 	}
 }
+
+// A pool with no 国内版 account still has to answer the tasks page. It used to
+// answer 404, which the browser logged as a failed request on every visit and
+// looked exactly like a broken route -- the same shape as the mistral 404 that
+// was really a wrong host. The snapshot is now empty but 200.
+func TestTasksSnapshotWithoutCN(t *testing.T) {
+	dir := t.TempDir()
+	p := pool.New([]*accounts.Record{accounts.FromMap(map[string]any{
+		"uid": "ms-1", "realm": "mistral", "apiKey": "mstrl_testkey0001234", "enabled": true,
+	}, "", time.Now())})
+	client := &ops.Client{Pool: p, Up: upstream.NewManager(upstream.DefaultTimeouts()), Settings: settings.Open(dir),
+		Activity: &activity.Log{Dir: dir}, Pause: func(time.Duration) {}}
+	mux := http.NewServeMux()
+	(&Operations{Ops: client, Pool: p}).Register(mux, func(h http.Handler) http.Handler { return h })
+
+	code, body := call(t, mux, "GET", "/api/v2/tasks", "")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+	for _, want := range []string{`"available":false`, `"tasks":[]`, "WorkBuddy 国内版"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("empty snapshot missing %s: %s", want, body)
+		}
+	}
+	// A uid naming a channel that is not 国内版 stays a 404: that is a caller
+	// mistake, not an empty deployment.
+	if code, body := call(t, mux, "GET", "/api/v2/tasks?uid=ms-1", ""); code != http.StatusNotFound {
+		t.Fatalf("cross-channel uid: %d %s", code, body)
+	}
+}

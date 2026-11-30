@@ -430,10 +430,11 @@ func (s *Store) Price(model string) (Price, string, bool) {
 				}
 			}
 		}
-		if price.CacheRead == 0 {
+		if price.CacheRead == 0 && p.CacheRead == nil {
 			price.CacheRead = price.Input
 		}
-		return price, "policy", price.Input > 0 || price.Output > 0
+		hasExplicit := p.Input != nil || p.Output != nil || p.CacheRead != nil || p.CacheWrite != nil
+		return price, "policy", hasExplicit || price.Input > 0 || price.Output > 0
 	}
 	orID := ""
 	if hasPolicy {
@@ -525,7 +526,9 @@ func (s *Store) Cost(model string, prompt, completion, cached int64, unix int64)
 	}
 	miss := prompt - cached
 	u := (float64(miss)*price.Input + float64(cached)*price.CacheRead + float64(completion)*price.Output) / 1_000_000
+	s.mu.RLock()
 	rate := s.snap.USDCNY
+	s.mu.RUnlock()
 	if rate <= 0 {
 		rate = defaultUSDCNY
 	}

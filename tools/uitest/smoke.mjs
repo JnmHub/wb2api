@@ -74,7 +74,10 @@ function connect(wsUrl) {
         failures.push('page exception: ' + (msg.params.exceptionDetails?.text || 'unknown'))
       }
       if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
-        consoleErrors.push(msg.params.entry.text)
+        // The URL matters: 'Failed to load resource' alone names no endpoint,
+        // so a 404 during the walk is only diagnosable with the path attached.
+        const e = msg.params.entry
+        consoleErrors.push(e.url ? e.text + ' <- ' + e.url : e.text)
       }
       if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
         consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '))
@@ -154,11 +157,16 @@ async function main() {
   }
 
   const pages = [
-    { hash: 'accounts', title: '账号', checks: ['全部账号', '今日 Token'] },
+    // The accounts page draws one card per channel; "全部渠道" is the summary
+    // card and the per-channel cards follow it. Losing either means the row
+    // regressed to the old two-channel layout.
+    { hash: 'accounts', title: '账号', checks: ['全部账号', '今日 Token', '全部渠道'] },
     { hash: 'usage', title: '用量', checks: ['请求数', '价格估算'] },
-    { hash: 'models', title: '模型', checks: ['能力', '上下文'] },
+    { hash: 'models', title: '模型', checks: ['能力', '上下文', 'Mistral'] },
     { hash: 'requests', title: '请求记录', checks: ['最近的网关请求'] },
-    { hash: 'settings', title: '设置', checks: ['API Key', '模型清单', '上游与提示词', '流式输出速度限制'] },
+    // The channel list must be the same everywhere: a channel that exists in
+    // the pool but not in the settings switcher cannot be selected at all.
+    { hash: 'settings', title: '设置', checks: ['API Key', '模型清单', '上游与提示词', '流式输出速度限制', '华为 CodeArts', '小浣熊', 'Mistral'] },
     { hash: 'logs', title: '日志', checks: ['跟随最新'] },
     { hash: 'tasks', title: '任务', checks: ['后台任务', '国内成长任务'] },
   ]
@@ -186,26 +194,55 @@ async function main() {
   // Row selection / batch bar.
   await evaluate(`location.hash = '#/accounts'`)
   await sleep(800)
+  // A stale selection from an earlier run survives the hash navigation above.
+  // Clear it through the product's own control first, so the page's selection
+  // state and the screen agree before a single row is picked. (A synthetic
+  // .click() on antd's header checkbox flips the box in the DOM without firing
+  // onChange, which is exactly the disagreement this avoids.)
+  for (let i = 0; i < 4 && (await clickText('button', '取消选择')); i++) await sleep(300)
+  const rows = await evaluate(`document.querySelectorAll('.ant-table-tbody .ant-checkbox-input').length`)
   const selected = await evaluate(`(() => {
     const box = document.querySelector('.ant-table-tbody .ant-checkbox-input');
     if (!box) return false; box.click(); return true;
   })()`)
+  await sleep(400)
+  let chosen = Number((await text()).match(/已选\s*(\d+)/)?.[1] ?? 0)
+  if (chosen > 1) {
+    // The click landed on a row that was already checked, so antd read the
+    // click as a deselect of that row and the selection collapsed to the rest
+    // of the page. Clear, then take the last row: nothing there is checked.
+    for (let i = 0; i < 4 && (await clickText('button', '取消选择')); i++) await sleep(300)
+    await evaluate(`document.querySelectorAll('.ant-table-tbody .ant-checkbox-input')[${rows - 1}]?.click()`)
+    await sleep(400)
+    chosen = Number((await text()).match(/已选\s*(\d+)/)?.[1] ?? 0)
+  }
+  if (!selected || chosen !== 1) {
+    failures.push(`row selection settled on ${chosen} rows, want exactly 1`)
+  }
   if (selected) {
     await sleep(500)
     if (!(await text()).includes('已选')) failures.push('batch bar did not appear after selecting a row')
     await shot('batch-bar')
     if (await clickText('button', '更多操作')) {
       await sleep(400)
-      if (!(await evaluate(`document.body.innerText.includes('签到（仅国内版')`))) failures.push('batch overflow menu is missing check-in')
+      // The label lists the channels the action actually covers, so match its
+      // stem rather than a phrase that changed when the channel list grew.
+      if (!(await evaluate(`document.body.innerText.includes('签到（WorkBuddy 国内版')`))) failures.push('batch overflow menu is missing check-in')
       await shot('batch-more')
-      await evaluate(`document.body.click()`)
-      await sleep(200)
+      // Close the dropdown with Escape: a body click does not dismiss an
+      // antd dropdown, and the open menu then covers the batch bar so the next
+      // clickText('导出选中') hits the toolbar's 导出 instead.
+      await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }))`)
+      await sleep(300)
     } else {
       failures.push('batch overflow menu missing')
     }
     if (await clickText('button', '导出选中')) {
       await sleep(500)
-      if (!(await text()).includes('导出选中的 1 个账号')) failures.push('selected export did not pass the uid list')
+      // A selected export must arrive with the uid list, not the region filter:
+      // the two are mutually exclusive in the modal.
+      const modal = await text()
+      if (!modal.includes('导出选中的 1 个账号')) failures.push('selected export did not pass the uid list')
       await shot('export-selected')
       await evaluate(`document.querySelector('.ant-modal-close')?.click()`)
       await sleep(250)
@@ -249,6 +286,39 @@ async function main() {
     await sleep(300)
   } else {
     failures.push('no account row to open')
+  }
+
+  // The mistral drawer is the only one that shows a monthly USD allowance and
+  // the budget switcher; every other channel's drawer must not grow that
+  // section. Both directions are asserted, because a whisper of a shared
+  // component is how one channel's controls leak into another's.
+  const mistralRow = await evaluate(`(() => {
+    const rows = [...document.querySelectorAll('.ant-table-tbody tr.ant-table-row')]
+    const hit = rows.find((r) => r.innerText.includes('Mistral'))
+    const a = hit?.querySelector('.acct-name a')
+    if (!a) return false; a.click(); return true
+  })()`)
+  if (mistralRow) {
+    await sleep(800)
+    const body = await text()
+    if (!body.includes('Mistral 额度')) failures.push('mistral drawer is missing its allowance block')
+    if (!/Vibe|直连/.test(body)) failures.push('mistral drawer is missing the budget switcher')
+    await shot('account-drawer-mistral')
+    await evaluate(`document.querySelector('.ant-drawer-close')?.click()`)
+    await sleep(300)
+  }
+  const plainRow = await evaluate(`(() => {
+    const rows = [...document.querySelectorAll('.ant-table-tbody tr.ant-table-row')]
+    const hit = rows.find((r) => !r.innerText.includes('Mistral'))
+    const a = hit?.querySelector('.acct-name a')
+    if (!a) return false; a.click(); return true
+  })()`)
+  if (plainRow) {
+    await sleep(800)
+    const body = await text()
+    if (body.includes('Mistral 额度')) failures.push('a non-mistral drawer shows the mistral allowance block')
+    await evaluate(`document.querySelector('.ant-drawer-close')?.click()`)
+    await sleep(300)
   }
 
   // Add-account / import / export / desktop-import dialogs.

@@ -41,3 +41,13 @@ func TestEventFromGatewayKeepsUpstreamCode(t *testing.T) {
 		t.Fatalf("plain error = %q", plain.Error)
 	}
 }
+
+func TestEventFromGatewayStoresRecognizedModelArtsDiagnostic(t *testing.T) {
+	const msg = "InferHub.ModelArts.81001.400: input token limit is 1048576"
+	for _, outcome := range []string{"failed", "upstream_aborted"} {
+		ev := openai.UsageEvent{Outcome: outcome, Status: 400, UpstreamCode: "InferHub.ModelArts.81001.400", UpstreamDiagnostic: msg}
+		if got := EventFromGateway(ev, nil).Error; got != msg {
+			t.Fatalf("%s error = %q; want %q", outcome, got, msg)
+		}
+	}
+}

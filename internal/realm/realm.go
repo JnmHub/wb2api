@@ -6,8 +6,11 @@ package realm
 
 import (
 	"os"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -20,6 +23,11 @@ const (
 	// Raccoon is SenseTime's 小浣熊 (raccoon) channel. Like CodeArts it names a
 	// vendor, not an exit: xiaohuanxiong.com has a single deployment.
 	Raccoon = "raccoon"
+	// Mistral is the mistral.ai channel. One host serves both credential
+	// families (the $300 Vibe allowance and the $30 ordinary API allowance);
+	// the pool keeps them in one realm and the key's scope decides which budget
+	// a request may spend (see internal/upstream/mistral).
+	Mistral = "mistral"
 )
 
 // CodeArtsChatBase is the snap-access endpoint of the CodeArts Agent channel.
@@ -40,6 +48,17 @@ func RaccoonLLMBase() string {
 	return RaccoonChatBase
 }
 
+// MistralLLMBase resolves the mistral root, honouring WB_MISTRAL_BASE so an
+// operator can point the channel at a proxy or a staging host. identity.Endpoint
+// needs it: a channel whose host nothing resolves falls through to the
+// WorkBuddy exit and every call answers "404 Route Not Found".
+func MistralLLMBase() string {
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("WB_MISTRAL_BASE")), "/"); base != "" {
+		return base
+	}
+	return MistralChatBase
+}
+
 // RaccoonOrigin is the raccoon main site: balance, check-in trigger, signup
 // grants, the authorize page and the auth API all live under this origin.
 const RaccoonOrigin = "https://xiaohuanxiong.com"
@@ -55,6 +74,12 @@ func Family(r string) string {
 	if r == Raccoon {
 		return "raccoon"
 	}
+	if r == Mistral {
+		return "mistral"
+	}
+	if IsCustom(r) {
+		return "custom"
+	}
 	return "workbuddy"
 }
 
@@ -62,11 +87,118 @@ func Family(r string) string {
 // model-exclusivity verdict only applies inside one family.
 func SameFamily(a, b string) bool { return Family(a) == Family(b) }
 
+// IsBuiltIn reports whether r is one of the five built-in channels.
+func IsBuiltIn(r string) bool {
+	switch strings.ToLower(strings.TrimSpace(r)) {
+	case Intl, CN, CodeArts, Raccoon, Mistral:
+		return true
+	}
+	return false
+}
+
 // IsCodeArts reports whether r is the Huawei Cloud CodeArts channel.
 func IsCodeArts(r string) bool { return r == CodeArts }
 
 // IsRaccoon reports whether r is the SenseTime 小浣熊 channel.
 func IsRaccoon(r string) bool { return r == Raccoon }
+
+// IsMistral reports whether r is the mistral.ai channel.
+func IsMistral(r string) bool { return r == Mistral }
+
+// NeedsTokenRefresh reports whether a channel's credential has an expiry a
+// background refresher may renew. Opaque API keys (mistral, custom) and IAM
+// tokens (raccoon) do not: the pool must not park them on "token expires soon".
+func NeedsTokenRefresh(r string) bool {
+	return !IsRaccoon(r) && !IsMistral(r) && !IsCustom(r)
+}
+
+// CustomInfo is the minimal metadata the realm package needs for a registered
+// custom OpenAI-compatible channel.
+type CustomInfo struct {
+	ID              string
+	Name            string
+	DefaultBaseURL  string
+	DefaultInflight int
+}
+
+var customChannels atomic.Pointer[map[string]CustomInfo]
+
+var customIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,31}$`)
+
+// ValidCustomID reports whether id is an acceptable slug for a custom channel.
+func ValidCustomID(id string) bool {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !customIDRe.MatchString(id) {
+		return false
+	}
+	if IsBuiltIn(id) || id == "all" || id == "global" || id == "default" {
+		return false
+	}
+	return true
+}
+
+// SetCustomChannels replaces the live custom-channel registry.
+func SetCustomChannels(list []CustomInfo) {
+	m := make(map[string]CustomInfo, len(list))
+	for _, c := range list {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if !ValidCustomID(id) {
+			continue
+		}
+		c.ID = id
+		if strings.TrimSpace(c.Name) == "" {
+			c.Name = id
+		}
+		c.DefaultBaseURL = strings.TrimRight(strings.TrimSpace(c.DefaultBaseURL), "/")
+		if c.DefaultInflight < 0 {
+			c.DefaultInflight = 0
+		}
+		m[id] = c
+	}
+	customChannels.Store(&m)
+}
+
+// CustomChannel returns the registered custom channel metadata, if any.
+func CustomChannel(r string) (CustomInfo, bool) {
+	p := customChannels.Load()
+	if p == nil {
+		return CustomInfo{}, false
+	}
+	c, ok := (*p)[strings.ToLower(strings.TrimSpace(r))]
+	return c, ok
+}
+
+// CustomChannels returns all registered custom channels sorted by ID.
+func CustomChannels() []CustomInfo {
+	p := customChannels.Load()
+	if p == nil || len(*p) == 0 {
+		return nil
+	}
+	out := make([]CustomInfo, 0, len(*p))
+	for _, c := range *p {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// IsCustom reports whether r is a registered custom channel.
+func IsCustom(r string) bool {
+	if r == "" || IsBuiltIn(r) {
+		return false
+	}
+	_, ok := CustomChannel(r)
+	return ok
+}
+
+// AllRealms returns the built-in channels followed by registered custom ones.
+func AllRealms() []string {
+	out := []string{Intl, CN, CodeArts, Raccoon, Mistral}
+	for _, c := range CustomChannels() {
+		out = append(out, c.ID)
+	}
+	return out
+}
 
 // DefaultRaccoonInflight is how many turns one raccoon account may run at
 // once. The upstream has no session-lease endpoint, so this is purely a local
@@ -126,6 +258,12 @@ func InflightFor(r string, global int) int {
 		ch = CodeArtsInflight()
 	case IsRaccoon(r):
 		ch = RaccoonInflight()
+	case IsMistral(r):
+		ch = MistralInflight()
+	case IsCustom(r):
+		if c, ok := CustomChannel(r); ok {
+			ch = c.DefaultInflight
+		}
 	default:
 		return global
 	}
@@ -138,15 +276,27 @@ func InflightFor(r string, global int) int {
 	return global
 }
 
-// Valid reports whether r is a known channel. Callers that persist or accept a
-// realm from a client should reject unknown values instead of letting
-// realm.Get fall back to the international WorkBuddy exit.
+// DefaultMistralInflight is how many turns one mistral key may run at once.
+// Live probes showed 64-150 simultaneous requests succeed without 429s under
+// Mistral's 1000-2000 RPM ceilings; 100 is the built-in default and can be
+// overridden via WB_MISTRAL_INFLIGHT or the settings page.
+const DefaultMistralInflight = 100
+
+// MistralInflight resolves the channel's per-account ceiling.
+func MistralInflight() int {
+	return intFromEnv("WB_MISTRAL_INFLIGHT", DefaultMistralInflight)
+}
+
+// Valid reports whether r is a known channel (built-in or registered custom).
+// Callers that persist or accept a realm from a client should reject unknown
+// values instead of letting realm.Get fall back to the international WorkBuddy
+// exit.
 func Valid(r string) bool {
-	switch strings.ToLower(strings.TrimSpace(r)) {
-	case Intl, CN, CodeArts, Raccoon:
+	norm := strings.ToLower(strings.TrimSpace(r))
+	if IsBuiltIn(norm) {
 		return true
 	}
-	return false
+	return IsCustom(norm)
 }
 
 // Config describes one upstream exit.
@@ -183,7 +333,37 @@ func CNChatBase() (base string, ignored string) {
 // the legacy get_realm_config. A caller that accepts a realm from a client must
 // validate it with Valid first: the fallback is a migration rule for old
 // account files, not a routing decision.
+// MistralChatBase is the public Mistral API root; WB_MISTRAL_BASE overrides it
+// inside internal/upstream/mistral.
+const MistralChatBase = "https://api.mistral.ai"
+
 func Get(r string) Config {
+	if c, ok := CustomChannel(r); ok {
+		return Config{
+			Name:            c.Name,
+			ChatUpstream:    c.DefaultBaseURL,
+			BillingUpstream: c.DefaultBaseURL,
+			Origin:          c.DefaultBaseURL,
+			Domain:          "",
+			InfoFilename:    c.ID + "-pool.json",
+			CacheDirName:    "." + c.ID,
+			HasCheckin:      false,
+		}
+	}
+	if r == Mistral {
+		return Config{
+			Name:            "Mistral (Vibe / Studio)",
+			ChatUpstream:    MistralChatBase,
+			BillingUpstream: MistralChatBase,
+			Origin:          MistralChatBase,
+			Domain:          "",
+			InfoFilename:    "mistral-pool.json",
+			CacheDirName:    ".mistral",
+			// No daily grant and no check-in: the allowance is monthly and
+			// granted by the subscription itself.
+			HasCheckin: false,
+		}
+	}
 	if r == Raccoon {
 		return Config{
 			Name:            "商汤小浣熊 (Raccoon)",

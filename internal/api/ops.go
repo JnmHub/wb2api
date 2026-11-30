@@ -15,6 +15,7 @@ import (
 	"wb2api/internal/codeartsync"
 	"wb2api/internal/gateway/openai"
 	"wb2api/internal/jobs"
+	"wb2api/internal/mistralsync"
 	"wb2api/internal/ops"
 	"wb2api/internal/pool"
 	"wb2api/internal/quota"
@@ -24,6 +25,7 @@ import (
 	"wb2api/internal/scheduler"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream/mistral"
 )
 
 // Prober tests an account with a real request.
@@ -66,6 +68,9 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 		return a.Gate.Do(ctx, func() error {
 			switch b.Action {
 			case "refresh_credits":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持刷新积分")
+				}
 				if realm.IsRaccoon(acc.Record().Realm) {
 					if a.Raccoon == nil {
 						return errors.New("raccoon channel is not enabled")
@@ -79,6 +84,9 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 				}
 				return resultErr(a.Ops.FetchCredits(ctx, acc))
 			case "checkin":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持签到")
+				}
 				// The three channels have unrelated check-in APIs: Huawei
 				// claims credit campaigns, raccoon triggers the desktop grant
 				// and verifies the ledger, WorkBuddy claims its own.
@@ -100,12 +108,24 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 				}
 				return resultErr(a.Ops.Checkin(ctx, acc, "manual"))
 			case "daily_chat":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持每日活跃")
+				}
 				return resultErr(a.Ops.DailyChat(ctx, acc, "manual"))
 			case "daily_chat_web":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持网页活跃")
+				}
 				return resultErr(a.Ops.DailyChatWeb(ctx, acc))
 			case "report_activity":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持活跃上报")
+				}
 				return resultErr(a.Ops.ReportActivity(ctx, acc, "manual"))
 			case "sync_profile":
+				if realm.IsCustom(acc.Record().Realm) {
+					return errors.New("自定义渠道不支持同步昵称")
+				}
 				return resultErr(syncAccountProfile(ctx, acc, a.Ops, a.Raccoon))
 			case "test":
 				if a.Prober == nil {
@@ -115,10 +135,70 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 				if !r.OK {
 					return errors.New(r.Error)
 				}
+			case "discover_models":
+				// The service is shared with the background scan, so a manual
+				// refresh and a scheduled one never run at the same time. The
+				// mistral channel has no console-side catalogue: the key's own
+				// GET /v1/models is the authority, and the same pass refreshes
+				// the plan/credit figures.
+				if _, err := discoverMistralList(ctx, acc, a.Persist, a.Mistral); err != nil {
+					return err
+				}
+				if a.Mistral != nil {
+					_, err := a.Mistral.Balance(ctx, acc)
+					return err
+				}
+				return nil
 			}
 			return nil
 		})
 	}, nil
+}
+
+// discoverMistralModels reads a key's own catalogue (GET /v1/models) and stores
+// it on the account, then refreshes the plan/credit figures. A rejected key is
+// parked here as well: the panel's only manual "is this key alive" button must
+// record the same verdict a live request would.
+func discoverMistralModels(ctx context.Context, acc *pool.Account, persist func(*accounts.Record) error) error {
+	if acc == nil || !realm.IsMistral(acc.Realm) {
+		return errors.New("仅 mistral 渠道支持刷新模型目录")
+	}
+	client := mistral.New(nil)
+	rec := acc.Record()
+	models, err := mistral.Discover(ctx, client, rec, func(next *accounts.Record) error {
+		if persist == nil {
+			return nil
+		}
+		return persist(next)
+	})
+	if err != nil {
+		if errors.Is(err, mistral.ErrKeyRejected) {
+			if persist != nil {
+				_ = persist(mistral.WithRejection(rec, "Key 被上游拒绝", time.Now()))
+			}
+		}
+		return err
+	}
+	if plan, perr := mistral.ProbeBalance(ctx, client, rec); perr == nil && plan != nil && persist != nil {
+		_ = persist(mistral.WithMistralFields(rec, func(fields map[string]any) {
+			fields["plan"] = plan.Name
+			if plan.HasCredit {
+				fields["creditUsd"] = plan.CreditUSD
+			}
+		}))
+	}
+	if persist == nil {
+		return nil
+	}
+	// A successful read clears an earlier rejection: the operator may have
+	// topped the key up, which is exactly what the button is for.
+	if mistral.RejectedReason(rec) != "" {
+		if err := persist(mistral.WithRejection(rec, "", time.Now())); err != nil {
+			return err
+		}
+	}
+	_ = models
+	return nil
 }
 
 func syncAccountProfile(ctx context.Context, acc *pool.Account, wb *ops.Client, rc *raccoonsync.Service) ops.Result {
@@ -154,6 +234,9 @@ type Operations struct {
 	CodeArts *codeartsync.Service
 	// Raccoon is the SenseTime channel's operations service (nil = off).
 	Raccoon *raccoonsync.Service
+	// Mistral is the mistral.ai channel's operations service (nil = off):
+	// per-key catalogue and plan figures, no chore and no refresh grant.
+	Mistral *mistralsync.Service
 	// CodeArtsLoginBase overrides the snap-access root used by the ticket poll
 	// (tests, mock).
 	CodeArtsLoginBase string
@@ -205,7 +288,15 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 	}
 	switch name {
 	case "credits":
-		// The three channels report credits through unrelated endpoints.
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持刷新积分", "msg": "自定义渠道不支持刷新积分"}
+			break
+		}
+		// Every channel reports credits through its own endpoint.
+		if realm.IsMistral(acc.Record().Realm) {
+			res = o.mistralCredits(ctx, acc)
+			break
+		}
 		if realm.IsRaccoon(acc.Record().Realm) {
 			out := map[string]any{"ok": false, "msg": "", "error": ""}
 			if o.Raccoon == nil {
@@ -260,6 +351,10 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		}
 		res = o.Ops.FetchCredits(ctx, acc)
 	case "checkin":
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持签到", "msg": "自定义渠道不支持签到"}
+			break
+		}
 		// The three channels have unrelated check-in APIs: Huawei claims credit
 		// campaigns, raccoon triggers the desktop "home" endpoint and verifies
 		// it against the bill ledger, WorkBuddy claims its own.
@@ -333,12 +428,48 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		}
 		res = out
 	case "daily-chat":
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持每日活跃", "msg": "自定义渠道不支持每日活跃"}
+			break
+		}
 		res = o.Ops.DailyChat(ctx, acc, "manual")
 	case "daily-chat-web":
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持网页活跃", "msg": "自定义渠道不支持网页活跃"}
+			break
+		}
 		res = o.Ops.DailyChatWeb(ctx, acc)
 	case "report-activity":
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持活跃上报", "msg": "自定义渠道不支持活跃上报"}
+			break
+		}
 		res = o.Ops.ReportActivity(ctx, acc, "manual")
+	case "discover-models":
+		// The mistral channel's own catalogue, read from the key itself.
+		out := map[string]any{"ok": false, "msg": "", "error": ""}
+		if !realm.IsMistral(acc.Record().Realm) {
+			out["error"] = "仅 mistral 渠道支持刷新模型目录"
+			out["msg"] = out["error"]
+			res = out
+			break
+		}
+		models, err := discoverMistralList(ctx, acc, o.Persist, o.Mistral)
+		if err != nil {
+			out["error"], out["msg"] = err.Error(), err.Error()
+			res = out
+			break
+		}
+		out["ok"] = true
+		out["count"] = len(models)
+		out["models"] = models
+		out["msg"] = fmt.Sprintf("已同步 %d 个模型", len(models))
+		res = out
 	case "sync-profile":
+		if realm.IsCustom(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "自定义渠道不支持同步昵称", "msg": "自定义渠道不支持同步昵称"}
+			break
+		}
 		res = syncAccountProfile(ctx, acc, o.Ops, o.Raccoon)
 	case "test":
 		if o.Prober == nil {
@@ -351,6 +482,119 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// mistralModelsRefresh re-reads every mistral key's own catalogue
+// (GET /v1/models with that key) so the model page can show the channel without
+// the operator opening each account. Shape mirrors the raccoon and CodeArts
+// counterparts: one row per account, failures reported per account instead of
+// failing the whole call.
+func (o *Operations) mistralModelsRefresh(w http.ResponseWriter, r *http.Request) {
+	if o.Pool == nil {
+		writeErr(w, http.StatusServiceUnavailable, "账号池不可用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 90*time.Second)
+	defer cancel()
+	type row struct {
+		UID    string   `json:"uid"`
+		OK     bool     `json:"ok"`
+		Models []string `json:"models"`
+		Error  string   `json:"error,omitempty"`
+	}
+	rows := make([]row, 0, 8)
+	seen := map[string]bool{}
+	for _, acc := range o.Pool.All() {
+		if acc == nil || !realm.IsMistral(acc.Record().Realm) {
+			continue
+		}
+		// The same key imported twice would only produce duplicate rows.
+		if uid := acc.UID; seen[uid] {
+			continue
+		} else {
+			seen[uid] = true
+		}
+		models, err := discoverMistralList(ctx, acc, o.Persist, o.Mistral)
+		out := row{UID: acc.UID, OK: err == nil, Models: models}
+		if err != nil {
+			out.Error = err.Error()
+		}
+		rows = append(rows, out)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": rows, "realm": realm.Mistral})
+}
+
+// discoverMistralList reads one key's catalogue through the shared service when
+// it is wired, and through a one-off client otherwise (tests, single-binary
+// setups without the background scan).
+func discoverMistralList(ctx context.Context, acc *pool.Account, persist func(*accounts.Record) error, svc *mistralsync.Service) ([]string, error) {
+	if svc != nil {
+		models, err := svc.Discover(ctx, acc)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(models))
+		for _, m := range models {
+			out = append(out, m.ID)
+		}
+		return out, nil
+	}
+	if err := discoverMistralModels(ctx, acc, persist); err != nil {
+		return nil, err
+	}
+	out := mistral.ModelsDiscovered(acc.Record())
+	if len(out) == 0 {
+		out = []string{}
+	}
+	return out, nil
+}
+
+// mistralCredits renders the panel's credit row for one mistral key: the plan,
+// the official credit figure when the deployment reports one, and the local
+// estimate either way (the only exact budget signal an API key gets is a 402).
+func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[string]any {
+	out := map[string]any{"ok": false, "msg": "", "error": ""}
+	rec := acc.Record()
+	var plan *mistral.Plan
+	if o.Mistral != nil {
+		p, err := o.Mistral.Balance(ctx, acc)
+		plan = p
+		if err != nil {
+			out["error"] = err.Error()
+		}
+	} else if p, err := mistral.ProbeBalance(ctx, mistral.New(nil), rec); err == nil {
+		plan = p
+	} else {
+		out["error"] = err.Error()
+	}
+	scope := pool.ScopeLabel(mistral.ScopeOfRecord(rec))
+	face := mistral.FaceUSDOf(rec)
+	spent := mistral.ReadUsage(rec).SpentUSD
+	left := face - spent
+	if left < 0 {
+		left = 0
+	}
+	out["scope"] = scope
+	out["face_usd"] = face
+	out["used_usd"] = spent
+	out["remain_usd"] = left
+	out["ok"] = out["error"] == ""
+	if plan != nil {
+		out["plan"] = plan.Name
+		if plan.HasCredit {
+			out["credit_usd"] = plan.CreditUSD
+		}
+	}
+	if msg, _ := out["error"].(string); msg != "" {
+		out["msg"] = fmt.Sprintf("%s；本地估算剩 $%.2f / $%.2f", msg, left, face)
+		return out
+	}
+	if plan != nil && plan.HasCredit {
+		out["msg"] = fmt.Sprintf("%s：官方余额 $%.2f，本地估算剩 $%.2f / $%.2f", scope, plan.CreditUSD, left, face)
+	} else {
+		out["msg"] = fmt.Sprintf("%s：本地估算剩 $%.2f / $%.2f（上游不返回余额）", scope, left, face)
+	}
+	return out
 }
 
 func (o *Operations) loginStart(w http.ResponseWriter, r *http.Request) {
@@ -421,10 +665,10 @@ func (o *Operations) importAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Realm = strings.ToLower(strings.TrimSpace(in.Realm))
 	if in.Realm != "" && !realm.Valid(in.Realm) {
-		writeErr(w, http.StatusBadRequest, "realm must be intl, cn, codearts or raccoon")
+		writeErr(w, http.StatusBadRequest, "realm must be a valid built-in or custom channel")
 		return
 	}
-	rows, err := ops.ParseDocument(raw)
+	rows, err := ops.ParseDocumentWithRealm(raw, in.Realm)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -571,6 +815,10 @@ func (o *Operations) Register(mux *http.ServeMux, wrap func(http.Handler) http.H
 	// Pasting the official client's auth.json (or a bare token) is the fallback
 	// that works from any deployment.
 	mux.Handle("POST /api/v2/raccoon/accounts/import", h(o.raccoonImportAccount))
+	// The mistral channel is one API key per account: no login, no callback,
+	// just a paste-a-key form that also records which budget it spends.
+	mux.Handle("POST /api/v2/mistral/accounts/import", h(o.mistralImportAccount))
+	mux.Handle("POST /api/v2/mistral/models/refresh", h(o.mistralModelsRefresh))
 	// Remote deployments cannot reach the loopback callback; the operator pastes
 	// the address bar back into the panel instead.
 	mux.Handle("POST /api/v2/codearts/login/complete", h(o.codeartsLoginComplete))

@@ -67,7 +67,72 @@ export const statusLabel: Record<string, string> = {
   model_cooling: '模型冷却',
 }
 
-export const realmLabel: Record<string, string> = { intl: '国际版', cn: '国内版', codearts: '华为 CodeArts', raccoon: '小浣熊' }
+export const realmLabel: Record<string, string> = {
+  intl: 'WorkBuddy 国际版',
+  cn: 'WorkBuddy 国内版',
+  codearts: '华为 CodeArts',
+  raccoon: '小浣熊',
+  mistral: 'Mistral',
+}
+
+/** The short badge an account row shows in its avatar slot. */
+export const realmBadge: Record<string, string> = { intl: 'GL', cn: 'CN', codearts: 'HW', raccoon: 'RC', mistral: 'MS' }
+
+/** Ant Design tag colour per channel, so one channel reads the same everywhere. */
+export const realmColor: Record<string, string> = {
+  intl: 'geekblue',
+  cn: 'volcano',
+  codearts: 'gold',
+  raccoon: 'purple',
+  mistral: 'orange',
+}
+
+/** Every built-in channel the panel can bind a key or an exit to, in menu order. */
+export const realmOptions = [
+  { value: 'intl', label: 'WorkBuddy 国际版 (Global)' },
+  { value: 'cn', label: 'WorkBuddy 国内版 (China)' },
+  { value: 'codearts', label: '华为 CodeArts' },
+  { value: 'raccoon', label: '小浣熊' },
+  { value: 'mistral', label: 'Mistral' },
+]
+
+export const BUILTIN_REALMS = new Set(['intl', 'cn', 'codearts', 'raccoon', 'mistral'])
+
+export function isBuiltInRealm(r: string): boolean {
+  return BUILTIN_REALMS.has(r)
+}
+
+export function buildRealmOptions(customChannels?: { id: string; name?: string }[]): { value: string; label: string }[] {
+  const custom = (customChannels ?? []).map((c) => ({
+    value: c.id,
+    label: c.name ? `${c.name} (${c.id})` : c.id,
+  }))
+  return [...realmOptions, ...custom]
+}
+
+export function getRealmLabel(r: string, customChannels?: { id: string; name?: string }[]): string {
+  if (realmLabel[r]) return realmLabel[r]
+  const found = (customChannels ?? []).find((c) => c.id === r)
+  return found?.name || r
+}
+
+export function getRealmBadge(r: string): string {
+  if (realmBadge[r]) return realmBadge[r]
+  return r.slice(0, 2).toUpperCase() || 'CC'
+}
+
+export function getRealmColor(r: string): string {
+  return realmColor[r] ?? 'cyan'
+}
+
+/** Which budget a Mistral key spends from, in the operator's words. */
+export const mistralScopeLabel: Record<string, string> = { vibe: 'Vibe $300', studio: '直连 $30' }
+
+/** USD amount with cents, for the monthly allowances. */
+export function usd(v: number | null | undefined, digits = 2): string {
+  if (v == null || Number.isNaN(v)) return '—'
+  return '$' + v.toFixed(digits)
+}
 
 export function debounce<A extends unknown[]>(fn: (...a: A) => void, wait: number) {
   let t: ReturnType<typeof setTimeout> | undefined

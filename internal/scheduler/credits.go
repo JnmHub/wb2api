@@ -31,15 +31,21 @@ func (s *Scheduler) stalest(ttl time.Duration, now time.Time) *pool.Account {
 		if !a.Enabled() || rec.AccessToken == "" {
 			continue
 		}
-		switch a.Realm {
-		case realm.Raccoon:
+		switch {
+		case realm.IsRaccoon(a.Realm):
 			if s.Raccoon == nil || rec.RaccoonNeedsLogin() {
 				continue
 			}
-		case realm.CodeArts:
+		case realm.IsCodeArts(a.Realm):
 			if _, ok := s.Channel.(codeArtsBalance); !ok || rec.CodeArtsNeedsLogin() {
 				continue
 			}
+		case realm.Family(a.Realm) == "workbuddy":
+			// WorkBuddy intl/cn accounts use the billing balance endpoint.
+		default:
+			// Mistral and custom OpenAI-compatible channels have no WorkBuddy
+			// credits endpoint; never sweep them here.
+			continue
 		}
 		s.mu.Lock()
 		parked := s.parked[a.UID].After(now)
@@ -111,13 +117,15 @@ func (s *Scheduler) RefreshCreditsOnce(ctx context.Context) string {
 
 func (s *Scheduler) fetchCredits(ctx context.Context, acc *pool.Account) ops.Result {
 	var err error
-	switch acc.Realm {
-	case realm.Raccoon:
+	switch {
+	case realm.IsRaccoon(acc.Realm):
 		_, err = s.Raccoon.Credits(ctx, acc)
-	case realm.CodeArts:
+	case realm.IsCodeArts(acc.Realm):
 		_, err = s.Channel.(codeArtsBalance).Balance(ctx, acc)
-	default:
+	case realm.Family(acc.Realm) == "workbuddy":
 		return s.Ops.FetchCredits(ctx, acc)
+	default:
+		return ops.Result{Error: "该渠道不支持积分刷新"}
 	}
 	if err != nil {
 		return ops.Result{Error: err.Error()}

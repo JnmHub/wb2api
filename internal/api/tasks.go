@@ -83,7 +83,19 @@ func (o *Operations) tasksGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if acc == nil {
-		writeErr(w, http.StatusNotFound, "未找到已启用的国内版账号")
+		// No 国内版 account at all is a normal deployment: a pool may hold only
+		// mistral, CodeArts or raccoon keys. Answering 404 turned every visit to
+		// the tasks page into a console error, so the snapshot is served empty
+		// with the reason attached instead -- the page can say "no account yet"
+		// and an operator reading the network tab is not sent hunting a routing
+		// bug that does not exist.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account":   nil,
+			"accounts":  o.allCN(),
+			"tasks":     []any{},
+			"available": false,
+			"reason":    "该网关没有任何 WorkBuddy 国内版账号；成长任务与猫猫旅行只对该渠道开放",
+		})
 		return
 	}
 	snap := o.Ops.GrowthSnapshot(ctx, acc)

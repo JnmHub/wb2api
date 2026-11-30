@@ -11,6 +11,7 @@ import (
 
 	"wb2api/internal/jsonx"
 	"wb2api/internal/realm"
+	"wb2api/internal/store/accounts"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -36,6 +37,15 @@ func decodeAny(raw []byte) (any, error) {
 // ParseDocument accepts this gateway's own export, a bare list, a single
 // account object, or a desktop-app credential, and returns the account rows.
 func ParseDocument(raw []byte) ([]Row, error) {
+	return ParseDocumentWithRealm(raw, "")
+}
+
+// ParseDocumentWithRealm parses either JSON account documents or line-based
+// "URL----KEY" text files (used for custom channels).
+func ParseDocumentWithRealm(raw []byte, forcedRealm string) ([]Row, error) {
+	if textRows, ok := ParseTextLines(raw, forcedRealm); ok {
+		return textRows, nil
+	}
 	v, err := decodeAny(raw)
 	if err != nil {
 		return nil, fmt.Errorf("not valid JSON: %v", err)
@@ -50,7 +60,8 @@ func ParseDocument(raw []byte) ([]Row, error) {
 		} else {
 			_, hasAuth := t["auth"].(map[string]any)
 			_, hasAcc := t["account"].(map[string]any)
-			if !(jsonx.Truthy(t["accessToken"]) || jsonx.Truthy(t["access_token"]) || hasAuth || hasAcc || isCodeArtsRow(t) || isRaccoonRow(t)) {
+			if !(jsonx.Truthy(t["accessToken"]) || jsonx.Truthy(t["access_token"]) || hasAuth || hasAcc ||
+				isCodeArtsRow(t) || isRaccoonRow(t) || isMistralRow(t) || isCustomRow(t) || realm.IsCustom(forcedRealm)) {
 				keys := make([]string, 0, len(t))
 				for k := range t {
 					keys = append(keys, k)
@@ -108,6 +119,15 @@ func NormaliseRow(row Row, forced string) (Row, error) {
 	}
 	if isRaccoonRow(row) || forced == realm.Raccoon {
 		return normaliseRaccoonRow(row)
+	}
+	// The mistral channel is one API key per account: no JWT, no expiry, no
+	// upstream identity. Its rows are recognised before the JWT checks below,
+	// which would reject them as "not a JWT".
+	if forced == realm.Mistral || isMistralRow(row) {
+		return normaliseMistralRow(row)
+	}
+	if realm.IsCustom(forced) || (forced == "" && isCustomRow(row)) {
+		return normaliseCustomRow(row, forced)
 	}
 	if _, hasSnake := row["access_token"]; hasSnake && row["accessToken"] == nil {
 		row = Row{"uid": row["uid"], "nickname": firstStr(row["nickname"], row["email"]), "domain": row["domain"],
@@ -288,6 +308,7 @@ type ImportReport struct {
 func (c *Client) Import(rows []Row, forcedRealm string, overwrite, dryRun bool) ImportReport {
 	rep := ImportReport{Added: []string{}, Updated: []string{}, Skipped: []map[string]any{}, Invalid: []map[string]any{}}
 	seen := map[string]bool{}
+	var batch []*accounts.Record
 	for i, row := range rows {
 		norm, err := NormaliseRow(row, forcedRealm)
 		if err != nil {
@@ -306,12 +327,23 @@ func (c *Client) Import(rows []Row, forcedRealm string, overwrite, dryRun bool) 
 			rep.Skipped = append(rep.Skipped, map[string]any{"uid": uid, "reason": "already exists"})
 			continue
 		}
-		if exists && current.Realm != norm["realm"] && (realm.IsRaccoon(current.Realm) || norm["realm"] == realm.Raccoon) {
+		if exists && current.Realm != norm["realm"] &&
+			(realm.IsRaccoon(current.Realm) || norm["realm"] == realm.Raccoon ||
+				realm.IsMistral(current.Realm) || norm["realm"] == realm.Mistral ||
+				realm.IsCustom(current.Realm) || realm.IsCustom(str(norm["realm"]))) {
 			rep.Invalid = append(rep.Invalid, map[string]any{"index": i + 1, "reason": "UID belongs to another realm"})
 			continue
 		}
 		if !dryRun {
-			if _, err := c.AddAccount(norm, true); err != nil {
+			nr := str(norm["realm"])
+			if !realm.IsCodeArts(nr) && !realm.IsRaccoon(nr) {
+				rec, err := c.persistAccountForBatch(norm, true)
+				if err != nil {
+					rep.Invalid = append(rep.Invalid, map[string]any{"index": i + 1, "reason": err.Error()})
+					continue
+				}
+				batch = append(batch, rec)
+			} else if _, err := c.AddAccount(norm, true); err != nil {
 				rep.Invalid = append(rep.Invalid, map[string]any{"index": i + 1, "reason": err.Error()})
 				continue
 			}
@@ -321,6 +353,9 @@ func (c *Client) Import(rows []Row, forcedRealm string, overwrite, dryRun bool) 
 		} else {
 			rep.Added = append(rep.Added, uid)
 		}
+	}
+	if len(batch) > 0 {
+		c.Pool.AddBatch(batch)
 	}
 	return rep
 }

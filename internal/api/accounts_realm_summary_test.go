@@ -1,0 +1,111 @@
+package api
+
+import (
+	"testing"
+	"time"
+
+	"wb2api/internal/pool"
+	"wb2api/internal/realm"
+	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
+)
+
+// The accounts page draws one card per channel. Before this existed the row was
+// hard-coded to intl/cn credits, so a pool made entirely of CodeArts or mistral
+// accounts rendered a row of zeros -- indistinguishable from "no accounts".
+func TestRealmRowsCoverEveryChannelInItsOwnUnit(t *testing.T) {
+	now := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	intl := &accounts.Record{UID: "wb-1", Realm: realm.Intl, Enabled: true, Weight: 1,
+		Credits: map[string]any{"remain": 120.0}}
+	codearts := &accounts.Record{UID: "hw-1", Realm: realm.CodeArts, Enabled: true, Weight: 1}
+	raccoon := &accounts.Record{UID: "rc-1", Realm: realm.Raccoon, Enabled: true, Weight: 1,
+		Credits: map[string]any{"remain": 40.0, "unit": "积分"}}
+	// A mistral key whose Vibe allowance is half spent and whose direct budget
+	// is gone, so the row has to carry both figures.
+	msVibe := mistral.WithUsage(
+		mistral.AdoptKey(&accounts.Record{UID: "ms-v", Realm: realm.Mistral, Enabled: true, Weight: 1},
+			"mstrl_vibeabcdefgh", mistral.ScopeVibe, 300),
+		mistral.UsageRecord{SpentUSD: 150, Requests: 3, LastUsed: now})
+	msStudio := mistral.WithUsage(
+		mistral.AdoptKey(&accounts.Record{UID: "ms-s", Realm: realm.Mistral, Enabled: true, Weight: 1},
+			"mstrl_studioabcdef", mistral.ScopeStudio, 30),
+		mistral.UsageRecord{SpentUSD: 30, Requests: 1, LastUsed: now})
+
+	p := pool.New([]*accounts.Record{intl, codearts, raccoon, msVibe, msStudio})
+	a := &Accounts{Pool: p, Today: &Today{}, Now: func() time.Time { return now }}
+	rows := a.buildRealmRows(now, map[string]int{realm.Intl: 1, realm.Mistral: 2})
+
+	if len(rows) != 4 {
+		t.Fatalf("rows = %d, want one per channel that holds a key (4): %+v", len(rows), rows)
+	}
+	byRealm := map[string]RealmRow{}
+	for _, r := range rows {
+		byRealm[r.Realm] = r
+	}
+	// Order follows realmOrder so the page does not reshuffle between polls.
+	if rows[0].Realm != realm.Intl || rows[1].Realm != realm.CodeArts || rows[2].Realm != realm.Raccoon || rows[3].Realm != realm.Mistral {
+		t.Fatalf("order = %v", []string{rows[0].Realm, rows[1].Realm, rows[2].Realm, rows[3].Realm})
+	}
+	if got := byRealm[realm.Intl]; !got.BalanceKnown || got.Remain != 120 || got.Unit != "积分" || got.Keys != 1 {
+		t.Fatalf("intl row = %+v", got)
+	}
+	// CodeArts has no balance endpoint: reporting a zero would read as spent.
+	if got := byRealm[realm.CodeArts]; got.BalanceKnown {
+		t.Fatalf("codearts must report balance_known=false, got %+v", got)
+	}
+	if got := byRealm[realm.Raccoon]; !got.BalanceKnown || got.Remain != 40 {
+		t.Fatalf("raccoon row = %+v", got)
+	}
+	ms := byRealm[realm.Mistral]
+	if !ms.BalanceKnown || ms.Unit != "USD 额度" {
+		t.Fatalf("mistral row = %+v", ms)
+	}
+	if ms.Remain != 150 {
+		t.Fatalf("mistral remain = %v, want 150 (300-150 vibe + 0 direct)", ms.Remain)
+	}
+	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 2 {
+		t.Fatalf("mistral detail missing: %+v", ms.Mistral)
+	}
+	for _, s := range ms.Mistral.Scopes {
+		switch s.Scope {
+		case mistral.ScopeVibe:
+			if s.LeftUSD != 150 || s.Exhausted != 0 {
+				t.Fatalf("vibe scope = %+v", s)
+			}
+		case mistral.ScopeStudio:
+			if s.LeftUSD != 0 || s.Exhausted != 1 {
+				t.Fatalf("direct scope = %+v", s)
+			}
+		}
+	}
+	if ms.Zero != 1 {
+		t.Fatalf("mistral zero = %d, want 1 (the spent direct key)", ms.Zero)
+	}
+}
+
+// A deployment with no accounts of a channel must not grow an empty card.
+func TestRealmRowsSkipChannelsWithoutAccounts(t *testing.T) {
+	now := time.Now()
+	p := pool.New([]*accounts.Record{{UID: "wb-1", Realm: realm.CN, Enabled: true, Weight: 1,
+		Credits: map[string]any{"remain": 5.0}}})
+	a := &Accounts{Pool: p, Today: &Today{}, Now: func() time.Time { return now }}
+	rows := a.buildRealmRows(now, nil)
+	if len(rows) != 1 || rows[0].Realm != realm.CN {
+		t.Fatalf("rows = %+v, want only cn", rows)
+	}
+}
+
+func TestRealmUnitWording(t *testing.T) {
+	cases := map[string]string{
+		realm.Intl:     "积分",
+		realm.CN:       "积分",
+		realm.CodeArts: "积分（签到）",
+		realm.Raccoon:  "积分",
+		realm.Mistral:  "USD 额度",
+	}
+	for r, want := range cases {
+		if got := realmUnit(r); got != want {
+			t.Fatalf("realmUnit(%q) = %q, want %q", r, got, want)
+		}
+	}
+}

@@ -49,9 +49,9 @@ func (i *Info) requestRealm(r *http.Request, key *settings.APIKey) string {
 		bound = key.Realm
 	}
 	for _, c := range []string{bound, r.Header.Get("X-Realm"), r.URL.Query().Get("realm")} {
-		switch strings.ToLower(strings.TrimSpace(c)) {
-		case realm.Intl, realm.CN, realm.CodeArts, realm.Raccoon, "all":
-			return strings.ToLower(strings.TrimSpace(c))
+		norm := strings.ToLower(strings.TrimSpace(c))
+		if norm == "all" || (norm != "" && realm.Valid(norm)) {
+			return norm
 		}
 	}
 	if p := PinnedFrom(r.Context()); p != nil {
@@ -107,6 +107,21 @@ func (i *Info) models(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if boundKey != nil && boundKey.BoundRealmMissing != "" {
+		writeError(w, http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除", "permission_error")
+		return
+	}
+	if boundKey != nil && strings.TrimSpace(boundKey.Realm) != "" {
+		bound := strings.ToLower(strings.TrimSpace(boundKey.Realm))
+		if !realm.Valid(bound) {
+			writeError(w, http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除", "permission_error")
+			return
+		}
+		if p := PinnedFrom(r.Context()); p != nil && p.Realm != bound {
+			writeError(w, http.StatusForbidden, "API Key 绑定的渠道与指定账号不匹配", "permission_error")
+			return
+		}
+	}
 	rl := i.requestRealm(r, boundKey)
 	var data []*jsonx.Obj
 	var meta catalog.Meta
@@ -118,6 +133,12 @@ func (i *Info) models(w http.ResponseWriter, r *http.Request) {
 		// Same rule for raccoon: the channel's own discovered catalogue (or
 		// its shipped snapshot), never the WorkBuddy model list.
 		data, meta = i.raccoonModels(rl)
+	} else if realm.IsMistral(rl) {
+		// mistral.ai models are its own catalogue: the shipped presets plus
+		// every id discovered for a pool key.
+		data, meta = i.mistralModels()
+	} else if realm.IsCustom(rl) {
+		data, meta = i.customModels(rl)
 	} else {
 		data, meta = i.Catalog.Entries(r.Context(), rl)
 	}
@@ -291,6 +312,21 @@ func (i *Info) balance(w http.ResponseWriter, r *http.Request) {
 	boundKey, ok := i.authorize(w, r)
 	if !ok {
 		return
+	}
+	if boundKey != nil && boundKey.BoundRealmMissing != "" {
+		writeError(w, http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除", "permission_error")
+		return
+	}
+	if boundKey != nil && strings.TrimSpace(boundKey.Realm) != "" {
+		bound := strings.ToLower(strings.TrimSpace(boundKey.Realm))
+		if !realm.Valid(bound) {
+			writeError(w, http.StatusForbidden, "API Key 绑定的渠道已不存在或已被删除", "permission_error")
+			return
+		}
+		if p := PinnedFrom(r.Context()); p != nil && p.Realm != bound {
+			writeError(w, http.StatusForbidden, "API Key 绑定的渠道与指定账号不匹配", "permission_error")
+			return
+		}
 	}
 	rl := i.requestRealm(r, boundKey)
 	enabled, known := 0, 0

@@ -55,6 +55,89 @@ func (p *Pool) Add(rec *accounts.Record) *Account {
 	return a
 }
 
+// AddBatch inserts or replaces multiple accounts in a single copy-on-write
+// snapshot swap (O(N) instead of O(N^2) for bulk imports).
+func (p *Pool) AddBatch(recs []*accounts.Record) {
+	if len(recs) == 0 {
+		return
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	cur := p.snap.Load()
+	byUID := make(map[string]*Account, len(recs))
+	order := make([]*Account, 0, len(recs))
+	for _, rec := range recs {
+		if rec == nil || rec.UID == "" {
+			continue
+		}
+		a := NewAccount(rec)
+		byUID[rec.UID] = a
+		order = append(order, a)
+	}
+	if len(byUID) == 0 {
+		return
+	}
+	list := make([]*Account, 0, len(cur.all)+len(byUID))
+	seen := make(map[string]bool, len(byUID))
+	for _, x := range cur.all {
+		if repl, ok := byUID[x.UID]; ok {
+			x.enabled.Store(false)
+			list = append(list, repl)
+			seen[x.UID] = true
+		} else {
+			list = append(list, x)
+		}
+	}
+	for _, a := range order {
+		if !seen[a.UID] {
+			seen[a.UID] = true
+			list = append(list, a)
+		}
+	}
+	p.replaceLocked(list)
+	if fn := p.notify.Load(); fn != nil {
+		for uid := range byUID {
+			(*fn)(uid)
+		}
+	}
+}
+
+// RemoveBatch removes multiple accounts in one snapshot swap.
+func (p *Pool) RemoveBatch(uids []string) int {
+	if len(uids) == 0 {
+		return 0
+	}
+	drop := make(map[string]bool, len(uids))
+	for _, u := range uids {
+		if u != "" {
+			drop[u] = true
+		}
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	cur := p.snap.Load()
+	list := make([]*Account, 0, len(cur.all))
+	removed := make([]string, 0, len(drop))
+	for _, x := range cur.all {
+		if drop[x.UID] {
+			x.enabled.Store(false)
+			removed = append(removed, x.UID)
+			continue
+		}
+		list = append(list, x)
+	}
+	if len(removed) == 0 {
+		return 0
+	}
+	p.replaceLocked(list)
+	if fn := p.notify.Load(); fn != nil {
+		for _, uid := range removed {
+			(*fn)(uid)
+		}
+	}
+	return len(removed)
+}
+
 // Remove drops an account from the pool; reports whether it existed.
 func (p *Pool) Remove(uid string) bool {
 	p.writeMu.Lock()

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"wb2api/internal/catalog"
@@ -155,6 +157,46 @@ func TestStream(t *testing.T) {
 	}
 	if dirty {
 		saveGolden(t, v)
+	}
+}
+
+func TestStreamInterleavesThinkingAndTextBlocks(t *testing.T) {
+	s := NewStream("m", counterEnv(), DefaultCached)
+	var frames []Frame
+	for _, delta := range []*jsonx.Obj{
+		obj("reasoning_content", "先想"),
+		obj("content", "甲"),
+		obj("reasoning_content", "再想"),
+		obj("content", "乙"),
+	} {
+		frames = append(frames, s.Chunk(obj("choices", []any{obj("delta", delta)}))...)
+	}
+	frames = append(frames, s.Finish()...)
+
+	var blocks []string
+	for _, frame := range frames {
+		_, data, _ := strings.Cut(string(frame), "\ndata: ")
+		event := parse(t, []byte(data)).(*jsonx.Obj)
+		index := text(event.Get("index"))
+		switch event.Get("type") {
+		case "content_block_start":
+			part, _ := asObj(event.Get("content_block"))
+			blocks = append(blocks, "start:"+index+":"+text(part.Get("type")))
+		case "content_block_delta":
+			delta, _ := asObj(event.Get("delta"))
+			blocks = append(blocks, "delta:"+index+":"+text(delta.Get("text"))+text(delta.Get("thinking")))
+		case "content_block_stop":
+			blocks = append(blocks, "stop:"+index)
+		}
+	}
+	want := []string{
+		"start:0:thinking", "delta:0:先想", "stop:0",
+		"start:1:text", "delta:1:甲", "stop:1",
+		"start:2:thinking", "delta:2:再想", "stop:2",
+		"start:3:text", "delta:3:乙", "stop:3",
+	}
+	if !slices.Equal(blocks, want) {
+		t.Fatalf("block transitions = %v, want %v", blocks, want)
 	}
 }
 

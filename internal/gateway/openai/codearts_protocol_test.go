@@ -173,6 +173,44 @@ func TestCodeArtsChatMalformedUTF8AbortsAfterContent(t *testing.T) {
 	}
 }
 
+func TestModelArtsDiagnosticAfterPartialCompatibilityReply(t *testing.T) {
+	t.Setenv("WB_ENABLE_ANTHROPIC_MESSAGES", "1")
+	const diagnostic = "InferHub.ModelArts.81001.400: input token limit is 1234"
+	for _, protocol := range []string{"messages", "responses"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", protocol, stream), func(t *testing.T) {
+				e := newCodeartsEnv(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"ok"}}]}`+"\n\n")
+					fmt.Fprint(w, `data: {"error_code":"InferHub.ModelArts.81001.400","error_msg":"input token limit is 1234","details":"secret-debug"}`+"\n\n")
+				})
+				var h http.Handler = &Responses{Chat: e.h}
+				input := `"input":"hi"`
+				if protocol == "messages" {
+					h = &Messages{Chat: e.h}
+					input = `"max_tokens":16,"messages":[{"role":"user","content":"hi"}]`
+				}
+				r := httptest.NewRequest(http.MethodPost, "/v1/"+protocol, strings.NewReader(fmt.Sprintf(`{"model":"GLM-5.2","stream":%t,%s}`, stream, input)))
+				r.Header.Set("X-Realm", realm.CodeArts)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				wantStatus := http.StatusBadGateway
+				if stream {
+					wantStatus = http.StatusOK
+				}
+				body := w.Body.String()
+				if w.Code != wantStatus || !strings.Contains(body, diagnostic) || strings.Contains(body, "secret-debug") ||
+					strings.Contains(body, "event: message_stop") || strings.Contains(body, "event: response.completed") {
+					t.Fatalf("HTTP %d %s", w.Code, body)
+				}
+				if ev := <-e.events; ev.UpstreamDiagnostic != diagnostic || ev.Outcome != "upstream_aborted" || e.hits.Load() != 1 {
+					t.Fatalf("unexpected audit or retry: %+v, hits=%d", ev, e.hits.Load())
+				}
+			})
+		}
+	}
+}
+
 func TestCodeArtsChatNamedToolAcrossStreamingAndAggregate(t *testing.T) {
 	long := strings.Repeat("lookup_service_", 6)
 	for _, stream := range []bool{true, false} {

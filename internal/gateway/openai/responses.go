@@ -329,7 +329,8 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	beginAttempt(ctx)
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, upstream.Request{
 		Method: http.MethodPost, URL: h.chatURL(acc, product), Headers: hdrs, Body: out.body,
-		HeaderTimeout: cfg.HeaderTimeout,
+		HeaderTimeout:   cfg.HeaderTimeout,
+		FreshConnection: realm.IsCodeArts(acc.Realm) || realm.IsRaccoon(acc.Realm),
 	})
 	if err != nil {
 		cancel()
@@ -358,6 +359,11 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	}
 	if isCodeArts {
 		body = codeArtsOutput(&q2, body)
+	} else {
+		body = deepSeekReasoningBody(&q2, body)
+		// Same adapter the chat relay uses: typed content arrays and the "p"
+		// padding field would otherwise reach a strict client.
+		body = mistralStreamBody(&q2, body)
 	}
 	reader := &cancelOnCloseBody{ReadCloser: struct {
 		io.Reader
@@ -458,10 +464,11 @@ func (h *Handler) responsesWhole(q *request, acc *pool.Account, cancel context.C
 			ev := res.usageEvent(acc, model, q.keyID, q.effort(h), q.start)
 			markCollectedError(&ev, q.r)
 			ev.UpstreamCode, ev.RequestID, ev.Shape = streamFaultCode(res.err), q.requestID, q.shape
+			ev.UpstreamDiagnostic = codeArtsDiagnostic(res.err, "")
 			h.noteStreamAccountFault(acc, q.model, res.err)
 			h.emitWithLatency(q.r.Context(), ev)
 			if q.r.Context().Err() == nil {
-				writeError(q.w, http.StatusBadGateway, "upstream stream aborted", "server_error")
+				writeError(q.w, http.StatusBadGateway, codeArtsDiagnostic(res.err, "upstream stream aborted"), "server_error")
 			}
 			return
 		}
@@ -476,12 +483,16 @@ func (h *Handler) responsesWhole(q *request, acc *pool.Account, cancel context.C
 				if ferr != nil {
 					ev := res.usageEvent(acc, model, q.keyID, q.effort(h), q.start)
 					ev.Outcome, ev.Status = "failed", http.StatusBadGateway
+					ev.UpstreamDiagnostic = codeArtsDiagnostic(ferr, "")
+					if ev.UpstreamDiagnostic != "" {
+						ev.UpstreamCode, ev.RequestID, ev.Shape = streamFaultCode(ferr), q.requestID, q.shape
+					}
 					if q.r.Context().Err() != nil {
 						ev.Outcome, ev.Status = "client_aborted", http.StatusOK
 					}
 					h.emitWithLatency(q.r.Context(), ev)
 					if q.r.Context().Err() == nil {
-						writeError(q.w, http.StatusBadGateway, "web tool follow-up failed", "server_error")
+						writeError(q.w, http.StatusBadGateway, codeArtsDiagnostic(ferr, "web tool follow-up failed"), "server_error")
 					}
 					return
 				}
@@ -726,7 +737,7 @@ func (h *Handler) responsesStream(q *request, acc *pool.Account, cancelUp contex
 		// A broken upstream gets an explicit, sanitized error rather than
 		// response.completed or a success terminator.
 		h.noteStreamAccountFault(acc, q.model, streamErr)
-		if write([]responses.Frame{s.Error("upstream stream aborted")}) != nil {
+		if write([]responses.Frame{s.Error(codeArtsDiagnostic(streamErr, "upstream stream aborted"))}) != nil {
 			clientClosed = true
 		}
 	}
@@ -745,7 +756,7 @@ func (h *Handler) responsesStream(q *request, acc *pool.Account, cancelUp contex
 	}
 	ev := UsageEvent{At: q.start, Model: model, Account: acc.UID, KeyID: q.keyID, Stream: true, Outcome: outcome,
 		Status: status, Elapsed: time.Since(q.start), Usage: usageJSON(s.Usage()), Estimated: s.Estimated(), Chunks: nChunks, Effort: q.effort(h),
-		UpstreamCode: streamFaultCode(streamErr), RequestID: q.requestID, Shape: q.shape}
+		UpstreamCode: streamFaultCode(streamErr), UpstreamDiagnostic: codeArtsDiagnostic(streamErr, ""), RequestID: q.requestID, Shape: q.shape}
 	if !firstAt.IsZero() {
 		ev.TTFT, ev.Gen = firstAt.Sub(q.start), lastAt.Sub(firstAt)
 	}

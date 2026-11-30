@@ -5,7 +5,7 @@ import type { ColumnsType } from 'antd/es/table'
 import { Copy, Pencil, Plus, Trash2 } from 'lucide-react'
 import { del, get, patch, post, type KeyView, type SettingsView } from '../api'
 import { CopyButton } from '../components/Modal'
-import { realmLabel } from '../format'
+import { buildRealmOptions, getRealmColor, getRealmLabel } from '../format'
 
 interface Created extends KeyView {
   key: string
@@ -56,7 +56,7 @@ export function KeysSection({ s }: { s: SettingsView }) {
       dataIndex: 'realm',
       width: 110,
       render: (r: KeyView['realm']) =>
-        r ? <Tag color={r === 'cn' ? 'volcano' : 'geekblue'}>{realmLabel[r]}</Tag> : <Typography.Text type="secondary">跟随面板</Typography.Text>,
+        r ? <Tag color={getRealmColor(r)}>{getRealmLabel(r, s.custom_channels)}</Tag> : <Typography.Text type="secondary">跟随面板</Typography.Text>,
     },
     {
       title: '模型',
@@ -142,6 +142,7 @@ export function KeysSection({ s }: { s: SettingsView }) {
       {editing && (
         <KeyEditor
           initial={editing === 'new' ? null : editing}
+          customChannels={s.custom_channels}
           onClose={() => setEditing(null)}
           onSaved={(c) => {
             setEditing(null)
@@ -170,10 +171,11 @@ export function KeysSection({ s }: { s: SettingsView }) {
   )
 }
 
-function KeyEditor(props: { initial: KeyView | null; onClose: () => void; onSaved: (created: Created | null) => void }) {
+function KeyEditor(props: { initial: KeyView | null; customChannels?: SettingsView['custom_channels']; onClose: () => void; onSaved: (created: Created | null) => void }) {
   const k = props.initial
   const [name, setName] = useState(k?.name ?? '')
   const [realm, setRealm] = useState<string>(k?.realm ?? '')
+  const [scope, setScope] = useState<string>(k?.mistral_scope ?? '')
   const [models, setModels] = useState((k?.models ?? []).join('\n'))
   const [accounts, setAccounts] = useState((k?.accounts ?? []).join('\n'))
   const [tps, setTps] = useState<number>(k?.tps_limit ?? 0)
@@ -188,6 +190,7 @@ function KeyEditor(props: { initial: KeyView | null; onClose: () => void; onSave
         accounts: accounts.split(/[\s,]+/).filter(Boolean),
         tps_limit: tps,
         concurrency_limit: conc,
+        mistral_scope: scope,
       }
       if (!k) {
         if (secret.trim()) body.key = secret.trim()
@@ -219,13 +222,7 @@ function KeyEditor(props: { initial: KeyView | null; onClose: () => void; onSave
             style={{ width: '100%' }}
             value={realm}
             onChange={setRealm}
-            options={[
-              { value: '', label: '跟随面板切换' },
-              { value: 'intl', label: '国际版' },
-              { value: 'cn', label: '国内版' },
-              { value: 'codearts', label: '华为 CodeArts' },
-              { value: 'raccoon', label: '小浣熊' },
-            ]}
+            options={[{ value: '', label: '跟随面板切换' }, ...buildRealmOptions(props.customChannels)]}
           />
         </div>
         {!k && (
@@ -234,6 +231,22 @@ function KeyEditor(props: { initial: KeyView | null; onClose: () => void; onSave
             <Input.Password className="mono" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="至少 4 个字符" />
           </div>
         )}
+        <div>
+          <Typography.Text type="secondary">Mistral 额度绑定（只影响 mistral 渠道）</Typography.Text>
+          <Select
+            style={{ width: '100%' }}
+            value={scope}
+            onChange={setScope}
+            options={[
+              { value: '', label: '不绑定（走渠道自己的顺序）' },
+              { value: 'vibe', label: 'Vibe $300' },
+              { value: 'studio', label: '直连 $30' },
+            ]}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            绑定后这把 Key 只能花那一份额度；该额度用尽会直接报额度不足，不会自动换到另一份。
+          </Typography.Text>
+        </div>
         <div>
           <Typography.Text type="secondary">流式输出 TPS 上限（0 = 跟随全局，-1 = 此 Key 关闭，{'>'}0 = 覆盖）</Typography.Text>
           <InputNumber style={{ width: '100%' }} min={-1} max={1000} step={0.5} value={tps} onChange={(v) => setTps(v ?? 0)} />

@@ -11,20 +11,41 @@ import (
 
 // APIKey is one client API key entry.
 type APIKey struct {
-	ID               string
-	Name             string
-	Key              string
-	Realm            string // empty means any configured realm
-	Models           []string
-	Accounts         []string // account UID patterns; empty = every account
+	ID       string
+	Name     string
+	Key      string
+	Realm    string // empty means any configured realm
+	Models   []string
+	Accounts []string // account UID patterns; empty = every account
+	// MistralScope pins this key to one mistral budget ("vibe" | "studio");
+	// empty means the channel's own routing order decides (see
+	// internal/pool.EligibleScopes).
+	MistralScope     string
 	ConcurrencyLimit int
 	TPSLimit         float64 // -1 = off, 0 = follow global, >0 = per-key cap
-	Enabled          bool
-	CreatedAt        string
-	DeletedAt        string
+	Enabled           bool
+	CreatedAt         string
+	DeletedAt         string
+	// BoundRealmMissing carries the original realm name when a key was bound to
+	// a custom channel that has since been removed; the gateway refuses such a
+	// key with 403 instead of silently widening it to an unbound key.
+	BoundRealmMissing string
 }
 
 const raccoonKeyField = "raccoon_key"
+
+// mistralScopeField pins an API key to one mistral budget.
+const mistralScopeField = "mistral_scope"
+
+// mistralScopeOfKey reads the stored pin, refusing anything it does not know:
+// an unknown value would silently unlock the other budget.
+func mistralScopeOfKey(m map[string]any) string {
+	switch v := strings.ToLower(strings.TrimSpace(truthyStr(m[mistralScopeField]))); v {
+	case "vibe", "studio":
+		return v
+	}
+	return ""
+}
 
 func storedKeyRealm(m map[string]any) string {
 	return strings.ToLower(strings.TrimSpace(truthyStr(m["realm"])))
@@ -150,7 +171,9 @@ func (s *Store) APIKeys(includeDeleted bool) []APIKey {
 				continue
 			}
 			realmName := storedKeyRealm(m)
-			if !realm.Valid(realmName) {
+			missingRealm := ""
+			if realmName != "" && !realm.Valid(realmName) {
+				missingRealm = realmName
 				realmName = ""
 			}
 			conc := intOf(m["concurrency_limit"])
@@ -173,9 +196,11 @@ func (s *Store) APIKeys(includeDeleted bool) []APIKey {
 			e := APIKey{
 				ID: truthyStr(m["id"]), Name: name, Key: key, Realm: realmName,
 				Models: cleanModelPatterns(m["models"]), Accounts: cleanAccountPatterns(m["accounts"]),
+				MistralScope:     mistralScopeOfKey(m),
 				ConcurrencyLimit: conc,
-				TPSLimit:         keyTPSLimit(m), Enabled: enabled,
-				CreatedAt: truthyStr(m["created_at"]), DeletedAt: deleted,
+				TPSLimit:          keyTPSLimit(m), Enabled: enabled,
+				CreatedAt:         truthyStr(m["created_at"]), DeletedAt: deleted,
+				BoundRealmMissing: missingRealm,
 			}
 			if e.Key != "" {
 				if seenSecret[e.Key] {

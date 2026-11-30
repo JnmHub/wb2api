@@ -200,9 +200,9 @@ func (k *Keyring) Credential(path, realmHint string, key []byte) (map[string]any
 
 func realmName(r string) string {
 	if r == realm.CN {
-		return "国内版"
+		return "WorkBuddy 国内版"
 	}
-	return "国际版"
+	return "WorkBuddy 国际版"
 }
 
 // IsCredentialPath reports a path that looks like a desktop credential file.

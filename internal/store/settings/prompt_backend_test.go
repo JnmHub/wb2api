@@ -54,7 +54,7 @@ func TestSetPromptPreservesTransactionalSibling(t *testing.T) {
 			}})
 			s.lastCheck.Store(time.Now().Add(time.Hour).UnixNano())
 			got, err := s.SetPrompt(tc.patch)
-			if err != nil || got != tc.want || updates != 1 {
+			if err != nil || got.Mode != tc.want.Mode || got.File != tc.want.File || got.Sanitize != tc.want.Sanitize || updates != 1 {
 				t.Fatalf("SetPrompt = %+v, %v; updates=%d; want %+v", got, err, updates, tc.want)
 			}
 			prompt := stored["prompt"].(map[string]any)

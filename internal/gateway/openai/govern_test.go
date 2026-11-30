@@ -395,7 +395,7 @@ func TestCrossRealmModelIsExplained(t *testing.T) {
 	up := newRawUpstream(t, func(i int, r rawReq, c net.Conn) { sseOK(c) })
 	f := newFixture(t, up, accSpec{})
 	code, body, _ := f.post(t, `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"x"}]}`, nil)
-	if code != 400 || !strings.Contains(body, "只在国内版提供") {
+	if code != 400 || !strings.Contains(body, "只在WorkBuddy 国内版提供") {
 		t.Fatalf("%d %s", code, body)
 	}
 	if len(up.requests()) != 0 {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"wb2api/internal/ops"
+	"wb2api/internal/realm"
 )
 
 // pushAccounts adds accounts from a remote caller using a gateway API key
@@ -42,12 +43,23 @@ func (a *Accounts) pushAccounts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "the request body is empty")
 		return
 	}
-	doc, err := pushDocument(raw)
+	forcedRealm := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("realm")))
+	if forcedRealm == "" {
+		forcedRealm = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Realm")))
+	}
+	doc, bodyRealm, err := pushDocument(raw, forcedRealm)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rows, err := ops.ParseDocument(doc)
+	if forcedRealm == "" {
+		forcedRealm = bodyRealm
+	}
+	if forcedRealm != "" && !realm.Valid(forcedRealm) {
+		writeErr(w, http.StatusBadRequest, "realm must be a valid built-in or custom channel")
+		return
+	}
+	rows, err := ops.ParseDocumentWithRealm(doc, forcedRealm)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -61,7 +73,11 @@ func (a *Accounts) pushAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dry := strings.EqualFold(r.URL.Query().Get("dry_run"), "1") || strings.EqualFold(r.URL.Query().Get("dry_run"), "true")
-	rep := a.Ops.Import(rows, "", true, dry)
+	overwrite := true
+	if ov := strings.TrimSpace(r.URL.Query().Get("overwrite")); ov != "" {
+		overwrite = !(ov == "0" || strings.EqualFold(ov, "false"))
+	}
+	rep := a.Ops.Import(rows, forcedRealm, overwrite, dry)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "count": len(rows), "dry_run": dry, "result": rep,
 	})
@@ -92,27 +108,48 @@ func (a *Accounts) pushAuthorized(r *http.Request) bool {
 	return len(keys) == 0 && isLoopback(r)
 }
 
-// pushDocument normalises the accepted shapes into one {"accounts": [...]}
-// document the existing importer already understands.
-func pushDocument(raw []byte) ([]byte, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		return append(append([]byte(`{"accounts":`), trimmed...), '}'), nil
+// pushDocument normalises the accepted shapes into a document that
+// ops.ParseDocumentWithRealm understands, also extracting an optional top-level
+// "realm" field from wrapper envelopes such as {"realm":"zako","document":"..."}.
+func pushDocument(raw []byte, forcedRealm string) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 {
+		return nil, "", errNoAccountsInBody
+	}
+	// Plain text line imports (e.g. "https://host----sk-...") pass straight through.
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		if bytes.Contains(trimmed, []byte("----")) || realm.IsCustom(forcedRealm) {
+			return trimmed, "", nil
+		}
+		return nil, "", errNoAccountsInBody
+	}
+	if trimmed[0] == '[' {
+		return append(append([]byte(`{"accounts":`), trimmed...), '}'), "", nil
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	bodyRealm, _ := obj["realm"].(string)
+	bodyRealm = strings.ToLower(strings.TrimSpace(bodyRealm))
 	if inner, ok := obj["document"]; ok {
-		return json.Marshal(inner)
+		if s, ok := inner.(string); ok {
+			return []byte(s), bodyRealm, nil
+		}
+		b, err := json.Marshal(inner)
+		return b, bodyRealm, err
 	}
 	if _, ok := obj["accounts"]; ok {
-		return trimmed, nil
+		return trimmed, bodyRealm, nil
 	}
-	if _, ok := obj["uid"]; ok {
-		return json.Marshal(map[string]any{"accounts": []any{obj}})
+	// Accept any single-account object (WorkBuddy, CodeArts, Raccoon, Mistral, or Custom).
+	for _, k := range []string{"uid", "accessToken", "access_token", "apiKey", "api_key", "key", "url", "base_url", "baseUrl", "auth", "account"} {
+		if _, ok := obj[k]; ok {
+			b, err := json.Marshal(map[string]any{"accounts": []any{obj}})
+			return b, bodyRealm, err
+		}
 	}
-	return nil, errNoAccountsInBody
+	return nil, "", errNoAccountsInBody
 }
 
 type pushError string

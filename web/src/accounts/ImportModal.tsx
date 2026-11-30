@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, Button, Card, Collapse, Input, Select, Space, Tag, Typography, Upload } from 'antd'
 import { Upload as UploadIcon, X } from 'lucide-react'
-import { post, type ImportReport, type ImportResponse } from '../api'
+import { get, post, type ImportReport, type ImportResponse, type SettingsView } from '../api'
 import { Modal, Toggle } from '../components/Modal'
+import { buildRealmOptions, isBuiltInRealm } from '../format'
 
 type Picked = { name: string; text: string }
 
@@ -13,10 +14,13 @@ type Picked = { name: string; text: string }
  *  imported one after another and their reports are merged. */
 export function ImportModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient()
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
   const [text, setText] = useState('')
   const [realm, setRealm] = useState('')
   const [overwrite, setOverwrite] = useState(false)
   const [picked, setPicked] = useState<Picked[]>([])
+  const channelOptions = buildRealmOptions(settings.data?.custom_channels)
+  const isCustom = !!realm && !isBuiltInRealm(realm)
   const docs = () => (picked.length ? picked.map((p) => p.text) : text.trim() ? [text] : [])
   const canSubmit = picked.length > 0 || text.trim().length > 0
   const run = useMutation({
@@ -45,23 +49,19 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
     <Modal title="导入账号" onCancel={onClose} wide>
       <Space direction="vertical" size={12} style={{ width: '100%' }}>
         <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-          接受本网关导出的 JSON、账号数组、单个账号对象或桌面端凭据文件。先点“预演”可以看清会新增、更新、跳过哪些账号，以及哪些行不合格。
+          接受本网关导出的 JSON、账号数组、桌面端凭据文件，以及自定义渠道的 <code>URL----KEY</code> 文本文件（如 <code>https://host----sk-...</code>，每行一条）。导入自定义渠道账号请先选择目标渠道。
         </Typography.Paragraph>
         <Space wrap>
           <div>
-            <Typography.Text type="secondary">区域（跟随文档时按 token / domain 判断）</Typography.Text>
-            <Select
-              style={{ width: 180 }}
-              value={realm}
-              onChange={setRealm}
-              options={[
-                { value: '', label: '跟随文档' },
-                { value: 'intl', label: '国际版' },
-                { value: 'cn', label: '国内版' },
-                  { value: 'codearts', label: '华为 CodeArts' },
-                  { value: 'raccoon', label: '小浣熊' },
-              ]}
-            />
+            <Typography.Text type="secondary">目标渠道（自定义渠道导入请先选择）</Typography.Text>
+            <div>
+              <Select
+                style={{ width: 240 }}
+                value={realm}
+                onChange={setRealm}
+                options={[{ value: '', label: '跟随文档（自动识别 JSON）' }, ...channelOptions]}
+              />
+            </div>
           </div>
           <div>
             <Typography.Text type="secondary">从文件读取</Typography.Text>
@@ -94,14 +94,24 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
           </Space>
         )}
         <div>
-          <Typography.Text type="secondary">{picked.length ? '或继续粘贴 JSON（选择文件时忽略）' : '或直接粘贴 JSON'}</Typography.Text>
+          <Typography.Text type="secondary">
+            {picked.length
+              ? '或继续粘贴内容（选择文件时忽略）'
+              : isCustom
+                ? '或直接粘贴 URL----KEY 文本（每行一条）或 JSON'
+                : '或直接粘贴 JSON 或 URL----KEY 文本'}
+          </Typography.Text>
           <Input.TextArea
             className="mono"
             rows={picked.length ? 4 : 10}
             value={text}
             onChange={(e) => setText(e.target.value)}
             spellCheck={false}
-            placeholder={'{\n  "accounts": [ { "uid": "…", "accessToken": "…", "realm": "intl" } ]\n}'}
+            placeholder={
+              isCustom
+                ? 'https://zako.abq.asia----sk-xxxx\nhttps://zako.abq.asia----sk-yyyy'
+                : '{\n  "accounts": [ { "uid": "…", "accessToken": "…", "realm": "intl" } ]\n}'
+            }
           />
         </div>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>

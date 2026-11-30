@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"wb2api/internal/realm"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -101,6 +102,12 @@ func (h *Handler) advanceModelChain(q *request) bool {
 				continue
 			}
 		}
+		if realm.IsMistral(q.realm) {
+			next = mistral.WireName(next)
+			if next == q.model || h.modelBanned(next) || mistral.Preset(next) == nil {
+				continue
+			}
+		}
 		if h.modelBlockedForRealm(q.realm, next, now) {
 			continue
 		}
@@ -111,7 +118,7 @@ func (h *Handler) advanceModelChain(q *request) bool {
 			"realm", q.realm, "model", q.model, "next", next)
 		q.model = next
 		q.payload.Set("model", next)
-		if realm.IsRaccoon(q.realm) {
+		if realm.IsRaccoon(q.realm) || realm.IsMistral(q.realm) || realm.IsCustom(q.realm) {
 			q.shaped = q.payload
 		} else {
 			h.reshape(q)

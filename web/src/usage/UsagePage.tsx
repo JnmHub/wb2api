@@ -4,8 +4,17 @@ import { Card, Col, DatePicker, Progress, Row, Segmented, Select, Space, Statist
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { Line, Pie } from '@ant-design/charts'
-import { get, type RemainingPayload, type RemainingRow, type SeriesPoint, type UsageAgg, type UsageSummary } from '../api'
-import { credit, ms, num, pct, span, tokens } from '../format'
+import {
+  get,
+  type ChannelUsageRow,
+  type RemainingPayload,
+  type RemainingRow,
+  type SeriesPoint,
+  type SettingsView,
+  type UsageAgg,
+  type UsageSummary,
+} from '../api'
+import { buildRealmOptions, credit, getRealmBadge, getRealmColor, ms, num, pct, realmLabel, span, tokens } from '../format'
 import { useThemeMode } from '../ui/theme'
 import { PricingCard } from './PricingCard'
 
@@ -26,6 +35,7 @@ export function UsagePage() {
     ? `range=custom&since=${dates[0]}&until=${dates[1]}${realm ? `&realm=${realm}` : ''}`
     : `range=${range}${realm ? `&realm=${realm}` : ''}`
   const live = { refetchInterval: 10_000, refetchIntervalInBackground: false }
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
   const sum = useQuery({ queryKey: ['usage', base], queryFn: () => get<UsageSummary>(`/api/v2/usage/summary?${base}`), ...live })
   const spanDays = dates ? Math.max(1, (Date.parse(dates[1]) - Date.parse(dates[0])) / 86_400_000) : 0
   const bucket = dates ? (spanDays <= 2 ? 'hour' : 'day') : range === 'today' ? 'hour' : 'day'
@@ -78,13 +88,9 @@ export function UsagePage() {
           />
           <Select
             value={realm}
-            style={{ width: 128 }}
+            style={{ width: 160 }}
             onChange={setRealm}
-            options={[
-              { value: '', label: '全部区域' },
-              { value: 'intl', label: '国际版' },
-              { value: 'cn', label: '国内版' },
-            ]}
+            options={[{ value: '', label: '全部渠道' }, ...buildRealmOptions(settings.data?.custom_channels)]}
           />
         </Space>
       </div>
@@ -158,15 +164,154 @@ export function UsagePage() {
         </Space>
       )}
 
+      <ChannelBoard rows={sum.data?.channels} byRealm={sum.data?.by_realm} picked={realm} onPick={setRealm} />
+
       <Row gutter={[12, 12]}>
         <Breakdown title="按模型" rows={sum.data?.by_model} />
         <Breakdown title="按账号" rows={sum.data?.by_account} mono note={sum.data?.by_account_truncated ? '仅显示前 50 个' : undefined} />
         <Breakdown title="按 API Key" rows={sum.data?.by_key} blank="（未使用 Key）" />
-        <Breakdown title="按区域" rows={sum.data?.by_realm} blank="（未知）" />
       </Row>
 
       <RemainingCard />
     </div>
+  )
+}
+
+/**
+ * Usage grouped by channel: one row per upstream the gateway actually served
+ * from, with its share of the traffic and its own failure rate. This is the
+ * view an operator needs once more than two channels are in the pool -- "which
+ * vendor is burning my tokens" is not answerable from a per-model table.
+ *
+ * The rows come from the server (it already groups by realm) and are decorated
+ * with token share, so a channel with zero tokens still shows up with its
+ * request count instead of disappearing.
+ */
+function ChannelBoard({
+  rows,
+  byRealm,
+  picked,
+  onPick,
+}: {
+  rows?: ChannelUsageRow[]
+  byRealm?: (UsageAgg & { key: string })[]
+  picked: string
+  onPick: (v: string) => void
+}) {
+  const list = rows ?? []
+  if (list.length === 0) return null
+  const total = list.reduce((n, r) => n + r.requests, 0)
+  // Older gateways answer by_realm without the decoration: fall back to it so
+  // the panel keeps working against a mixed deployment.
+  const merged: ChannelUsageRow[] =
+    list.length > 0
+      ? list
+      : (byRealm ?? []).map((r) => ({
+          ...r,
+          realm: r.key,
+          label: realmLabel[r.key] ?? r.key,
+          family: r.key,
+          token_share_pct: 0,
+        }))
+  return (
+    <Card
+      title="按渠道"
+      extra={<Typography.Text type="secondary">点击一行可只看该渠道</Typography.Text>}
+      styles={{ body: { padding: 0 } }}
+      style={{ marginBottom: 12 }}
+    >
+      <Table<ChannelUsageRow>
+        rowKey={(r) => r.realm || 'unknown'}
+        size="small"
+        pagination={false}
+        dataSource={merged}
+        onRow={(r) => ({
+          onClick: () => onPick(picked === r.realm ? '' : r.realm),
+          style: { cursor: 'pointer' },
+        })}
+        rowClassName={(r) => (picked && picked === r.realm ? 'ant-table-row-selected' : '')}
+        columns={[
+          {
+            title: '渠道',
+            dataIndex: 'realm',
+            render: (v: string, r) => (
+              <Space size={6}>
+                {/* Same avatar letter as the accounts page, so one channel is
+                    recognisable at a glance across both pages. */}
+                <span className="acct-avatar" style={{ width: 22, height: 22, fontSize: 11, lineHeight: '22px' }}>
+                  {getRealmBadge(v)}
+                </span>
+                <Tag color={getRealmColor(v)}>{r.label ?? realmLabel[v] ?? v ?? '未知'}</Tag>
+                {r.family && r.family !== v && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {r.family}
+                  </Typography.Text>
+                )}
+              </Space>
+            ),
+          },
+          {
+            title: '请求',
+            dataIndex: 'requests',
+            width: 90,
+            align: 'right',
+            render: (v: number) => num(v),
+          },
+          {
+            title: '占比',
+            dataIndex: 'token_share_pct',
+            width: 110,
+            render: (v: number | undefined, r) => {
+              const share = v ?? (total > 0 ? (r.requests / total) * 100 : 0)
+              return (
+                <Space size={6}>
+                  <Progress percent={Math.round(share)} size="small" showInfo={false} style={{ width: 60 }} />
+                  <span className="mono">{share.toFixed(1)}%</span>
+                </Space>
+              )
+            },
+          },
+          { title: 'Token', dataIndex: 'total_tokens', width: 100, align: 'right', render: (v: number) => tokens(v) },
+          {
+            title: '成功率',
+            width: 96,
+            align: 'right',
+            render: (_, r) => {
+              const p = r.requests > 0 ? (r.ok / r.requests) * 100 : undefined
+              return <span className={p != null && p < 90 ? 'acct-warn' : undefined}>{pct(p)}</span>
+            },
+          },
+          { title: '缓存', dataIndex: 'cache_hit_pct', width: 80, align: 'right', render: (v: number) => pct(v, 0) },
+          { title: '首字', dataIndex: 'avg_ttft_ms', width: 88, align: 'right', render: (v: number) => ms(v) },
+          { title: '积分', dataIndex: 'credit', width: 88, align: 'right', render: (v: number) => credit(v) },
+        ]}
+        summary={(data) => {
+          const req = data.reduce((n, r) => n + r.requests, 0)
+          const tok = data.reduce((n, r) => n + r.total_tokens, 0)
+          const cr = data.reduce((n, r) => n + r.credit, 0)
+          return (
+            <Table.Summary.Row>
+              <Table.Summary.Cell index={0}>
+                <b>合计 {data.length} 个渠道</b>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={1} align="right">
+                <b className="mono">{num(req)}</b>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={2} />
+              <Table.Summary.Cell index={3} align="right">
+                <b className="mono">{tokens(tok)}</b>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={4} />
+              <Table.Summary.Cell index={5} />
+              <Table.Summary.Cell index={6} />
+              <Table.Summary.Cell index={7} align="right">
+                <b className="mono">{credit(cr)}</b>
+              </Table.Summary.Cell>
+            </Table.Summary.Row>
+          )
+        }}
+      />
+    </Card>
   )
 }
 

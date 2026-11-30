@@ -1,0 +1,106 @@
+package pool
+
+import (
+	"testing"
+	"time"
+
+	"wb2api/internal/realm"
+	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
+)
+
+// spentVibeRecord is a Vibe key whose allowance is gone: the state a 402 leaves
+// behind. The pool must treat it as "this budget is empty", not "this key is
+// dead", which is the whole point of the two-budget design.
+func spentVibeRecord(uid string, spent float64) *accounts.Record {
+	rec := mistral.AdoptKey(&accounts.Record{UID: uid, Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_"+uid+"abcdefgh", mistral.ScopeVibe, 300)
+	return mistral.WithUsage(rec, mistral.UsageRecord{SpentUSD: spent, Requests: 3, LastUsed: time.Now()})
+}
+
+func TestMistralScopeExhaustedOnlyWhenEveryKeyInItIsSpent(t *testing.T) {
+	now := time.Now()
+	live := mistral.AdoptKey(&accounts.Record{UID: "ms-live", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_liveabcdefgh", mistral.ScopeStudio, 30)
+	p := New([]*accounts.Record{spentVibeRecord("ms-a", 300), live})
+	if p.MistralScopeExhausted(mistral.ScopeVibe) != true {
+		t.Fatal("vibe holds only a spent key: it must read as exhausted")
+	}
+	if p.MistralScopeExhausted(mistral.ScopeStudio) != false {
+		t.Fatal("studio still has room: it must not read as exhausted")
+	}
+	// A disabled key does not keep a budget alive.
+	dead := *live
+	dead.Enabled = false
+	p2 := New([]*accounts.Record{&dead})
+	if !p2.MistralScopeExhausted(mistral.ScopeStudio) {
+		t.Fatal("a disabled key must not count as headroom")
+	}
+	// A key refused for a non-budget reason is not "exhausted", it is broken:
+	// switching budgets cannot repair it, so the scope reports no headroom.
+	rejected := mistral.WithRejection(live, "401", now)
+	p3 := New([]*accounts.Record{rejected})
+	if !p3.MistralScopeExhausted(mistral.ScopeStudio) {
+		t.Fatal("a rejected key must not count as headroom")
+	}
+}
+
+// FocusMistralScope narrows the retry to the surviving budget: every key that
+// spends from the other one is excluded from the pick.
+func TestFocusMistralScopeExcludesTheOtherBudget(t *testing.T) {
+	p := New([]*accounts.Record{
+		spentVibeRecord("ms-v1", 300),
+		mistral.AdoptKey(&accounts.Record{UID: "ms-s1", Realm: realm.Mistral, Enabled: true, Weight: 1},
+			"mstrl_s1abcdefghij", mistral.ScopeStudio, 30),
+	})
+	ex := p.FocusMistralScope(mistral.ScopeStudio)
+	if _, got := ex["ms-v1"]; !got {
+		t.Fatal("the vibe key must be excluded when falling back to studio")
+	}
+	if _, got := ex["ms-s1"]; got {
+		t.Fatal("the studio key must stay eligible")
+	}
+	if len(p.FocusMistralScope("")) != 0 {
+		t.Fatal("an empty scope excludes nothing")
+	}
+}
+
+func TestMistralOtherScopeAndRefresh(t *testing.T) {
+	if got := MistralOtherScope(mistral.ScopeVibe); got != mistral.ScopeStudio {
+		t.Fatalf("MistralOtherScope(vibe) = %q, want studio", got)
+	}
+	if got := MistralOtherScope(mistral.ScopeStudio); got != mistral.ScopeVibe {
+		t.Fatalf("MistralOtherScope(studio) = %q, want vibe", got)
+	}
+	nov := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if got := MistralNextRefresh(nov); !got.Equal(want) {
+		t.Fatalf("MistralNextRefresh = %v, want %v", got, want)
+	}
+	// On the first of the month the refresh is a month ahead, never in the past.
+	first := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if got := MistralNextRefresh(first); !got.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("MistralNextRefresh(1st) = %v, want next month", got)
+	}
+}
+
+// The fallback switch defaults to on: parking a whole channel while the other
+// allowance is untouched is never what an operator wants.
+func TestMistralAutoSwitchDefaultsOn(t *testing.T) {
+	p := New(nil)
+	if !p.MistralAutoSwitchEnabled() {
+		t.Fatal("a fresh pool must fall through by default")
+	}
+	p.SetMistralAutoSwitch(false)
+	if p.MistralAutoSwitchEnabled() {
+		t.Fatal("the switch did not take")
+	}
+	p.SetMistralAutoSwitch(true)
+	if !p.MistralAutoSwitchEnabled() {
+		t.Fatal("the switch did not come back")
+	}
+	var nilPool *Pool
+	if !nilPool.MistralAutoSwitchEnabled() {
+		t.Fatal("a nil pool reports the default (on), never a nil dereference")
+	}
+}

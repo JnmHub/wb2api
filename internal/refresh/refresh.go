@@ -187,6 +187,11 @@ func (r *Refresher) due(a *pool.Account, now time.Time) bool {
 	if rec == nil || !rec.IsEnabled() {
 		return false
 	}
+	if realm.IsMistral(rec.Realm) || realm.IsCustom(rec.Realm) {
+		// An opaque API key has no refresh grant: nothing to renew here. A 401
+		// is repaired by importing a new key, never by this scanner.
+		return false
+	}
 	if realm.IsRaccoon(rec.Realm) {
 		r.mu.Lock()
 		pending, hasPending := r.raccoonPending[a.UID]
@@ -346,6 +351,11 @@ func (r *Refresher) RefreshObserved(ctx context.Context, a *pool.Account, observ
 func (r *Refresher) refreshObserved(ctx context.Context, a *pool.Account, observed *accounts.Record, rejected bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if realm.IsMistral(a.Realm) || realm.IsCustom(a.Realm) {
+		// There is no refresh grant for an opaque API key; the caller learns
+		// that the credential needs a human instead of a retry ladder.
+		return ErrNeedsLogin
 	}
 	if realm.IsRaccoon(a.Realm) {
 		return r.refreshRaccoon(ctx, a, observed, rejected)

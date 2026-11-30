@@ -4,12 +4,15 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"wb2api/internal/realm"
 )
 
 func randHex(n int) string {
@@ -32,11 +35,14 @@ func stamp() string { return time.Now().Format("2006/01/02 15:04") }
 // value (so a partial client never silently clears an exit binding or a model
 // restriction).
 type KeyInput struct {
-	Name             *string
-	Key              *string // a new secret; nil on create generates one
-	Realm            *string
-	Models           *[]string
-	Accounts         *[]string
+	Name     *string
+	Key      *string // a new secret; nil on create generates one
+	Realm    *string
+	Models   *[]string
+	Accounts *[]string
+	// MistralScope pins the key to one mistral budget ("vibe" | "studio"); an
+	// empty string clears the pin. Ignored for other realms.
+	MistralScope     *string
 	ConcurrencyLimit *int
 	TPSLimit         *float64
 	Enabled          *bool
@@ -47,10 +53,9 @@ func (in KeyInput) validate() error {
 		return errors.New("api key must be at least 4 characters")
 	}
 	if in.Realm != nil {
-		switch strings.ToLower(strings.TrimSpace(*in.Realm)) {
-		case "", "intl", "cn", "codearts", "raccoon":
-		default:
-			return errors.New("realm must be intl, cn, codearts, raccoon or empty")
+		r := strings.ToLower(strings.TrimSpace(*in.Realm))
+		if r != "" && !realm.Valid(r) {
+			return errors.New("realm must be a valid built-in or custom channel, or empty")
 		}
 	}
 	if in.ConcurrencyLimit != nil && *in.ConcurrencyLimit < 0 {
@@ -61,6 +66,11 @@ func (in KeyInput) validate() error {
 	}
 	if in.TPSLimit != nil && *in.TPSLimit > 0 && *in.TPSLimit < 0.1 {
 		return errors.New("tps_limit must be at least 0.1 when enabled")
+	}
+	if in.MistralScope != nil {
+		if v := strings.ToLower(strings.TrimSpace(*in.MistralScope)); v != "" && v != "vibe" && v != "studio" {
+			return errors.New("mistral_scope must be vibe, studio or empty")
+		}
 	}
 	return nil
 }
@@ -99,6 +109,16 @@ func applyKeyInput(m map[string]any, in KeyInput) {
 	}
 	if in.Accounts != nil {
 		m["accounts"] = cleanAccountPatterns(stringsToAny(*in.Accounts))
+	}
+	if in.MistralScope != nil {
+		// An unknown value is refused by validate(); here the empty string is
+		// the documented way to clear the pin, and recomputation re-derives it
+		// as "no pin".
+		if scope := mistralScopeOfKey(map[string]any{mistralScopeField: *in.MistralScope}); scope != "" {
+			m[mistralScopeField] = scope
+		} else {
+			delete(m, mistralScopeField)
+		}
 	}
 	if in.ConcurrencyLimit != nil {
 		m["concurrency_limit"] = *in.ConcurrencyLimit
@@ -358,6 +378,18 @@ func (s *Store) SetUpstream(patch map[string]any) (UpstreamConfig, error) {
 				return UpstreamConfig{}, fmt.Errorf("%s must be a number between 0 and %d", k, maxHistoryLimitMiB)
 			}
 			clean[k] = n
+		case raccoonDeepSeekMinMaxTokensKey:
+			n, ok := parseRaccoonMinMaxTokens(v)
+			if !ok {
+				return UpstreamConfig{}, fmt.Errorf("%s must be a whole number between 0 and %d", k, maxRaccoonDeepSeekMinMaxTokens)
+			}
+			clean[k] = n
+		case raccoonDeepSeekDefaultLowEffortKey:
+			b, ok := v.(bool)
+			if !ok {
+				return UpstreamConfig{}, fmt.Errorf("%s must be a boolean", k)
+			}
+			clean[k] = b
 		case "device_token", "device_token_file":
 			str, ok := v.(string)
 			if !ok {
@@ -396,6 +428,11 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 				return s.PromptConfig(), errors.New("prompt file must be a string")
 			}
 			clean[k] = strings.TrimSpace(str)
+		case "content":
+			if !ok {
+				return s.PromptConfig(), errors.New("prompt content must be a string")
+			}
+			clean[k] = str
 		case "sanitize":
 			if !ok {
 				return s.PromptConfig(), errors.New("prompt sanitize must be a string")
@@ -405,13 +442,72 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 				return s.PromptConfig(), errors.New("prompt sanitize must be off, identity or full")
 			}
 			clean[k] = mode
+		case "sanitize_by_realm":
+			rawMap, okMap := v.(map[string]any)
+			if !okMap {
+				return s.PromptConfig(), errors.New("sanitize_by_realm must be an object")
+			}
+			norm := map[string]any{}
+			for rk, rv := range rawMap {
+				rn := strings.ToLower(strings.TrimSpace(rk))
+				if !realm.Valid(rn) {
+					return s.PromptConfig(), fmt.Errorf("unknown channel %q in sanitize_by_realm", rk)
+				}
+				sv, _ := rv.(string)
+				sv = strings.ToLower(strings.TrimSpace(sv))
+				if sv == "" || sv == "default" {
+					continue // omitted = inherit default
+				}
+				if sv != "off" && sv != "identity" && sv != "full" {
+					return s.PromptConfig(), fmt.Errorf("invalid sanitize mode %q for %s", sv, rn)
+				}
+				norm[rn] = sv
+			}
+			clean[k] = norm
+		case "rules":
+			b, err := json.Marshal(v)
+			if err != nil {
+				return s.PromptConfig(), errors.New("invalid prompt rules")
+			}
+			var parsed []PromptRule
+			if err := json.Unmarshal(b, &parsed); err != nil {
+				return s.PromptConfig(), errors.New("prompt rules must be an array")
+			}
+			out := make([]any, 0, len(parsed))
+			for i, r := range parsed {
+				r = normalizePromptRule(r, i+1)
+				if r.Realm != "" && r.Realm != "*" && !realm.Valid(r.Realm) {
+					return s.PromptConfig(), fmt.Errorf("unknown channel %q in prompt rule", r.Realm)
+				}
+				if r.Mode != "append" && r.Mode != "custom" {
+					return s.PromptConfig(), fmt.Errorf("prompt rule mode must be append or custom")
+				}
+				out = append(out, map[string]any{
+					"id":      r.ID,
+					"name":    r.Name,
+					"realm":   r.Realm,
+					"model":   r.Model,
+					"mode":    r.Mode,
+					"content": r.Content,
+					"enabled": r.Enabled,
+				})
+			}
+			clean[k] = out
 		default:
 			return s.PromptConfig(), fmt.Errorf("unknown prompt setting %q", k)
 		}
 	}
 	err := s.Update(func(d Doc) error {
 		cur, _ := d["prompt"].(map[string]any)
-		d["prompt"] = DeepMerge(cur, clean)
+		merged := DeepMerge(cur, clean)
+		// Replace whole maps/slices so deleted entries do not linger.
+		if _, has := clean["sanitize_by_realm"]; has {
+			merged["sanitize_by_realm"] = clean["sanitize_by_realm"]
+		}
+		if _, has := clean["rules"]; has {
+			merged["rules"] = clean["rules"]
+		}
+		d["prompt"] = merged
 		return nil
 	})
 	return s.PromptConfig(), err
@@ -423,6 +519,21 @@ var switchKeys = map[string]bool{
 	"enable_anthropic_messages": true, "auth_disabled": true, "remaining_priority_enabled": true,
 	"local_web_tools": true, "log_db_enabled": true, "update_check_enabled": true,
 	"daily_chat_web": true, "daily_chat_web_retry": true, "filter_models_by_key": true,
+	"models_only_available": true,
+	// mistral_auto_switch_channel: when one Mistral allowance (the $300 Vibe
+	// budget) is spent, keep serving from the other (the $30 direct budget)
+	// before the channel is cooled. Default ON -- see pool.MistralAutoSwitch.
+	"mistral_auto_switch_channel": true,
+}
+
+// MistralAutoSwitch reports whether a spent Mistral budget falls through to the
+// other one instead of cooling the channel. An unset key reads as true: a
+// freshly upgraded install must not suddenly park every Mistral key.
+func (s *Store) MistralAutoSwitch() bool {
+	if v, ok := s.View()["mistral_auto_switch_channel"].(bool); ok {
+		return v
+	}
+	return true
 }
 
 // SetDailyChatWebAttempts stores the total web-turn attempts (1..5).

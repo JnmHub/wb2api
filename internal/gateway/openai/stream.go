@@ -502,7 +502,7 @@ loop:
 
 	ev := UsageEvent{At: start, Model: model, Account: acc.UID, KeyID: keyID, Stream: true,
 		Outcome: outcome, Status: status, Elapsed: time.Since(start), HeldFor: heldTotal, Usage: lastUsage, Chunks: nChunks, Effort: effort,
-		UpstreamCode: streamFaultCode(streamErr), RequestID: requestIDOf(r), Shape: shape}
+		UpstreamCode: streamFaultCode(streamErr), UpstreamDiagnostic: codeArtsDiagnostic(streamErr, ""), RequestID: requestIDOf(r), Shape: shape}
 	if !firstAt.IsZero() {
 		ev.TTFT = firstAt.Sub(start)
 		ev.Gen = lastAt.Sub(firstAt)
@@ -725,6 +725,7 @@ func (h *Handler) aggregate(w http.ResponseWriter, r *http.Request, cancelUp fun
 	if res.err != nil {
 		markCollectedError(&ev, r)
 		ev.UpstreamCode, ev.RequestID, ev.Shape = streamFaultCode(res.err), requestIDOf(r), requestShapeFrom(r.Context())
+		ev.UpstreamDiagnostic = codeArtsDiagnostic(res.err, "")
 		h.emitWithLatency(r.Context(), ev)
 		h.noteStreamAccountFault(acc, streamRouteModel(r, model), res.err)
 		if r.Context().Err() == nil {
@@ -794,11 +795,22 @@ func (h *Handler) streamErrorMessage(err error) string {
 	if err == nil {
 		return "upstream stream aborted"
 	}
+	if diagnostic := codeArtsDiagnostic(err, ""); diagnostic != "" {
+		return diagnostic
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "InferHub.") || strings.Contains(msg, "TM.") || strings.Contains(msg, "APIG.") {
 		return "upstream: " + msg
 	}
 	return "upstream stream aborted"
+}
+
+func codeArtsDiagnostic(err error, fallback string) string {
+	var fault *codearts.ChatError
+	if errors.As(err, &fault) && fault.Diagnostic != "" {
+		return fault.Diagnostic
+	}
+	return fallback
 }
 
 func streamFaultCode(err error) string {
@@ -835,6 +847,9 @@ func (h *Handler) noteStreamAccountFault(acc *pool.Account, model string, err er
 	switch {
 	case fault.Status == http.StatusPaymentRequired:
 		acc.NoteBalanceCooled(fault.Error(), now)
+		if rec := acc.MarkCreditsExhausted(now); rec != nil {
+			h.persistRecord(rec)
+		}
 		return
 	case codearts.IsModelAccessError(fault.Body):
 		wait, reason = 30*time.Minute, "codearts model access"

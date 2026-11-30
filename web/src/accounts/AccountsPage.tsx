@@ -7,6 +7,7 @@ import {
   Col,
   Dropdown,
   Input,
+  Progress,
   Row,
   Segmented,
   Select,
@@ -25,10 +26,26 @@ import {
   type AccountPage,
   type AccountSummary,
   type Realm,
+  type RealmRow,
   type SchedulerSummary,
+  type SettingsView,
   type Status,
 } from '../api'
-import { credit, debounce, num, realmLabel, statusLabel, tokens, until } from '../format'
+import {
+  buildRealmOptions,
+  credit,
+  debounce,
+  getRealmBadge,
+  getRealmColor,
+  getRealmLabel,
+  isBuiltInRealm,
+  mistralScopeLabel,
+  num,
+  statusLabel,
+  tokens,
+  until,
+  usd,
+} from '../format'
 import { AccountDrawer } from './AccountDrawer'
 import { AddAccountModal } from './AddAccountModal'
 import { BatchBar, type Selection } from './BatchBar'
@@ -93,6 +110,13 @@ export function AccountsPage() {
     queryFn: () => get<AccountSummary>('/api/v2/accounts/summary'),
     refetchInterval: 30_000,
   })
+  const settings = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => get<SettingsView>('/api/v2/settings'),
+    retry: false,
+  })
+  const customChannels = settings.data?.custom_channels
+  const allRealmOptions = useMemo(() => buildRealmOptions(customChannels), [customChannels])
   const scheduler = useQuery({
     queryKey: ['scheduler-summary'],
     queryFn: () => get<SchedulerSummary>('/api/v2/scheduler/summary'),
@@ -131,7 +155,7 @@ export function AccountsPage() {
       width: 260,
       render: (_, a) => (
         <div className="acct-cell">
-          <span className="acct-avatar">{a.realm === 'cn' ? 'CN' : a.realm === 'codearts' ? 'HW' : a.realm === 'raccoon' ? 'RC' : 'GL'}</span>
+          <span className="acct-avatar">{getRealmBadge(a.realm)}</span>
           <div>
             <div className="acct-name">
               <a onClick={() => setOpen(a.uid)}>{a.nickname || a.short_id}</a>
@@ -145,10 +169,8 @@ export function AccountsPage() {
     {
       title: '区域',
       dataIndex: 'realm',
-      width: 96,
-      render: (r: Account['realm']) => (
-        <Tag color={r === 'cn' ? 'volcano' : r === 'codearts' ? 'gold' : r === 'raccoon' ? 'purple' : 'geekblue'}>{realmLabel[r] ?? r}</Tag>
-      ),
+      width: 110,
+      render: (r: Account['realm']) => <Tag color={getRealmColor(r)}>{getRealmLabel(r, customChannels)}</Tag>,
     },
     {
       title: '状态',
@@ -161,6 +183,9 @@ export function AccountsPage() {
             text={statusLabel[a.status] ?? a.status}
           />
           {(a.model_cooldowns?.length ?? 0) > 0 && <Tag color="warning">模型冷却 {a.model_cooldowns!.length}</Tag>}
+          {a.budget_exhausted && (
+            <Tag color="error">{mistralScopeLabel[a.budget_exhausted] ?? a.budget_exhausted} 已用尽</Tag>
+          )}
         </Space>
       ),
     },
@@ -170,7 +195,12 @@ export function AccountsPage() {
       width: 96,
       // The outbound identity (desktop/vscode/cli) only exists for WorkBuddy;
       // a Huawei or raccoon account has no such knob.
-      render: (_: unknown, r: Account) => (r.realm === 'codearts' || r.realm === 'raccoon' ? '—' : r.product),
+      render: (_: unknown, r: Account) =>
+        r.realm === 'codearts' || r.realm === 'raccoon'
+          ? '—'
+          : r.realm === 'mistral' || !isBuiltInRealm(r.realm)
+            ? 'API Key'
+            : r.product,
     },
     { title: '权重', dataIndex: 'weight', width: 70, align: 'right' },
     {
@@ -181,10 +211,25 @@ export function AccountsPage() {
       render: (_: unknown, a: Account) => <span className="mono">{tokens(a.today.tokens)}</span>,
     },
     {
-      title: '积分',
-      width: 130,
+      // Credits for WorkBuddy/CodeArts, the monthly USD allowance for mistral.
+      title: '积分 / 额度',
+      width: 140,
       align: 'right',
       render: (_: unknown, a: Account) => {
+        // A mistral key spends a monthly USD allowance, not credits.
+        if (a.realm === 'mistral') {
+          const m = a.mistral
+          if (!m) return <Typography.Text type="secondary">—</Typography.Text>
+          return (
+            <span className="mono" title={`${m.scope_label} · 已用 ${usd(m.spent_usd)} / ${usd(m.face_usd)}`}>
+              <span className={m.exhausted ? 'acct-warn' : undefined}>{usd(m.left_usd)}</span>
+              <span className="dim" style={{ fontSize: 11 }}>
+                {' '}
+                / {usd(m.face_usd, 0)}
+              </span>
+            </span>
+          )
+        }
         // A WorkBuddy account reports a balance; the Huawei channel has no
         // balance endpoint, so its check-in credit is what is shown.
         if (a.credits?.remain != null) return <span className="mono">{credit(a.credits.remain)}</span>
@@ -290,54 +335,15 @@ export function AccountsPage() {
         <StatTile label="反馈样本账号" value={ss ? num(ss.tracked) : '—'} dot="#f59e0b" />
       </Row>
 
-      <Row gutter={[12, 12]} className="credit-row">
-        <Col xs={24} lg={8}>
-          <Card size="small" className="credit-card" styles={{ body: { padding: 14 } }}>
-            <div className="credit-head">
-              <Typography.Text type="secondary">总剩余积分</Typography.Text>
-              <Tag>{sum?.keys ?? 0} 个 Key</Tag>
-            </div>
-            <div className="credit-big">{credit(sum?.credits?.remain ?? 0)}</div>
-            <div className="credit-sub">
-              可用 <b>{credit(sum?.credits?.available ?? 0)}</b>
-            </div>
-            <div className="credit-meta">
-              今日消耗 {credit(sum?.credits?.today_used ?? 0)} · 可用账号 {sum?.by_status?.ready ?? 0}/{sum?.total ?? 0} · 7 天到期{' '}
-              {credit(sum?.credits?.expiring_7d ?? 0)} · 0 积分 {sum?.credits?.zero ?? 0} 个
-            </div>
-          </Card>
-        </Col>
-        {(['intl', 'cn'] as const).map((r) => {
-          const c = sum?.by_realm_credits?.[r]
-          const current = filters.realm === r
-          return (
-            <Col xs={24} lg={8} key={r}>
-              <Card
-                size="small"
-                className={'credit-card' + (current ? ' current' : '')}
-                styles={{ body: { padding: 14 } }}
-                onClick={() => setFilters((f) => ({ ...f, realm: f.realm === r ? '' : r }))}
-                style={{ cursor: 'pointer' }}
-              >
-                <div className="credit-head">
-                  <Space size={6}>
-                    <b>{realmLabel[r]}</b>
-                    {current && <Tag color="processing">当前视图</Tag>}
-                  </Space>
-                  <Tag>{c?.keys ?? 0} 个 Key</Tag>
-                </div>
-                <div className="credit-big">{credit(c?.remain ?? 0)}</div>
-                <div className="credit-sub">
-                  可用 <b>{credit(c?.available ?? 0)}</b>
-                </div>
-                <div className="credit-meta">
-                  可用账号 {c?.ready ?? 0}/{c?.total ?? 0} · 0 积分 {c?.zero ?? 0} 个 · 7 天到期 {credit(c?.expiring_7d ?? 0)}
-                </div>
-              </Card>
-            </Col>
-          )
-        })}
-      </Row>
+      <RealmBoard
+        rows={sum?.realms}
+        total={sum?.total ?? 0}
+        ready={sum?.by_status?.ready ?? 0}
+        keys={sum?.keys ?? 0}
+        todayCredit={sum?.credits?.today_used ?? 0}
+        current={filters.realm}
+        onPick={(r) => setFilters((f) => ({ ...f, realm: f.realm === r ? '' : r }))}
+      />
 
       <Card className="toolbar-card" styles={{ body: { padding: 12 } }}>
         <Space wrap size={10} style={{ width: '100%' }}>
@@ -354,15 +360,9 @@ export function AccountsPage() {
           />
           <Select
             value={filters.realm}
-            style={{ width: 128 }}
+            style={{ width: 160 }}
             onChange={(v) => setFilters((f) => ({ ...f, realm: v }))}
-            options={[
-              { value: '', label: '全部渠道' },
-              { value: 'intl', label: '国际版' },
-              { value: 'cn', label: '国内版' },
-              { value: 'codearts', label: '华为 CodeArts' },
-              { value: 'raccoon', label: '小浣熊' },
-            ]}
+            options={[{ value: '', label: '全部渠道' }, ...allRealmOptions]}
           />
           <Select
             value={filters.sort}
@@ -432,6 +432,203 @@ export function AccountsPage() {
         />
       )}
     </div>
+  )
+}
+
+/**
+ * The proportion of a channel's balance that is actually spendable right now.
+ *
+ * Only candidates with a real denominator are drawn: the sum of remaining
+ * credits over the sum of (available + what the ready accounts may not touch
+ * yet). When that denominator equals the numerator the channel is fully
+ * usable, which is still worth showing, but when nothing is known there is no
+ * bar at all rather than a meaningless 100%.
+ */
+function ChannelGauge({ row }: { row: RealmRow }) {
+  const usable = row.available
+  const total = row.remain
+  if (total <= 0) return null
+  const pct = Math.max(0, Math.min(100, Math.round((usable / total) * 100)))
+  return (
+    <Progress
+      percent={pct}
+      size="small"
+      showInfo={false}
+      style={{ marginTop: 6, marginBottom: 0 }}
+      strokeColor={pct >= 100 ? undefined : pct > 0 ? '#f59e0b' : '#ef4444'}
+      format={() => ''}
+    />
+  )
+}
+
+/**
+ * One card per channel that actually holds an account.
+ *
+ * Every channel measures something different: WorkBuddy reports credits with
+ * expiring packages, CodeArts only earns points from its daily check-in and has
+ * no balance endpoint at all, raccoon reports points plus wallets, and mistral
+ * spends a monthly USD allowance per key. Rendering them with one hard-coded
+ * "积分" card per WorkBuddy exit is what made this row look incomplete, so each
+ * card now prints the unit the channel really reports, and a channel with no
+ * balance source shows "—" instead of a zero that reads as spent.
+ *
+ * Clicking a card filters the table to that channel; the mistral card keeps its
+ * two-budget split inside, because a single USD number would hide the fact that
+ * Vibe and direct key allowances refill separately.
+ */
+function RealmBoard({
+  rows,
+  total,
+  ready,
+  keys,
+  todayCredit,
+  current,
+  onPick,
+}: {
+  rows?: RealmRow[]
+  total: number
+  ready: number
+  keys: number
+  todayCredit: number
+  current: '' | Realm
+  onPick: (r: Realm) => void
+}) {
+  const list = rows ?? []
+  const fmt = (r: RealmRow, v: number) => (r.unit === 'USD 额度' ? usd(v) : credit(v))
+  return (
+    <Row gutter={[12, 12]} className="credit-row">
+      <Col xs={24} lg={8} xl={6}>
+        <Card size="small" className="credit-card" styles={{ body: { padding: 14 } }}>
+          <div className="credit-head">
+            <Typography.Text type="secondary">全部渠道</Typography.Text>
+            <Tag>{keys} 个 Key</Tag>
+          </div>
+          <div className="credit-big">{num(total)}</div>
+          <div className="credit-sub">
+            可用账号 <b>{ready}</b>/{total}
+          </div>
+          <div className="credit-meta">
+            {list.length} 个渠道 · 今日消耗 {credit(todayCredit)} · 耗尽{' '}
+            {list.reduce((n, r) => n + r.zero, 0)} 个
+          </div>
+        </Card>
+      </Col>
+      {list.map((r) => {
+        const active = current === r.realm
+        const isMistral = r.realm === 'mistral'
+        return (
+          <Col xs={24} sm={12} lg={8} xl={isMistral ? 12 : 6} key={r.realm}>
+            <Card
+              size="small"
+              className={'credit-card' + (active ? ' current' : '')}
+              styles={{ body: { padding: 14 } }}
+              onClick={() => onPick(r.realm as Realm)}
+              style={{ cursor: 'pointer', height: '100%' }}
+            >
+              <div className="credit-head">
+                <Space size={6}>
+                  {/* The avatar letter is what the table uses for this channel
+                      too, so the card and its rows read as one thing. */}
+                  <span className="acct-avatar" style={{ width: 22, height: 22, fontSize: 11, lineHeight: '22px' }}>
+                    {getRealmBadge(r.realm)}
+                  </span>
+                  <Tag color={getRealmColor(r.realm)} style={{ marginInlineEnd: 0 }}>
+                    {r.label}
+                  </Tag>
+                  {active && <Tag color="processing">当前视图</Tag>}
+                </Space>
+                {/* A key count of zero means "this channel inherits whatever
+                    key the client uses", not "no key can reach it". */}
+                <Tag>{r.keys > 0 ? `${r.keys} 个 Key` : '跟随任意 Key'}</Tag>
+              </div>
+              <div className="credit-big">
+                {r.balance_known ? (
+                  <span className={r.zero > 0 && r.remain <= 0 ? 'acct-warn' : undefined}>{fmt(r, r.remain)}</span>
+                ) : (
+                  <Typography.Text type="secondary">—</Typography.Text>
+                )}
+                {r.balance_known && <span className="dim" style={{ fontSize: 13, marginLeft: 6 }}>{r.unit}</span>}
+              </div>
+              {/* A bar per channel, so the row answers "how much is left" at a
+                  glance instead of asking the operator to compare two numbers.
+                  Its denominator differs by channel: WorkBuddy knows the
+                  granted total only when the packages still carry it, CodeArts
+                  has none, and mistral measures against its USD allowance. */}
+              {r.balance_known && r.realm !== 'mistral' && <ChannelGauge row={r} />}
+              <div className="credit-sub">
+                可用账号 <b>{r.ready}</b>/{r.total}
+                {r.balance_known && r.unit !== 'USD 额度' && (
+                  <>
+                    {' · '}
+                    {r.available > 0 ? (
+                      <>
+                        可用 <b>{fmt(r, r.available)}</b>
+                      </>
+                    ) : (
+                      // Nothing ready means the balance cannot be spent right
+                      // now (login expired, cooling). Printing "可用 0" next to
+                      // a nonzero balance reads as contradictory, so say which
+                      // it is instead.
+                      <span className="acct-warn">暂无可动用（账号不可用）</span>
+                    )}
+                  </>
+                )}
+                {r.zero > 0 && (
+                  <>
+                    {' · '}
+                    <span className="acct-warn">{r.zero} 个已耗尽</span>
+                  </>
+                )}
+              </div>
+              <div className="credit-meta">
+                {r.balance_known ? (
+                  <>
+                    今日消耗 {fmt(r, r.today_used)}
+                    {r.expiring_7d > 0 && <> · 7 天到期 {fmt(r, r.expiring_7d)}</>}
+                    {r.today_used === 0 && r.expiring_7d === 0 && r.unit === '积分' && <> · 无临期</>}
+                  </>
+                ) : (
+                  <>该渠道无余额接口，只累计签到所得（今日 {credit(r.today_used)}）</>
+                )}
+              </div>
+              {isMistral && r.mistral && (
+                <div style={{ marginTop: 8 }}>
+                  {r.mistral.scopes.map((s) => (
+                    <div key={s.scope} style={{ marginBottom: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                        <span>
+                          {mistralScopeLabel[s.scope] ?? s.label}
+                          <span className="dim"> {s.ready}/{s.keys}</span>
+                        </span>
+                        <span className="mono">
+                          <b className={s.left_usd <= 0 ? 'acct-warn' : undefined}>{usd(s.left_usd)}</b>
+                          <span className="dim"> / {usd(s.face_usd, 0)}</span>
+                        </span>
+                      </div>
+                      <Progress
+                        percent={s.face_usd > 0 ? Math.min(100, Math.round((s.spent_usd / s.face_usd) * 100)) : 0}
+                        size="small"
+                        status={s.left_usd <= 0 ? 'exception' : 'normal'}
+                        showInfo={false}
+                      />
+                    </div>
+                  ))}
+                  <div className="credit-meta">
+                    {r.mistral.all_exhausted ? (
+                      <span className="acct-warn">两份额度都已用尽</span>
+                    ) : r.mistral.preferred ? (
+                      <>优先 {mistralScopeLabel[r.mistral.preferred] ?? r.mistral.preferred}</>
+                    ) : null}
+                    {' · '}
+                    {new Date(r.mistral.refresh_at * 1000).toLocaleDateString()} 刷新
+                  </div>
+                </div>
+              )}
+            </Card>
+          </Col>
+        )
+      })}
+    </Row>
   )
 }
 

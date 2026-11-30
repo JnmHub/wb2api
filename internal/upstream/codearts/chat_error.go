@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -15,6 +16,8 @@ type ChatError struct {
 	Status int
 	Code   string
 	Body   []byte
+	// Diagnostic contains only a recognized vendor reason safe for clients and the ledger.
+	Diagnostic string
 }
 
 func (e *ChatError) Error() string {
@@ -41,11 +44,13 @@ func ParseChatError(data []byte) *ChatError {
 		code = ""
 	}
 	detail := frame.Msg
+	var nestedMessage, param string
 	if raw := string(bytes.TrimSpace(frame.Error)); raw != "" && raw != "null" && raw != "false" && raw != `""` {
 		var nested struct {
 			Code    json.RawMessage `json:"code"`
 			Type    string          `json:"type"`
 			Message string          `json:"message"`
+			Param   json.RawMessage `json:"param"`
 		}
 		if json.Unmarshal([]byte(raw), &nested) == nil {
 			if code == "" {
@@ -57,12 +62,62 @@ func ParseChatError(data []byte) *ChatError {
 			if detail == "" {
 				detail = nested.Message
 			}
+			nestedMessage = nested.Message
+			if code == ModelArtsInvalidRequestCode {
+				_ = json.Unmarshal(nested.Param, &param)
+			}
 		}
 	} else if code == "" {
 		return nil
 	}
 
-	return &ChatError{Status: chatErrorStatus(code, detail, data), Code: safeChatErrorCode(code), Body: bytes.Clone(data)}
+	fault := &ChatError{Status: chatErrorStatus(code, detail, data), Code: safeChatErrorCode(code), Body: bytes.Clone(data)}
+	if code == ModelArtsInvalidRequestCode {
+		fault.Diagnostic = modelArtsDiagnostic(detail)
+		if fault.Diagnostic == "" && nestedMessage != detail {
+			fault.Diagnostic = modelArtsDiagnostic(nestedMessage)
+		}
+		if fault.Diagnostic == "" && len(param) <= 128 && modelArtsParam.MatchString(param) {
+			fault.Diagnostic = code + ": invalid parameter " + param
+		}
+	}
+	return fault
+}
+
+// ModelArtsInvalidRequestCode covers several independent validation errors.
+const ModelArtsInvalidRequestCode = "InferHub.ModelArts.81001.400"
+
+var modelArtsInputLimit = regexp.MustCompile(`(?i)^input token limit is ([1-9][0-9]{0,8})[.!]?$`)
+var modelArtsParam = regexp.MustCompile(`^(?:max_tokens|max_completion_tokens|tool_choice|parallel_tool_calls|temperature|top_p|reasoning_effort|thinking(?:\.type)?` +
+	`|tools(?:\[[0-9]{1,6}\]\.function\.(?:name|parameters))?` +
+	`|messages(?:\[[0-9]{1,6}\]\.(?:role|content|tool_call_id|reasoning_content|tool_calls\[[0-9]{1,6}\]\.(?:id|function\.(?:name|arguments))))?)$`)
+var modelArtsToolPair = regexp.MustCompile("^messages\\.[0-9]{1,7}(?:\\.[0-9]{1,7})?: `tool_use` ids were found without `tool_result` blocks immediately after: [A-Za-z0-9_-]{1,128}(?:, [A-Za-z0-9_-]{1,128})*$")
+
+// Recognize only the provider's error field. Echoed request data, tool IDs
+// and image URLs must never be copied to the client or the ledger.
+func modelArtsDiagnostic(detail string) string {
+	const code = ModelArtsInvalidRequestCode
+	if len(detail) > 4096 {
+		return ""
+	}
+	detail = strings.TrimSpace(detail)
+	prefixed := strings.TrimPrefix(detail, "上游报告 ")
+	if rest, ok := strings.CutPrefix(prefixed, code+":"); ok {
+		detail = strings.TrimSpace(rest)
+	} else if rest, ok := strings.CutPrefix(prefixed, code+"："); ok {
+		detail = strings.TrimSpace(rest)
+	}
+	if parts := modelArtsInputLimit.FindStringSubmatch(detail); len(parts) != 0 {
+		return code + ": input token limit is " + parts[1]
+	}
+	switch {
+	case detail == "the content of image_url.url field is unsafe":
+		return code + ": the content of image_url.url field is unsafe"
+	case modelArtsToolPair.MatchString(detail):
+		return code + ": tool_use must be followed immediately by matching tool_result blocks"
+	default:
+		return ""
+	}
 }
 
 func safeChatErrorCode(code string) string {
@@ -93,7 +148,13 @@ func chatErrorStatus(code, detail string, body []byte) int {
 	detail = strings.ToLower(detail)
 	switch {
 	case code == "inferhub.4291.200", code == "insufficient_quota",
-		strings.Contains(detail, "insufficient quota"), strings.Contains(detail, "额度已用尽"):
+		strings.Contains(detail, "insufficient quota"),
+		strings.Contains(detail, "quota exhausted"),
+		strings.Contains(detail, "out of credits"),
+		strings.Contains(detail, "insufficient credits"),
+		strings.Contains(detail, "额度已用尽"),
+		strings.Contains(detail, "积分已耗尽"),
+		strings.Contains(detail, "积分不足"):
 		return http.StatusPaymentRequired
 	case IsModelAccessError(body):
 		return http.StatusForbidden

@@ -181,6 +181,10 @@ func (r *Record) ordered() ([]string, map[string]any) {
 	if r.Credits == nil {
 		vals["credits"] = nil
 	}
+	if r.MaxInflight > 0 {
+		keys = append(keys, "maxInflight")
+		vals["maxInflight"] = r.MaxInflight
+	}
 	// Unknown keys written by something else survive a rewrite, after the
 	// known ones, in stable order.
 	extra := make([]string, 0, len(r.Extra))

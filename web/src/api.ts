@@ -2,9 +2,13 @@
 // cookie (JS never sees it); the CSRF token is kept in memory and re-fetched
 // from /session after a page reload.
 
-// Realm names the upstream channel an account or API key belongs to: the two
-// WorkBuddy exits, the Huawei Cloud CodeArts channel and SenseTime's 小浣熊.
-export type Realm = 'intl' | 'cn' | 'codearts' | 'raccoon'
+// Realm names the upstream channel an account or API key belongs to: the five
+// built-in channels plus any user-defined custom channels.
+export type BuiltInRealm = 'intl' | 'cn' | 'codearts' | 'raccoon' | 'mistral'
+export type Realm = BuiltInRealm | (string & {})
+
+/** Which budget a Mistral key spends from: the $300 Vibe one or the $30 direct one. */
+export type MistralScope = 'vibe' | 'studio'
 
 export class ApiError extends Error {
   status: number
@@ -86,6 +90,9 @@ export interface Account {
   enterprise_id: string
   enabled: boolean
   weight: number
+  max_inflight?: number
+  effective_max_inflight?: number
+  base_url?: string
   note: string
   disabled_models: string[]
   source: string
@@ -118,6 +125,10 @@ export interface Account {
     subscription?: { planName?: string; status?: string; expireAt?: string }
   }
   refresh?: { failures: number; next_try: number; last_error: string }
+  /** Mistral only: the monthly budget this key spends, and what is left of it. */
+  mistral?: MistralBudget
+  /** Set to the spent scope ("vibe" | "studio") when that budget is gone. */
+  budget_exhausted?: string
   /** Last check-in result, normalised by the gateway for both channels. */
   checkin?: { at?: string | number; ok?: boolean; message?: string; credits?: number; channel?: string }
   // detail only
@@ -127,6 +138,69 @@ export interface Account {
   stats?: { requests: number; failures: number }
   credits_raw?: unknown
   model_caps?: unknown
+}
+
+export interface MistralBudget {
+  scope: string
+  scope_label: string
+  face_usd: number
+  spent_usd: number
+  left_usd: number
+  used_pct: number
+  exhausted: boolean
+  /** Unix seconds of the next monthly allowance refresh. */
+  refresh_at: number
+  last_used: number
+  requests: number
+  rejected?: string
+}
+
+/** One channel's aggregated state for the accounts page. */
+export interface RealmRow {
+  realm: Realm | string
+  label: string
+  /** What the number means: 积分 / 积分（签到）/ USD 额度. */
+  unit: string
+  /** false when the channel has no balance source (CodeArts): show "—", not 0. */
+  balance_known: boolean
+  remain: number
+  available: number
+  expiring_7d: number
+  today_used: number
+  total: number
+  ready: number
+  zero: number
+  keys: number
+  exhausted: number
+  mistral?: {
+    scopes: { scope: string; label: string; keys: number; ready: number; exhausted: number; face_usd: number; spent_usd: number; left_usd: number }[]
+    preferred: string
+    all_exhausted: boolean
+    refresh_at: number
+  }
+}
+
+/** One Mistral budget's aggregate across the pool. */
+export interface MistralScopeSummary {
+  scope: string
+  label: string
+  keys: number
+  ready: number
+  exhausted: number
+  face_usd: number
+  spent_usd: number
+  left_usd: number
+  refresh_at: number
+}
+
+export interface MistralSummary {
+  keys: number
+  enabled: number
+  scopes: MistralScopeSummary[]
+  /** The budget the scheduler will draw from first (empty = nothing usable). */
+  preferred: string
+  all_exhausted: boolean
+  refresh_at: number
 }
 
 export interface AccountPage {
@@ -156,6 +230,9 @@ export interface AccountSummary {
     { remain: number; available: number; expiring_7d: number; total: number; ready: number; zero: number; keys: number }
   >
   keys?: number
+  mistral?: MistralSummary
+  /** One row per channel that holds at least one account, in its own unit. */
+  realms?: RealmRow[]
 }
 
 export interface SchedulerSummary {
@@ -209,12 +286,26 @@ export interface UsageAgg {  requests: number
   cache_hit_pct: number
 }
 
+/** One upstream channel's share of the traffic. */
+export interface ChannelUsageRow extends UsageAgg {
+  key: string
+  realm: string
+  /** Display name the gateway sent ("WorkBuddy 国际版", "Mistral", …). */
+  label: string
+  /** Upstream vendor family (intl and cn are both "workbuddy"). */
+  family: string
+  /** Token share of the whole window, 0–100. */
+  token_share_pct?: number
+}
+
 export interface UsageSummary {
   totals: UsageAgg
   by_model: (UsageAgg & { key: string })[]
   by_account: (UsageAgg & { key: string })[]
   by_key: (UsageAgg & { key: string })[]
   by_realm: (UsageAgg & { key: string })[]
+  /** Decorated per-channel rows (label / family / share). */
+  channels?: ChannelUsageRow[]
   by_account_truncated: boolean
   queue: {
     written: number
@@ -276,6 +367,17 @@ export interface CatalogModel {
   supports_tool_calls?: boolean
   supports_reasoning?: boolean
   vision_note?: string
+  /** Per-million-token pricing (custom policy override > OpenRouter > channel preset). */
+  price_usd_per_mtok?: { in: number; out: number; cached?: number; cache_write?: number }
+  price_source?: string
+  price_policy?: PricingPolicy
+  /** Custom channel per-model effective max request images (0 = unlimited). */
+  max_request_images?: number
+  /** Custom channel explicit per-model override (>0 limit, -1 unlimited, undefined inherit). */
+  model_max_images?: number
+  channel_default_max_images?: number
+  /** Raccoon only: the credit multiplier of one call. */
+  multiplier?: number
 }
 
 export interface ModelCatalogue {
@@ -296,6 +398,8 @@ export interface KeyView {
   realm: '' | Realm
   models: string[]
   accounts: string[]
+  /** Pins the key to one mistral budget; '' = let the channel decide. */
+  mistral_scope?: '' | MistralScope
   concurrency_limit: number
   tps_limit: number
   enabled: boolean
@@ -331,8 +435,51 @@ export interface CatalogStatus {
   count: number
 }
 
+export interface CustomChannelModel {
+  id: string
+  name?: string
+  owned_by?: string
+  context_length?: number
+  max_output_tokens?: number
+  supports_vision?: boolean
+}
+
+export interface CustomChannel {
+  id: string
+  name: string
+  enabled: boolean
+  default_base_url?: string
+  default_inflight: number
+  max_request_images: number
+  model_max_images?: Record<string, number>
+  headers?: Record<string, string>
+  models?: CustomChannelModel[]
+  models_fetched_at?: number
+  note?: string
+  accounts_total?: number
+  accounts_ready?: number
+}
+
+export interface PromptRule {
+  id: string
+  name?: string
+  realm: string
+  model?: string
+  mode: 'append' | 'custom'
+  content: string
+  enabled: boolean
+}
+
+export interface ChannelInflightView {
+  overrides: Record<string, number>
+  effective: Record<string, number>
+  defaults: Record<string, number>
+}
+
 export interface SettingsView {
   realm: { current: Realm; options: string[] }
+  custom_channels?: CustomChannel[]
+  channel_inflight?: ChannelInflightView
   keys: KeyView[]
   auth_required: boolean
   limits: Record<string, LimitEntry>
@@ -349,7 +496,10 @@ export interface SettingsView {
   prompt: {
     mode: 'passthrough' | 'custom' | 'append'
     file: string
+    content?: string
     sanitize: 'off' | 'identity' | 'full'
+    sanitize_by_realm?: Record<string, 'off' | 'identity' | 'full'>
+    rules?: PromptRule[]
   }
   credits_refresh_hours: number
   window_probe: boolean
@@ -365,7 +515,10 @@ export interface SettingsView {
   models_only_available: boolean
   model_fallbacks?: Record<string, string[]>
   proxy_slots: ProxySlot[]
+  proxy_slot_counts?: Record<string, number>
   catalog?: CatalogStatus[]
+  /** Live value of the mistral budget fallback (pool authority). */
+  mistral_auto_switch?: boolean
 }
 
 export interface LogEntry {
@@ -454,6 +607,10 @@ export interface ActionResult {
   status?: number
   restricted?: boolean
   network?: boolean
+  // The model the probe actually sent: the input is left empty when the
+  // operator wants automatic selection, so echoing it back turns a bare
+  // "failed" into "failed on <model>".
+  model?: string
 }
 
 export interface ImportReport {
@@ -508,10 +665,14 @@ export interface GrowthSummary {
 }
 
 export interface TasksSnapshot {
-  account: { uid: string; nickname: string; realm: string; enterprise: boolean }
+  // Null when the gateway holds no WorkBuddy 国内版 account at all: the endpoint
+  // answers 200 with an empty snapshot and a reason rather than 404.
+  account: { uid: string; nickname: string; realm: string; enterprise: boolean } | null
   accounts: { uid: string; nickname: string; realm: string; enterprise: boolean }[]
   tasks: GrowthTask[]
   summary: GrowthSummary
+  available?: boolean
+  reason?: string
 }
 
 export interface GrowthRun {

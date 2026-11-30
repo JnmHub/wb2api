@@ -38,11 +38,37 @@ const (
 type Doc map[string]any
 
 type snapshot struct {
-	rev     uint64
-	modTime time.Time
-	size    int64
-	exists  bool
-	doc     Doc
+	rev             uint64
+	modTime         time.Time
+	size            int64
+	exists          bool
+	doc             Doc
+	customChannels  []CustomChannel
+	customByID      map[string]CustomChannel
+	channelInflight map[string]int
+	promptCfg       PromptConfig
+}
+
+func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Doc) *snapshot {
+	if doc == nil {
+		doc = Doc{}
+	}
+	chs := parseCustomChannels(doc)
+	byID := make(map[string]CustomChannel, len(chs))
+	for _, c := range chs {
+		byID[c.ID] = c
+	}
+	return &snapshot{
+		rev:             s.revSeq.Add(1),
+		modTime:         modTime,
+		size:            size,
+		exists:          exists,
+		doc:             doc,
+		customChannels:  chs,
+		customByID:      byID,
+		channelInflight: parseChannelInflight(doc),
+		promptCfg:       parsePromptConfig(doc),
+	}
 }
 
 // Store is the settings.json handle for one accounts directory.
@@ -89,7 +115,8 @@ func OpenWithUpdater(load func() (Doc, error), save func(Doc) error, update func
 func OpenWithUpdaterInitial(initial Doc, load func() (Doc, error), save func(Doc) error, update func(func(Doc) error) (Doc, error)) *Store {
 	s := OpenWithUpdater(load, save, update)
 	doc := cloneInitialValue(initial).(Doc)
-	s.snap.Store(&snapshot{rev: s.revSeq.Add(1), doc: doc, exists: true})
+	s.snap.Store(s.buildSnapshot(time.Time{}, 0, true, doc))
+	syncRealmRegistryFromDoc(doc)
 	s.lastCheck.Store(time.Now().UnixNano())
 	return s
 }
@@ -177,7 +204,7 @@ func (s *Store) refreshWithForce(force bool) *snapshot {
 			if cur != nil {
 				return s.latestSnapshot(cur)
 			}
-			n := &snapshot{rev: s.revSeq.Add(1), doc: Doc{}}
+			n := s.buildSnapshot(time.Time{}, 0, false, Doc{})
 			if s.snap.CompareAndSwap(cur, n) {
 				return n
 			}
@@ -186,10 +213,11 @@ func (s *Store) refreshWithForce(force bool) *snapshot {
 		if cur != nil && cur.exists && reflect.DeepEqual(cur.doc, doc) {
 			return s.latestSnapshot(cur)
 		}
-		n := &snapshot{rev: s.revSeq.Add(1), doc: doc, exists: true}
+		n := s.buildSnapshot(time.Time{}, 0, true, doc)
 		// A read started before a successful mutation must not publish its older
 		// document over the committed snapshot installed by that mutation.
 		if s.snap.CompareAndSwap(cur, n) {
+			syncRealmRegistryFromDoc(n.doc)
 			return n
 		}
 		return s.latestSnapshot(n)
@@ -199,24 +227,26 @@ func (s *Store) refreshWithForce(force bool) *snapshot {
 		if cur != nil && !cur.exists {
 			return cur
 		}
-		n := &snapshot{rev: s.revSeq.Add(1), doc: Doc{}}
+		n := s.buildSnapshot(time.Time{}, 0, false, Doc{})
 		s.snap.Store(n)
 		return n
 	}
 	if cur != nil && cur.exists && cur.size == info.Size() && cur.modTime.Equal(info.ModTime()) {
 		return cur
 	}
-	n := &snapshot{rev: s.revSeq.Add(1), modTime: info.ModTime(), size: info.Size(), exists: true, doc: Doc{}}
+	doc := Doc{}
 	if raw, err := os.ReadFile(s.path); err == nil {
 		raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		var m map[string]any
 		if err := dec.Decode(&m); err == nil && m != nil {
-			n.doc = Doc(m)
+			doc = Doc(m)
 		}
 	}
+	n := s.buildSnapshot(info.ModTime(), info.Size(), true, doc)
 	s.snap.Store(n)
+	syncRealmRegistryFromDoc(n.doc)
 	return n
 }
 
@@ -240,7 +270,7 @@ func (s *Store) saveLocked(doc Doc) error {
 		if err := s.saveFn(doc); err != nil {
 			return err
 		}
-		s.snap.Store(&snapshot{rev: s.revSeq.Add(1), doc: doc, exists: true})
+		s.snap.Store(s.buildSnapshot(time.Time{}, 0, true, doc))
 		s.lastCheck.Store(time.Now().UnixNano())
 		return nil
 	}
@@ -272,7 +302,7 @@ func (s *Store) Update(fn func(Doc) error) error {
 		if err != nil {
 			return err
 		}
-		s.snap.Store(&snapshot{rev: s.revSeq.Add(1), doc: doc, exists: true})
+		s.snap.Store(s.buildSnapshot(time.Time{}, 0, true, doc))
 		s.lastCheck.Store(time.Now().UnixNano())
 		return nil
 	}

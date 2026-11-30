@@ -83,11 +83,16 @@ func (s *Stream) ensureThinking() []Frame {
 	if s.thinkingOpen {
 		return nil
 	}
+	var out []Frame
+	if s.textOpen {
+		s.textOpen = false
+		out = append(out, frame("content_block_stop", obj("index", num(int64(s.textIdx)))))
+	}
 	s.thinkingIdx = s.next
 	s.next++
 	s.thinkingOpen = true
-	return []Frame{frame("content_block_start", obj("index", num(int64(s.thinkingIdx)),
-		"content_block", obj("type", "thinking", "thinking", "")))}
+	return append(out, frame("content_block_start", obj("index", num(int64(s.thinkingIdx)),
+		"content_block", obj("type", "thinking", "thinking", ""))))
 }
 
 func (s *Stream) ensureText() []Frame {

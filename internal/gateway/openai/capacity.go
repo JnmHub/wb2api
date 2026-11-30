@@ -79,15 +79,22 @@ func (h *Handler) admissionFailed(q *request) bool {
 	return true
 }
 
-// accountLimit is the per-account concurrency ceiling that applies to acc: the
-// global setting narrowed by the account's channel. A CodeArts account pushes
-// back after a few parallel turns, a WorkBuddy one does not, so a single global
-// number cannot serve both.
+// accountLimit is the per-account concurrency ceiling that applies to acc:
+// per-account override > channel setting > global setting.
 func (h *Handler) accountLimit(acc *pool.Account) int {
 	if acc != nil {
 		if rec := acc.Record(); rec != nil {
+			if h.Settings != nil {
+				return h.Settings.EffectiveAccountInflight(rec, h.AccountInflight)
+			}
+			if rec.MaxInflight > 0 {
+				return rec.MaxInflight
+			}
 			return realm.InflightFor(rec.Realm, h.AccountInflight)
 		}
+	}
+	if h.Settings != nil {
+		return h.Settings.EffectiveGlobalInflight(h.AccountInflight)
 	}
 	return h.AccountInflight
 }
@@ -95,6 +102,9 @@ func (h *Handler) accountLimit(acc *pool.Account) int {
 // realmLimit is accountLimit for a realm-wide query: every account of one realm
 // belongs to the same channel.
 func (h *Handler) realmLimit(r string) int {
+	if h.Settings != nil {
+		return h.Settings.EffectiveChannelInflight(r, h.AccountInflight)
+	}
 	return realm.InflightFor(r, h.AccountInflight)
 }
 

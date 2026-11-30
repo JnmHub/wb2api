@@ -21,10 +21,13 @@ import (
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
 	"wb2api/internal/upstream/identity"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
-// TestModelDefault is the cheapest model every exit has.
+// TestModelDefault is the cheapest model every WorkBuddy exit has. A channel
+// that does not serve it is resolved by probeModel below, so the panel test never
+// sends a WorkBuddy id to mistral or raccoon.
 const TestModelDefault = "deepseek-v4.1-flash"
 
 // probeModel picks the model a probe should send. A caller (or the default)
@@ -33,6 +36,26 @@ const TestModelDefault = "deepseek-v4.1-flash"
 // about the account. So an unusable name is replaced by the channel's own first
 // catalogued model.
 func probeModel(rec *accounts.Record, model string) string {
+	if rec != nil && realm.IsCustom(rec.Realm) {
+		if model != "" && model != TestModelDefault {
+			return model
+		}
+		return model
+	}
+	if rec != nil && realm.IsMistral(rec.Realm) {
+		// Mistral refuses an unknown id with a 400 that says nothing about the
+		// key, so a probe always sends a model this channel actually serves.
+		if mistral.AllowsModel(mistral.ModelsDiscovered(rec), model) {
+			return mistral.WireName(model)
+		}
+		if list := mistral.ModelsDiscovered(rec); len(list) > 0 {
+			return mistral.WireName(list[0])
+		}
+		if model != "" {
+			return mistral.WireName(model)
+		}
+		return mistral.ProbeModel
+	}
 	if rec == nil || !realm.IsRaccoon(rec.Realm) {
 		return model
 	}
@@ -65,6 +88,11 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 		cancel()
 		rec = acc.Record()
 	}
+	if realm.IsCustom(rec.Realm) && (model == "" || model == TestModelDefault) {
+		if ch, ok := h.customChannel(rec.Realm); ok && len(ch.Models) > 0 {
+			model = ch.Models[0].ID
+		}
+	}
 	model = probeModel(rec, model)
 
 	payload := jsonx.NewObj()
@@ -75,7 +103,9 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 	payload.Set("messages", []any{m})
 	payload.Set("stream", true)
 	payload.Set("max_tokens", quota.ProbeMaxTokens)
-	payload.Set("reasoning_effort", "none")
+	if !realm.IsCustom(rec.Realm) {
+		payload.Set("reasoning_effort", "none")
+	}
 
 	q := &request{r: (&http.Request{}).WithContext(ctx), payload: payload, model: model, realm: rec.Realm,
 		refreshed: map[string]bool{}, turnID: identity.NewTurnRequestID(), vscodeConv: identity.NewMessageID()}
@@ -156,6 +186,11 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 		model = TestModelDefault
 	}
 	rec := acc.Record()
+	if realm.IsCustom(rec.Realm) && (model == "" || model == TestModelDefault) {
+		if ch, ok := h.customChannel(rec.Realm); ok && len(ch.Models) > 0 {
+			model = ch.Models[0].ID
+		}
+	}
 	model = probeModel(rec, model)
 	nick := rec.Nickname
 	if nick == "" {
@@ -248,7 +283,8 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 		_, _, res.Fails, _ = acc.Streaks()
 		return res
 	}
-	col := h.collect(&http.Request{}, func() {}, 30*time.Second, resp.Body, model, true)
+	probeBody := customResponseBody(q, resp.Body)
+	col := h.collect(q.r, cancel, 30*time.Second, probeBody, model, true)
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	if col.err != nil {
 		res.Error = "stream error: " + truncate(col.err.Error(), 150)

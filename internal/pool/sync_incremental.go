@@ -76,6 +76,7 @@ func (p *Pool) applyChangesLocked(recs []*accounts.Record, deleted []string) {
 			continue
 		}
 		a.applySharedRecord(rec)
+		p.applyInflightTo(a)
 	}
 	if len(replacements) == 0 && len(removed) == 0 {
 		return

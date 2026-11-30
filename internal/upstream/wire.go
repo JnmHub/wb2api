@@ -29,6 +29,8 @@ type Request struct {
 	URL     string
 	Headers identity.Headers
 	Body    []byte
+	// FreshConnection gives a generation its own socket for the entire exchange.
+	FreshConnection bool
 	// HeaderTimeout overrides the wire's response-header timeout (0 = default).
 	HeaderTimeout time.Duration
 	// OnPhase observes the duration of an outbound phase, including failed I/O.
@@ -321,7 +323,10 @@ func (w *Wire) Do(ctx context.Context, r Request) (*http.Response, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		c := w.takeIdle(key)
+		var c *wireConn
+		if !retried && !r.FreshConnection {
+			c = w.takeIdle(key)
+		}
 		reused := c != nil
 		if c == nil {
 			start := time.Now()
@@ -377,7 +382,11 @@ func (w *Wire) buildRequest(r Request, hostHeader, selector string) []byte {
 		b.WriteString(p.Value)
 		b.WriteString("\r\n")
 	}
-	b.WriteString("Connection: keep-alive\r\n\r\n")
+	if r.FreshConnection {
+		b.WriteString("Connection: close\r\n\r\n")
+	} else {
+		b.WriteString("Connection: keep-alive\r\n\r\n")
+	}
 	b.Write(r.Body)
 	return b.Bytes()
 }
@@ -433,7 +442,7 @@ func (w *Wire) exchange(ctx context.Context, c *wireConn, r Request, hostHeader,
 		return nil, &AmbiguousRequestError{Err: err}
 	}
 	_ = c.SetDeadline(time.Time{})
-	resp.Body = &wireBody{ReadCloser: resp.Body, w: w, c: c, stop: stop, reusable: !resp.Close}
+	resp.Body = &wireBody{ReadCloser: resp.Body, w: w, c: c, stop: stop, reusable: !r.FreshConnection && !resp.Close}
 	return resp, nil
 }
 

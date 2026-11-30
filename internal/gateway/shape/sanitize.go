@@ -307,3 +307,106 @@ func sanitizeMessages(msgs []any, opt *Options) []any {
 	}
 	return out
 }
+
+// ApplyChannelPrompt applies optional per-channel system-prompt sanitization
+// and inline prompt rules (append / custom) to an OpenAI chat payload without
+// introducing WorkBuddy-specific field rewrites. When promptMode is passthrough
+// and sanitizeMode is off, payload is returned unchanged.
+func ApplyChannelPrompt(payload *jsonx.Obj, promptMode, promptText, sanitizeMode string) *jsonx.Obj {
+	if payload == nil {
+		return nil
+	}
+	pm := strings.ToLower(strings.TrimSpace(promptMode))
+	if pm != "custom" && pm != "append" {
+		pm = "passthrough"
+	}
+	sm := strings.ToLower(strings.TrimSpace(sanitizeMode))
+	if sm != SanitizeIdentity && sm != SanitizeFull {
+		sm = SanitizeOff
+	}
+	hasPrompt := (pm == "custom" || pm == "append") && strings.TrimSpace(promptText) != ""
+	if !hasPrompt && sm == SanitizeOff {
+		return payload
+	}
+	out := payload.Clone()
+	rawMsgs, ok := out.Get("messages").([]any)
+	if !ok {
+		rawMsgs = nil
+	}
+	msgs := make([]any, 0, len(rawMsgs)+1)
+	for _, m := range rawMsgs {
+		o, isObj := asObj(m)
+		if !isObj {
+			msgs = append(msgs, m)
+			continue
+		}
+		item := o.Clone()
+		if sm != SanitizeOff {
+			role, _ := item.Get("role").(string)
+			isSys := role == "system" || role == "developer"
+			if sm == SanitizeFull && isSys {
+				item.Set("content", degradedPrompt)
+			} else if (isSys || role == "assistant") && item.Has("content") {
+				item.Set("content", sanitizeContent(item.Get("content"), true, sm))
+			}
+		}
+		msgs = append(msgs, item)
+	}
+	if hasPrompt {
+		switch pm {
+		case "custom":
+			filtered := make([]any, 0, len(msgs)+1)
+			sys := jsonx.NewObj()
+			sys.Set("role", "system")
+			sys.Set("content", promptText)
+			filtered = append(filtered, sys)
+			for _, m := range msgs {
+				if o, ok := asObj(m); ok {
+					role, _ := o.Get("role").(string)
+					if role == "system" || role == "developer" {
+						continue
+					}
+				}
+				filtered = append(filtered, m)
+			}
+			msgs = filtered
+		case "append":
+			appended := false
+			for _, m := range msgs {
+				o, ok := asObj(m)
+				if !ok {
+					continue
+				}
+				role, _ := o.Get("role").(string)
+				if role != "system" && role != "developer" {
+					continue
+				}
+				switch c := o.Get("content").(type) {
+				case string:
+					if strings.TrimSpace(c) == "" {
+						o.Set("content", promptText)
+					} else {
+						o.Set("content", c+"\n\n"+promptText)
+					}
+				case []any:
+					part := jsonx.NewObj()
+					part.Set("type", "text")
+					part.Set("text", "\n\n"+promptText)
+					o.Set("content", append(append([]any(nil), c...), part))
+				default:
+					o.Set("content", promptText)
+				}
+				appended = true
+				break
+			}
+			if !appended {
+				sys := jsonx.NewObj()
+				sys.Set("role", "system")
+				sys.Set("content", promptText)
+				msgs = append([]any{sys}, msgs...)
+			}
+		}
+	}
+	out.Set("messages", msgs)
+	return out
+}

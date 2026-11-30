@@ -11,6 +11,7 @@ import (
 
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
 )
 
 // Account-level failure governance (port of the legacy Account.note_* family).
@@ -314,6 +315,22 @@ func (a *Account) NoteUnknownFailure(msg string, now time.Time) {
 // local 04:00, when the daily reset puts credits back.
 func (a *Account) NoteBalanceCooled(msg string, now time.Time) time.Time {
 	until := NextLocal4AM(now)
+	a.mu.Lock()
+	a.setErr(msg, "")
+	a.mu.Unlock()
+	storeMax(&a.balanceTo, until.UnixNano())
+	a.touch()
+	return until
+}
+
+// NoteBalanceCooledUntil parks an account until an explicit deadline instead of
+// the shared "next local 04:00" reset. The mistral channel needs it because its
+// allowances come back on the first of the month (UTC), and cooling a spent key
+// until 04:00 would just retry into another 402.
+func (a *Account) NoteBalanceCooledUntil(msg string, until, now time.Time) time.Time {
+	if until.Before(now) {
+		until = now.Add(time.Minute)
+	}
 	a.mu.Lock()
 	a.setErr(msg, "")
 	a.mu.Unlock()
@@ -686,7 +703,29 @@ func (a *Account) UnavailableReason(model string, now time.Time) string {
 	if remain, ok := a.CreditRemain(); ok && remain <= 0 {
 		return "积分已用尽"
 	}
-	if exp := a.expiresAt.Load(); !realm.IsRaccoon(a.Realm) && exp != 0 && exp-now.Unix() <= 120 {
+	// A mistral key spends a monthly USD allowance rather than credits, and a
+	// spent budget is reported with the date it comes back: "no credits" would
+	// send the operator looking for a top-up that does not exist.
+	//
+	// The clause and the reason used to read "Key 被上游拒绝: Key 被上游拒绝" — a
+	// stutter that says nothing the operator can act on. A rejection held by the
+	// gateway is either unfinished (the verdict was "rejected" without a message)
+	// or carries the upstream's own words, which the parenthetical exposes once.
+	if realm.IsMistral(a.Realm) {
+		if rec := a.Record(); rec != nil {
+			if reason := mistral.RejectedReason(rec); reason != "" {
+				if strings.TrimSpace(reason) == "Key 被上游拒绝" {
+					return "Key 被上游拒绝（未给出原因），请换一把 Key"
+				}
+				return "Key 被上游拒绝: " + reason
+			}
+			if left, ok := mistral.RemainingUSD(rec); ok && left <= 0 {
+				return fmt.Sprintf("%s 额度已用尽（%s 刷新）", mistral.ScopeLabel(mistral.ScopeOfRecord(rec)),
+					MistralNextRefresh(now).Format("2006-01-02"))
+			}
+		}
+	}
+	if exp := a.expiresAt.Load(); realm.NeedsTokenRefresh(a.Realm) && exp != 0 && exp-now.Unix() <= 120 {
 		return "凭证已过期"
 	}
 	return ""

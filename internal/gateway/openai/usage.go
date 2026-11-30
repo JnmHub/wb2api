@@ -33,6 +33,8 @@ type UsageEvent struct {
 	// TM.00001041, ...) when the failure came from upstream. Without it every
 	// HTTP 400 reads as "Bad Request" in the ledger.
 	UpstreamCode string
+	// UpstreamDiagnostic is an allowlisted CodeArts rejection, never the raw body.
+	UpstreamDiagnostic string
 	// RequestID is what the client got back in X-Request-Id / error.request_id.
 	RequestID string
 	// Shape describes the outbound body structurally (no content) so a rejected

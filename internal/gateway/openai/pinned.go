@@ -74,8 +74,7 @@ func requestRealm(r *http.Request, key *settings.APIKey) string {
 	cands = append(cands, r.Header.Get("X-Realm"), r.URL.Query().Get("realm"))
 	for _, c := range cands {
 		c = strings.ToLower(strings.TrimSpace(c))
-		switch c {
-		case realm.Intl, realm.CN, realm.CodeArts, realm.Raccoon:
+		if c != "" && realm.Valid(c) {
 			return c
 		}
 	}
@@ -112,12 +111,12 @@ func crossRealmMessage(model, reqRealm string, key *settings.APIKey) string {
 	if key != nil && key.Name != "" {
 		name = key.Name
 	}
-	served, used := "国际版", "国际版"
+	served, used := "WorkBuddy 国际版", "WorkBuddy 国际版"
 	if owner == realm.CN {
-		served = "国内版"
+		served = "WorkBuddy 国内版"
 	}
 	if reqRealm == realm.CN {
-		used = "国内版"
+		used = "WorkBuddy 国内版"
 	}
 	return "模型 " + model + " 只在" + served + "提供，但「" + name + "」绑定的是" + used +
 		"出口。请改用对应出口的 Key，或把该 Key 的出口改为「跟随面板切换」。"

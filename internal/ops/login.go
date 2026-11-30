@@ -175,8 +175,33 @@ func (c *Client) AddAccount(m map[string]any, replace bool) (*pool.Account, erro
 		}
 		prev := old.Record()
 		previous = prev
-		if prev.Realm != rec.Realm && (realm.IsRaccoon(prev.Realm) || realm.IsRaccoon(rec.Realm)) {
+		if prev.Realm != rec.Realm && (realm.IsRaccoon(prev.Realm) || realm.IsRaccoon(rec.Realm) ||
+			realm.IsMistral(prev.Realm) || realm.IsMistral(rec.Realm) ||
+			realm.IsCustom(prev.Realm) || realm.IsCustom(rec.Realm)) {
 			return nil, fmt.Errorf("account %s belongs to another realm", rec.UID)
+		}
+		if realm.IsMistral(rec.Realm) || realm.IsCustom(rec.Realm) {
+			// A re-imported key keeps the operator's scheduling state: the key is
+			// the credential, not the tuning.
+			if _, exists := m["enabled"]; !exists {
+				rec.Enabled = prev.Enabled
+			}
+			if _, exists := m["tasksEnabled"]; !exists {
+				rec.TasksEnabled = prev.TasksEnabled
+			}
+			if _, exists := m["weight"]; !exists {
+				rec.Weight = prev.Weight
+			}
+			if _, exists := m["maxInflight"]; !exists {
+				rec.MaxInflight = prev.MaxInflight
+			}
+			if _, exists := m["note"]; !exists {
+				rec.Note = prev.Note
+			}
+			if _, exists := m["disabledModels"]; !exists {
+				rec.DisabledModels = prev.DisabledModels
+			}
+			rec.SharedBaseline = prev.SharedBaseline
 		}
 		if realm.IsRaccoon(rec.Realm) {
 			if _, exists := m["enabled"]; !exists {
@@ -285,4 +310,71 @@ func (c *Client) AddAccount(m map[string]any, replace bool) (*pool.Account, erro
 	}
 	acc := c.Pool.Add(rec)
 	return acc, nil
+}
+
+// persistAccountForBatch builds and persists a non-CodeArts/non-Raccoon account
+// record without rebuilding the pool snapshot on every row; callers publish all
+// accepted records in one O(N) Pool.AddBatch call.
+func (c *Client) persistAccountForBatch(m map[string]any, replace bool) (*accounts.Record, error) {
+	rec := accounts.FromMap(m, "", c.now())
+	if rec.UID == "" {
+		return nil, fmt.Errorf("cannot determine uid")
+	}
+	if rec.AccessToken == "" {
+		return nil, fmt.Errorf("no accessToken")
+	}
+	if old := c.Pool.Get(rec.UID); old != nil {
+		if !replace {
+			return nil, fmt.Errorf("account %s already exists", rec.UID)
+		}
+		prev := old.Record()
+		if prev.Realm != rec.Realm && (realm.IsRaccoon(prev.Realm) || realm.IsRaccoon(rec.Realm) ||
+			realm.IsMistral(prev.Realm) || realm.IsMistral(rec.Realm) ||
+			realm.IsCustom(prev.Realm) || realm.IsCustom(rec.Realm)) {
+			return nil, fmt.Errorf("account %s belongs to another realm", rec.UID)
+		}
+		if realm.IsMistral(rec.Realm) || realm.IsCustom(rec.Realm) {
+			if _, exists := m["enabled"]; !exists {
+				rec.Enabled = prev.Enabled
+			}
+			if _, exists := m["tasksEnabled"]; !exists {
+				rec.TasksEnabled = prev.TasksEnabled
+			}
+			if _, exists := m["weight"]; !exists {
+				rec.Weight = prev.Weight
+			}
+			if _, exists := m["maxInflight"]; !exists {
+				rec.MaxInflight = prev.MaxInflight
+			}
+			if _, exists := m["note"]; !exists {
+				rec.Note = prev.Note
+			}
+			if _, exists := m["disabledModels"]; !exists {
+				rec.DisabledModels = prev.DisabledModels
+			}
+			rec.SharedBaseline = prev.SharedBaseline
+		}
+		rec.AddedAt, rec.Path = prev.AddedAt, prev.Path
+		if rec.Credits == nil {
+			rec.Credits = prev.Credits
+		}
+		if rec.LastCheckin == nil {
+			rec.LastCheckin = prev.LastCheckin
+		}
+		if rec.LastDailyChat == nil {
+			rec.LastDailyChat = prev.LastDailyChat
+		}
+		if rec.ProxySlot == "" {
+			rec.ProxySlot = prev.ProxySlot
+		}
+		if rec.ProxyLegacy == "" {
+			rec.ProxyLegacy = prev.ProxyLegacy
+		}
+	}
+	if c.Persist != nil {
+		if err := c.Persist(rec); err != nil {
+			return nil, err
+		}
+	}
+	return rec, nil
 }

@@ -143,10 +143,11 @@ func (h *Handler) messagesWhole(q *request, acc *pool.Account, cancel context.Ca
 	if res.err != nil {
 		markCollectedError(&ev, q.r)
 		ev.UpstreamCode, ev.RequestID, ev.Shape = streamFaultCode(res.err), q.requestID, q.shape
+		ev.UpstreamDiagnostic = codeArtsDiagnostic(res.err, "")
 		h.noteStreamAccountFault(acc, q.model, res.err)
 		h.emitWithLatency(q.r.Context(), ev)
 		if q.r.Context().Err() == nil {
-			writeAnthropicError(q.w, http.StatusBadGateway, "upstream stream aborted")
+			writeAnthropicError(q.w, http.StatusBadGateway, codeArtsDiagnostic(res.err, "upstream stream aborted"))
 		}
 		return
 	}
@@ -289,7 +290,7 @@ func (h *Handler) messagesStream(q *request, acc *pool.Account, cancelUp context
 	case clientClosed:
 	case streamErr != nil:
 		h.noteStreamAccountFault(acc, q.model, streamErr)
-		_, _ = bw.Write(anthropic.ErrorFrame("api_error", "upstream stream aborted"))
+		_, _ = bw.Write(anthropic.ErrorFrame("api_error", codeArtsDiagnostic(streamErr, "upstream stream aborted")))
 	case !sawContent && sawReasoning:
 		// Thinking without an answer is a failure, not a blank success.
 		reasoningOnly = true
@@ -315,7 +316,7 @@ func (h *Handler) messagesStream(q *request, acc *pool.Account, cancelUp context
 	}
 	ev := UsageEvent{At: q.start, Model: model, Account: acc.UID, KeyID: q.keyID, Stream: true, Outcome: outcome,
 		Status: status, Elapsed: time.Since(q.start), Usage: usageJSON(s.Usage()), Chunks: nChunks, Effort: q.effort(h),
-		UpstreamCode: streamFaultCode(streamErr), RequestID: q.requestID, Shape: q.shape}
+		UpstreamCode: streamFaultCode(streamErr), UpstreamDiagnostic: codeArtsDiagnostic(streamErr, ""), RequestID: q.requestID, Shape: q.shape}
 	if !firstAt.IsZero() {
 		ev.TTFT, ev.Gen = firstAt.Sub(q.start), lastAt.Sub(firstAt)
 	}

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, Button, Input, Segmented, Select, Space, Typography } from 'antd'
-import { get, post, type LoginPoll, type LoginStart, type Realm } from '../api'
+import { Alert, Button, Input, InputNumber, Segmented, Select, Space, Typography } from 'antd'
+import { get, post, type LoginPoll, type LoginStart, type Realm, type SettingsView } from '../api'
 import { CopyButton, Modal } from '../components/Modal'
+import { buildRealmOptions, isBuiltInRealm } from '../format'
 
 /**
  * Browser (OAuth device) login: the gateway asks the upstream for a state and
@@ -11,8 +12,35 @@ import { CopyButton, Modal } from '../components/Modal'
  */
 export function AddAccountModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient()
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
+  const customChannels = settings.data?.custom_channels ?? []
   const [realm, setRealm] = useState<Realm>('intl')
   const [platform, setPlatform] = useState('CLI')
+  const isCustom = !isBuiltInRealm(realm)
+  const activeCustom = customChannels.find((c) => c.id === realm)
+  const [customURL, setCustomURL] = useState('')
+  const [customKey, setCustomKey] = useState('')
+  const [customName, setCustomName] = useState('')
+  const [customInflight, setCustomInflight] = useState<number>(0)
+  const [customNote, setCustomNote] = useState('')
+  const addCustomAccount = useMutation({
+    mutationFn: () =>
+      post<{ ok: boolean; uid: string; nickname?: string; base_url?: string }>(
+        `/api/v2/custom-channels/${realm}/accounts/add`,
+        {
+          url: customURL.trim() || activeCustom?.default_base_url || '',
+          key: customKey.trim(),
+          name: customName.trim(),
+          max_inflight: customInflight,
+          note: customNote.trim(),
+        },
+      ),
+    onSuccess: () => {
+      setCustomKey('')
+      void qc.invalidateQueries({ queryKey: ['accounts'] })
+      void qc.invalidateQueries({ queryKey: ['accounts-summary'] })
+    },
+  })
   const start = useMutation({
     mutationFn: async () => {
       if (realm === 'raccoon') {
@@ -55,6 +83,28 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
   })
   // Pasting the official client's auth.json (or a bare token) works from any
   // deployment, including one behind a domain name.
+  // mistral has no login flow at all: an API key is the whole credential, and
+  // the operator picks which monthly allowance it should spend.
+  const [mistralKey, setMistralKey] = useState('')
+  const [mistralScope, setMistralScope] = useState<'vibe' | 'studio' | ''>('')
+  const [mistralName, setMistralName] = useState('')
+  const importMistral = useMutation({
+    mutationFn: () =>
+      post<{ ok: boolean; uid: string; nickname?: string; scope?: string; face_usd?: number }>(
+        '/api/v2/mistral/accounts/import',
+        {
+          key: mistralKey.trim(),
+          scope: mistralScope,
+          name: mistralName.trim(),
+        },
+      ),
+    onSuccess: () => {
+      setMistralKey('')
+      void qc.invalidateQueries({ queryKey: ['accounts'] })
+      void qc.invalidateQueries({ queryKey: ['accounts-summary'] })
+      void qc.invalidateQueries({ queryKey: ['models', 'mistral'] })
+    },
+  })
   const [tokenText, setTokenText] = useState('')
   const importToken = useMutation({
     mutationFn: () =>
@@ -95,23 +145,149 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                 ? '用华为云账号完成登录后，网关会自动领取 STS 凭据、写入账号，并拉取一次模型目录。'
                 : realm === 'raccoon'
                   ? '小浣熊走网页授权或粘贴登录态。登录成功后网关会拉一次模型目录，并顺带领取新手奖励。'
-                  : '用浏览器完成 WorkBuddy 登录后，账号会自动写进网关。国内版首次登录会顺带签到一次。'}
+                  : realm === 'mistral'
+                    ? 'Mistral 没有登录流程：直接粘贴 API Key，并选择这把 Key 花哪一份月度额度。'
+                    : isCustom
+                      ? '自定义渠道使用 Base URL + API Key 添加账号；如需批量导入 URL----KEY 文本请使用「导入」按钮。'
+                      : '用浏览器完成 WorkBuddy 登录后，账号会自动写进网关。国内版首次登录会顺带签到一次。'}
             </Typography.Paragraph>
             <div>
               <Typography.Text type="secondary">渠道</Typography.Text>
               <div style={{ marginTop: 4 }}>
-                <Segmented
+                <Select
+                  style={{ width: '100%' }}
                   value={realm}
-                  onChange={(v) => setRealm(v as Realm)}
-                  options={[
-                    { value: 'intl', label: '国际版' },
-                    { value: 'cn', label: '国内版' },
-                    { value: 'codearts', label: '华为 CodeArts' },
-                    { value: 'raccoon', label: '小浣熊' },
-                  ]}
+                  onChange={(v) => {
+                    setRealm(v as Realm)
+                    const ch = customChannels.find((c) => c.id === v)
+                    setCustomURL(ch?.default_base_url ?? '')
+                  }}
+                  options={buildRealmOptions(customChannels)}
                 />
               </div>
             </div>
+            {isCustom && (
+              <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                <div>
+                  <Typography.Text type="secondary">Base URL（自动拼接 /v1）</Typography.Text>
+                  <Input
+                    className="mono"
+                    placeholder={activeCustom?.default_base_url || 'https://zako.abq.asia'}
+                    value={customURL}
+                    onChange={(e) => setCustomURL(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <Typography.Text type="secondary">API Key</Typography.Text>
+                  <Input.Password
+                    className="mono"
+                    placeholder="sk-..."
+                    value={customKey}
+                    onChange={(e) => setCustomKey(e.target.value)}
+                    autoComplete="off"
+                  />
+                </div>
+                <Space style={{ width: '100%' }} wrap>
+                  <div style={{ width: 200 }}>
+                    <Typography.Text type="secondary">显示名称（可选）</Typography.Text>
+                    <Input value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="留空自动生成" />
+                  </div>
+                  <div style={{ width: 180 }}>
+                    <Typography.Text type="secondary">单账号并发（0 = 继承渠道）</Typography.Text>
+                    <InputNumber
+                      min={0}
+                      max={10000}
+                      style={{ width: '100%' }}
+                      value={customInflight}
+                      onChange={(v) => setCustomInflight(v ?? 0)}
+                    />
+                  </div>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <Typography.Text type="secondary">备注（可选）</Typography.Text>
+                    <Input value={customNote} onChange={(e) => setCustomNote(e.target.value)} />
+                  </div>
+                </Space>
+                <Space wrap>
+                  <Button
+                    size="small"
+                    type="primary"
+                    disabled={!customKey.trim() || (!customURL.trim() && !activeCustom?.default_base_url)}
+                    loading={addCustomAccount.isPending}
+                    onClick={() => addCustomAccount.mutate()}
+                  >
+                    添加自定义渠道账号
+                  </Button>
+                  {addCustomAccount.data && (
+                    <Typography.Text type="success">
+                      已添加：{addCustomAccount.data.nickname || addCustomAccount.data.uid}
+                    </Typography.Text>
+                  )}
+                  {addCustomAccount.error && (
+                    <Typography.Text type="danger">{(addCustomAccount.error as Error).message}</Typography.Text>
+                  )}
+                </Space>
+              </Space>
+            )}
+            {realm === 'mistral' && (
+              <div>
+                <Typography.Text type="secondary">
+                  粘贴 Mistral API Key（<span className="mono">mstrl_…</span>）
+                </Typography.Text>
+                <Input.Password
+                  className="mono"
+                  placeholder="mstrl_..."
+                  value={mistralKey}
+                  onChange={(e) => setMistralKey(e.target.value)}
+                  autoComplete="off"
+                />
+                <div style={{ marginTop: 10 }}>
+                  <Typography.Text type="secondary">这份 Key 花哪一份月度额度</Typography.Text>
+                  <div style={{ marginTop: 4 }}>
+                    <Segmented
+                      value={mistralScope}
+                      onChange={(v) => setMistralScope(v as 'vibe' | 'studio' | '')}
+                      options={[
+                        { value: '', label: '自动判断' },
+                        { value: 'vibe', label: 'Vibe $300' },
+                        { value: 'studio', label: '直连 $30' },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <Typography.Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 12 }}>
+                  两个额度都在月初刷新。选「自动判断」时网关按 Key 推断；填错也能在账号详情里改。
+                  Vibe 额度用完后，网关优先用直连额度继续服务，两边都为空才把账号冷却到月初。
+                </Typography.Paragraph>
+                <div style={{ marginTop: 10 }}>
+                  <Typography.Text type="secondary">备注名（可留空）</Typography.Text>
+                  <Input
+                    placeholder="例如 work-vibe / personal-api"
+                    value={mistralName}
+                    onChange={(e) => setMistralName(e.target.value)}
+                  />
+                </div>
+                <Space style={{ marginTop: 8 }} wrap>
+                  <Button
+                    size="small"
+                    type="primary"
+                    disabled={!mistralKey.trim()}
+                    loading={importMistral.isPending}
+                    onClick={() => importMistral.mutate()}
+                  >
+                    用这个 Key 添加
+                  </Button>
+                  {importMistral.data && (
+                    <Typography.Text type="success">
+                      已添加：{importMistral.data.nickname || importMistral.data.uid} ·{' '}
+                      {importMistral.data.scope === 'vibe' ? 'Vibe $300' : '直连 $30'}
+                    </Typography.Text>
+                  )}
+                  {importMistral.error && (
+                    <Typography.Text type="danger">{(importMistral.error as Error).message}</Typography.Text>
+                  )}
+                </Space>
+              </div>
+            )}
             {realm === 'raccoon' && (
               <div>
                 <Typography.Text type="secondary">
@@ -142,7 +318,7 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                 </Space>
               </div>
             )}
-            {realm !== 'codearts' && realm !== 'raccoon' && (
+            {realm !== 'codearts' && realm !== 'raccoon' && realm !== 'mistral' && !isCustom && (
               <div>
                 <Typography.Text type="secondary">登录身份</Typography.Text>
                 <Select
@@ -158,10 +334,12 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
             )}
             {start.isError && <Alert type="error" showIcon message={String(start.error)} />}
             <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
-              <Button onClick={onClose}>取消</Button>
-              <Button type="primary" loading={start.isPending} onClick={() => start.mutate()}>
-                开始登录
-              </Button>
+              <Button onClick={onClose}>{realm === 'mistral' || isCustom ? '关闭' : '取消'}</Button>
+              {realm !== 'mistral' && !isCustom && (
+                <Button type="primary" loading={start.isPending} onClick={() => start.mutate()}>
+                  开始登录
+                </Button>
+              )}
             </Space>
           </>
         )}

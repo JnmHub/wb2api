@@ -29,6 +29,7 @@ import (
 	"wb2api/internal/guards"
 	"wb2api/internal/jsonx"
 	"wb2api/internal/pool"
+	"wb2api/internal/pricing"
 	"wb2api/internal/quota"
 	"wb2api/internal/risk"
 	"wb2api/internal/store/accounts"
@@ -81,6 +82,8 @@ type Handler struct {
 	Degrade *shape.DegradeGate
 	// Catalog supplies per-model defaults (nil = none).
 	Catalog shape.Catalog
+	// Pricing supplies user-overridden model prices (nil = built-in defaults only).
+	Pricing *pricing.Store
 	// Persist stores a changed account record (nil = memory only).
 	Persist func(*accounts.Record) error
 
@@ -343,16 +346,26 @@ func extractSessionKey(r *http.Request, payload *jsonx.Obj) string {
 
 // request is the state of one client request across failover attempts.
 type request struct {
-	r                   *http.Request
-	w                   http.ResponseWriter
-	start               time.Time
-	payload             *jsonx.Obj
-	model               string
-	clientModel         string // the name the client asked for, when it is an alias or a chain head
-	chain               []string
-	chainPos            int
-	keyAccounts         []string
-	keyDenied           map[string]struct{}
+	r           *http.Request
+	w           http.ResponseWriter
+	start       time.Time
+	payload     *jsonx.Obj
+	model       string
+	clientModel string // the name the client asked for, when it is an alias or a chain head
+	chain       []string
+	chainPos    int
+	keyAccounts []string
+	keyDenied   map[string]struct{}
+	// keyMistralScope / mistralScope are the mistral budget a request may draw
+	// from: the first is the API key's binding, the second the request's own
+	// header (X-Mistral-Scope or ?scope=). Empty means "let the pool decide".
+	keyMistralScope  string
+	mistralScope     string
+	mistralPreferred string
+	// mistralSpent remembers which budgets this request already found empty, so
+	// a 402 switches to the other allowance once instead of bouncing between
+	// the two (see switchMistralScope).
+	mistralSpent        map[string]bool
 	stream              bool
 	keyID               string
 	realm               string
@@ -415,9 +428,11 @@ func (h *Handler) promptText(cfg settings.PromptConfig) string {
 
 func (h *Handler) reshape(q *request) {
 	cfg := h.Settings.PromptConfig()
+	mode, text := cfg.ResolvePromptFor(q.realm, q.model, h.promptText)
+	sanitize := cfg.SanitizeFor(q.realm)
 	q.shaped = shape.Build(q.payload, shape.Options{
-		PromptMode: cfg.Mode, PromptText: h.promptText(cfg),
-		Sanitize:         cfg.Sanitize,
+		PromptMode: mode, PromptText: text,
+		Sanitize:         sanitize,
 		Degraded:         h.degrade().Active(time.Now()),
 		PreserveContract: preserveContract(),
 		Catalog:          h.Catalog,
@@ -426,6 +441,21 @@ func (h *Handler) reshape(q *request) {
 		},
 	})
 	q.enc = map[string]*encoded{}
+}
+
+// channelPayload applies per-channel system-prompt sanitization and inline
+// prompt rules (channel / channel+model) for non-WorkBuddy channels.
+func (h *Handler) channelPayload(q *request, realmName string) *jsonx.Obj {
+	if q == nil || q.payload == nil || h == nil || h.Settings == nil {
+		if q == nil {
+			return nil
+		}
+		return q.payload
+	}
+	cfg := h.Settings.PromptConfig()
+	mode, text := cfg.ResolvePromptFor(realmName, q.model, h.promptText)
+	sanitize := cfg.SanitizeFor(realmName)
+	return shape.ApplyChannelPrompt(q.payload, mode, text, sanitize)
 }
 
 func preserveContract() bool {

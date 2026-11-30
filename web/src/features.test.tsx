@@ -1,0 +1,147 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { ModelsPage } from './models/ModelsPage'
+import { SettingsPage } from './settings/SettingsPage'
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
+function renderPage(ui: React.ReactElement) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>)
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+const baseSettings = {
+  realm: { current: 'intl', options: ['intl', 'cn', 'codearts', 'raccoon', 'mistral', 'zako'] },
+  custom_channels: [
+    {
+      id: 'zako',
+      name: 'Zako Relay',
+      enabled: true,
+      default_base_url: 'https://zako.abq.asia',
+      default_inflight: 16,
+      max_request_images: 8,
+      headers: { 'X-App': 'wb2api' },
+      models: [{ id: 'zako-pro', name: 'Zako Pro' }],
+      models_fetched_at: 1700000000,
+    },
+  ],
+  channel_inflight: {
+    overrides: {},
+    effective: { global: 0, intl: 0, cn: 0, codearts: 3, raccoon: 2, mistral: 100, zako: 16 },
+    defaults: { global: 0, intl: 0, cn: 0, codearts: 3, raccoon: 2, mistral: 100, zako: 16 },
+  },
+  keys: [],
+  auth_required: false,
+  limits: {
+    reserve_credits: { global: 0, intl: null, cn: null },
+  },
+  switches: {},
+  auto_switch_products: ['workbuddy'],
+  upstream: {
+    header_timeout_seconds: 120,
+    idle_timeout_seconds: 300,
+    codearts_history_limit_mib: 0,
+    raccoon_history_limit_mib: 0,
+    device_token_set: false,
+    device_token_file: '',
+  },
+  prompt: {
+    mode: 'passthrough',
+    file: '',
+    content: '',
+    sanitize: 'identity',
+    sanitize_by_realm: { zako: 'identity' },
+    rules: [
+      { id: 'r1', name: 'Zako Rule', realm: 'zako', model: 'zako-pro', mode: 'append', content: 'Always be concise.', enabled: true },
+    ],
+  },
+  credits_refresh_hours: 12,
+  window_probe: true,
+  quota_scan_models: [],
+  banned_models: [],
+  banned_substring: '',
+  daily_chat_web_attempts: 3,
+  daily_chat_web_timeout: 120,
+  ops_concurrency: 4,
+  ops_interval_ms: 0,
+  output_tps_limit: 0,
+  model_aliases: {},
+  models_only_available: false,
+  proxy_slots: [
+    { id: 'slot-1', name: 'HK-1', url: 'http://1.1.1.1:8080', enabled: true, ip: '', country: '', country_code: '', ip_type: '', isp: '', asn: '', probed_at: 0 },
+    { id: 'slot-2', name: 'JP-1', url: 'http://2.2.2.2:8080', enabled: true, ip: '', country: '', country_code: '', ip_type: '', isp: '', asn: '', probed_at: 0 },
+  ],
+  proxy_slot_counts: { 'slot-1': 5, 'slot-2': 5 },
+  catalog: [],
+}
+
+describe('New SettingsPage features', () => {
+  it('renders custom channels, concurrency table, per-channel sanitize, inline prompt rules, and proxy assign controls', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/v2/settings')) return json(baseSettings)
+      if (url.includes('/api/v2/agents')) return json({ clients: [], loopback: true, base_url: 'http://127.0.0.1:8080' })
+      if (url.includes('/api/v2/updates')) return json({ current_version: 'dev', enabled: false })
+      return json({}, 404)
+    }) as unknown as typeof fetch
+
+    renderPage(<SettingsPage />)
+    expect(await screen.findByText('自定义渠道（OpenAI 兼容 URL + Key）')).toBeInTheDocument()
+    expect(screen.getByText('Zako Relay')).toBeInTheDocument()
+    expect(screen.getByText('单账号并发限制')).toBeInTheDocument()
+    expect(screen.getAllByText('100').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('系统提示词净化（按渠道独立配置）')).toBeInTheDocument()
+    expect(screen.getByText('系统提示词规则（支持多条、直接在线编写）')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('Always be concise.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /分配代理/ })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /按渠道取消代理/ })).toBeEnabled()
+
+    // Select one proxy slot and verify assign button activates.
+    const cb = screen.getByRole('checkbox', { name: '选择代理 slot-1' })
+    fireEvent.click(cb)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /分配代理 \(1\)/ })).toBeEnabled()
+    })
+  })
+})
+
+describe('ModelsPage custom pricing modal', () => {
+  it('opens pricing modal and posts manual pricing policy', async () => {
+    let postedBody: unknown = null
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/v2/settings')) return json(baseSettings)
+      if (url.includes('/api/v2/models/cooldowns')) return json({ models: [], enabled: {} })
+      if (url.includes('/api/v2/models?realm=')) {
+        return json({
+          realm: 'intl',
+          source: 'bundled',
+          fetched_at: 1700000000,
+          models: [{ id: 'gpt-5.4', name: 'GPT 5.4', price_usd_per_mtok: { in: 1.5, out: 6.0 } }],
+        })
+      }
+      if (url.includes('/api/v2/pricing/policy') && init?.method === 'POST') {
+        postedBody = JSON.parse(String(init.body))
+        return json({ policies: {} })
+      }
+      return json({}, 404)
+    }) as unknown as typeof fetch
+
+    renderPage(<ModelsPage />)
+    const editBtn = await screen.findByRole('button', { name: '修改 gpt-5.4 定价' })
+    fireEvent.click(editBtn)
+    expect(await screen.findByText(/修改模型定价/)).toBeInTheDocument()
+    const saveBtn = screen.getByRole('button', { name: '保存定价' })
+    fireEvent.click(saveBtn)
+    await waitFor(() => {
+      expect(postedBody).toMatchObject({ model: 'gpt-5.4', mode: 'manual', input: 1.5, output: 6 })
+    })
+  })
+})

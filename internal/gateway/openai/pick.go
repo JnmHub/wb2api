@@ -5,6 +5,7 @@ import (
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -18,6 +19,26 @@ func (h *Handler) pickAccount(q *request) *pool.Account {
 	better := h.betterAccount
 	if realm.IsCodeArts(q.realm) {
 		better = nil // keep the most recent admitted account when it is healthy
+	}
+	// The mistral channel keeps two budgets (Vibe $300 / Studio $30) in one
+	// realm; the request's or key's pin decides which may serve, and the
+	// preferred one is drained first. Applied here so the remaining policy
+	// (weights, cooldowns, affinity, capacity) runs unchanged.
+	if realm.IsMistral(q.realm) {
+		scope := h.mistralScopeFor(q)
+		preferred, exclude := h.Pool.MistralExclusions(scope, nil)
+		q.mistralPreferred = preferred
+		if len(exclude) > 0 {
+			// keyDenied outlives one pick: keep the exclusion in a reason field
+			// so a later re-pick (after a retry) does not re-admit another
+			// budget's key by accident.
+			if q.keyDenied == nil {
+				q.keyDenied = map[string]struct{}{}
+			}
+			for uid := range exclude {
+				q.keyDenied[uid] = struct{}{}
+			}
+		}
 	}
 	candidates := h.capacityCandidates(q)
 	counts := h.loadOccupancy(q, candidates, false)
@@ -94,6 +115,8 @@ func accountAllowsModel(rec *accounts.Record, model string) bool {
 		return codeArtsAllowsModel(rec, model)
 	case realm.Raccoon:
 		return raccoon.AllowsModel(rec, model)
+	case realm.Mistral:
+		return mistral.AllowsModel(mistral.ModelsDiscovered(rec), model)
 	default:
 		return true
 	}
@@ -106,6 +129,15 @@ func (h *Handler) normaliseModelName(q *request) {
 	}
 	if realm.IsRaccoon(q.realm) {
 		if canonical := raccoon.WireName(q.model); canonical != q.model {
+			if q.clientModel == "" {
+				q.clientModel = q.model
+			}
+			q.model = canonical
+		}
+		return
+	}
+	if realm.IsMistral(q.realm) {
+		if canonical := mistral.WireName(q.model); canonical != q.model {
 			if q.clientModel == "" {
 				q.clientModel = q.model
 			}

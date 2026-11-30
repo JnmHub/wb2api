@@ -136,6 +136,110 @@ func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 	return out
 }
 
+const (
+	// maxDeepSeekOutputTokens caps any raised output budget so we never exceed
+	// the upstream DeepSeek Flash ceiling.
+	maxDeepSeekOutputTokens = 128000
+	// defaultLowEffortMaxTokensThreshold is the upper bound of an explicit small
+	// client max_tokens budget that triggers default low reasoning effort when
+	// the caller left thinking unspecified.
+	defaultLowEffortMaxTokensThreshold = 16384
+)
+
+// BudgetPolicy adjusts output-token floor and default thinking effort for
+// Raccoon DeepSeek thinking models so small client max_tokens caps do not get
+// consumed by default reasoning before any answer is produced.
+type BudgetPolicy struct {
+	MinMaxTokens     int
+	DefaultLowEffort bool
+}
+
+func hasExplicitThinking(obj *jsonx.Obj) bool {
+	if obj == nil {
+		return false
+	}
+	for _, field := range reasoningFields {
+		v, ok := obj.Lookup(field)
+		if !ok || v == nil {
+			continue
+		}
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func positiveIntField(obj *jsonx.Obj, key string) (int, bool) {
+	if obj == nil {
+		return 0, false
+	}
+	v, ok := obj.Lookup(key)
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch t := v.(type) {
+	case int:
+		return t, t > 0
+	case int64:
+		return int(t), t > 0
+	case float64:
+		n := int(t)
+		return n, t > 0 && float64(n) == t
+	case json.Number:
+		if n, err := t.Int64(); err == nil && n > 0 {
+			return int(n), true
+		}
+		if f, err := t.Float64(); err == nil && f > 0 && float64(int(f)) == f {
+			return int(f), true
+		}
+	}
+	return 0, false
+}
+
+// applyBudgetPolicy mutates the already-cloned outbound object for Raccoon
+// DeepSeek thinking models according to policy. Callers with explicit thinking
+// parameters always keep their original setting.
+func applyBudgetPolicy(raw, out *jsonx.Obj, model string, policy BudgetPolicy) {
+	if out == nil || family(model) != "thinking" {
+		return
+	}
+	if policy.MinMaxTokens <= 0 && !policy.DefaultLowEffort {
+		return
+	}
+	floor := policy.MinMaxTokens
+	if floor > maxDeepSeekOutputTokens {
+		floor = maxDeepSeekOutputTokens
+	}
+	maxTok, hasMaxTok := positiveIntField(out, "max_tokens")
+	maxComp, hasMaxComp := positiveIntField(out, "max_completion_tokens")
+	origCap := 0
+	if hasMaxTok {
+		origCap = maxTok
+	}
+	if hasMaxComp && (origCap == 0 || maxComp < origCap) {
+		origCap = maxComp
+	}
+	if floor > 0 {
+		switch {
+		case hasMaxTok || hasMaxComp:
+			if hasMaxTok && maxTok < floor {
+				out.Set("max_tokens", floor)
+			}
+			if hasMaxComp && maxComp < floor {
+				out.Set("max_completion_tokens", floor)
+			}
+		default:
+			out.Set("max_tokens", floor)
+		}
+	}
+	if policy.DefaultLowEffort && !hasExplicitThinking(raw) && !hasExplicitThinking(out) &&
+		origCap > 0 && origCap <= defaultLowEffortMaxTokensThreshold {
+		out.Set("reasoning_effort", "low")
+	}
+}
+
 // PrepareBody renders the chat request body for one attempt.
 //
 // stream is forced to true: the gateway always consumes the upstream as an SSE
@@ -154,10 +258,17 @@ func PrepareBodyWithHistoryLimit(payload *jsonx.Obj, model string, limit int) ([
 
 // PrepareBodyWithHistoryAccounting also estimates the input tokens removed by the history limit.
 func PrepareBodyWithHistoryAccounting(payload *jsonx.Obj, model string, limit int) ([]byte, int, error) {
+	return PrepareBodyWithOptions(payload, model, limit, BudgetPolicy{})
+}
+
+// PrepareBodyWithOptions renders the outbound body with optional history limit
+// and DeepSeek output-budget defaults.
+func PrepareBodyWithOptions(payload *jsonx.Obj, model string, limit int, policy BudgetPolicy) ([]byte, int, error) {
 	out := NormalizeBody(payload, model)
 	if out == nil {
 		out = jsonx.NewObj()
 	}
+	applyBudgetPolicy(payload, out, model, policy)
 	out.Set("stream", true)
 	if model != "" {
 		// Always write the resolved wire id: the client may have named an alias

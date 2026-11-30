@@ -1,9 +1,13 @@
 import { useState } from 'react'
-import { Button, Segmented, Space, Typography } from 'antd'
+import { useQuery } from '@tanstack/react-query'
+import { Button, Select, Space, Typography } from 'antd'
+import { get, type SettingsView } from '../api'
 import { Modal, Toggle } from '../components/Modal'
+import { buildRealmOptions } from '../format'
 
 /** Download the accounts as the gateway's own JSON export. */
 export function ExportModal({ onClose, uids = [] }: { onClose: () => void; uids?: string[] }) {
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
   const [realm, setRealm] = useState('')
   const [secrets, setSecrets] = useState(true)
   const p = new URLSearchParams()
@@ -20,19 +24,14 @@ export function ExportModal({ onClose, uids = [] }: { onClose: () => void; uids?
             : '导出成 JSON 文件，可以再导入到本网关。旧版 Python 网关仅支持 WorkBuddy 账号。'}
         </Typography.Paragraph>
         <div>
-          <Typography.Text type="secondary">区域</Typography.Text>
+          <Typography.Text type="secondary">区域 / 渠道</Typography.Text>
           <div style={{ marginTop: 4 }}>
-            <Segmented
+            <Select
+              style={{ width: '100%' }}
               value={realm}
               onChange={(v) => setRealm(String(v))}
               disabled={uids.length > 0}
-              options={[
-                { value: '', label: '全部' },
-                { value: 'intl', label: '国际版' },
-                { value: 'cn', label: '国内版' },
-                { value: 'codearts', label: '华为 CodeArts' },
-                { value: 'raccoon', label: '小浣熊' },
-              ]}
+              options={[{ value: '', label: '全部渠道' }, ...buildRealmOptions(settings.data?.custom_channels)]}
             />
           </div>
         </div>
