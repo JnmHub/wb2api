@@ -42,9 +42,12 @@ func (s *Scheduler) stalest(ttl time.Duration, now time.Time) *pool.Account {
 			}
 		case realm.Family(a.Realm) == "workbuddy":
 			// WorkBuddy intl/cn accounts use the billing balance endpoint.
+		case realm.IsCustom(a.Realm):
+			if s.CustomBalance == nil {
+				continue
+			}
 		default:
-			// Mistral and custom OpenAI-compatible channels have no WorkBuddy
-			// credits endpoint; never sweep them here.
+			// Mistral has no WorkBuddy credits endpoint; never sweep it here.
 			continue
 		}
 		s.mu.Lock()
@@ -124,6 +127,8 @@ func (s *Scheduler) fetchCredits(ctx context.Context, acc *pool.Account) ops.Res
 		_, err = s.Channel.(codeArtsBalance).Balance(ctx, acc)
 	case realm.Family(acc.Realm) == "workbuddy":
 		return s.Ops.FetchCredits(ctx, acc)
+	case realm.IsCustom(acc.Realm) && s.CustomBalance != nil:
+		err = s.CustomBalance(ctx, acc)
 	default:
 		return ops.Result{Error: "该渠道不支持积分刷新"}
 	}

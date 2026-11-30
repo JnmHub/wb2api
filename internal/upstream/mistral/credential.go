@@ -104,10 +104,20 @@ func ScopeOfRecord(rec *accounts.Record) string {
 // FaceUSDOf resolves the monthly allowance of the key's budget.
 func FaceUSDOf(rec *accounts.Record) float64 {
 	fields := MistralFields(rec)
+	scope := ScopeOfRecord(rec)
 	if face, ok := mistralFloatOf(fields, "faceUsd", "face_usd", "face"); ok && face > 0 {
+		// Heal records whose scope was switched by older builds that updated
+		// "scope" without updating "faceUsd" (leaving e.g. scope="vibe" with
+		// the default Studio $30 allowance, or scope="studio" with Vibe $300).
+		if scope == ScopeVibe && face == DefaultFaceStudio {
+			return DefaultFaceVibe
+		}
+		if scope == ScopeStudio && face == DefaultFaceVibe {
+			return DefaultFaceStudio
+		}
 		return face
 	}
-	if ScopeOfRecord(rec) == ScopeVibe {
+	if scope == ScopeVibe {
 		return DefaultFaceVibe
 	}
 	return DefaultFaceStudio

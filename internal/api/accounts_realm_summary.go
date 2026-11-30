@@ -72,12 +72,10 @@ type MistralScopeRow struct {
 // realmUnit is the wording each channel's number deserves.
 func realmUnit(r string) string {
 	switch {
-	case realm.IsMistral(r):
+	case realm.IsMistral(r), realm.IsCustom(r):
 		return "USD 额度"
 	case realm.IsCodeArts(r):
 		return "积分（签到）"
-	case realm.IsCustom(r):
-		return "自定义渠道"
 	}
 	return "积分"
 }
@@ -135,7 +133,16 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 				row.Zero++
 			}
 			if row.Mistral == nil {
-				row.Mistral = &MistralRealmDetail{RefreshAt: mistralMonthStart(now).Unix()}
+				// Always seed both Mistral budgets in canonical order (Vibe $300
+				// then 直连 $30) so the channel card renders two progress bars
+				// even when one budget currently has 0 keys.
+				row.Mistral = &MistralRealmDetail{
+					Scopes: []MistralScopeRow{
+						{Scope: mistral.ScopeVibe, Label: mistral.ScopeLabel(mistral.ScopeVibe)},
+						{Scope: mistral.ScopeStudio, Label: mistral.ScopeLabel(mistral.ScopeStudio)},
+					},
+					RefreshAt: mistralMonthStart(now).Unix(),
+				}
 			}
 			scope := mistral.ScopeOfRecord(rec)
 			var target *MistralScopeRow
@@ -189,6 +196,7 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 	for _, r := range realmOrder {
 		if rows[r] != nil && rows[r].seen {
 			row := rows[r].row
+			finalizeMistralRealmRow(&row)
 			// The mistral row reports USD: label the zeros honestly rather
 			// than printing "0 积分" for a channel that never had credits.
 			out = append(out, row)
@@ -205,7 +213,12 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 			known = known || o == r
 		}
 		if !known {
-			out = append(out, v.row)
+			row := v.row
+			if realm.IsCustom(row.Realm) && row.BalanceKnown {
+				row.Remain = round2(row.Remain)
+				row.Available = round2(row.Available)
+			}
+			out = append(out, row)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -225,6 +238,30 @@ func realmIndex(r string) int {
 		}
 	}
 	return len(realmOrder)
+}
+
+func finalizeMistralRealmRow(row *RealmRow) {
+	if row == nil || row.Mistral == nil {
+		return
+	}
+	row.Remain = round2(row.Remain)
+	row.Available = round2(row.Available)
+	preferred := ""
+	anyReady := false
+	for i := range row.Mistral.Scopes {
+		s := &row.Mistral.Scopes[i]
+		s.FaceUSD = round2(s.FaceUSD)
+		s.SpentUSD = round2(s.SpentUSD)
+		s.LeftUSD = round2(s.LeftUSD)
+		if s.Ready > 0 {
+			anyReady = true
+			if preferred == "" {
+				preferred = s.Scope
+			}
+		}
+	}
+	row.Mistral.Preferred = preferred
+	row.Mistral.AllExhausted = row.Total > 0 && !anyReady && row.Zero > 0 && row.Remain <= 0
 }
 
 // realmKeys counts the API keys bound to each channel, for the "N 个 Key" tag.

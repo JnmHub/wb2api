@@ -24,6 +24,7 @@ import (
 	"wb2api/internal/refresh"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/custom"
 	"wb2api/internal/upstream/mistral"
 )
@@ -51,6 +52,8 @@ type Accounts struct {
 	// Prober tests an account with a real request. Either may be nil.
 	Ops    *ops.Client
 	Prober Prober
+	// Up leases proxy-aware HTTP clients for custom channel balance queries.
+	Up *upstream.Manager
 
 	// CodeArts is the Huawei Cloud channel's operations service (nil = channel
 	// disabled). Discovery, check-in and the model catalogue live there.
@@ -216,10 +219,11 @@ func shortID(uid string) string {
 // the raw billing document.
 func summarizeCredits(c map[string]any) map[string]any {
 	out := map[string]any{}
-	// remain/total/used/… are the WorkBuddy/Huawei shape; available/wallets/
+	// remain/total/used/… are the WorkBuddy/Huawei/custom shape; available/wallets/
 	// unit/at carry the raccoon credit buckets through to the drawer unchanged.
 	for _, k := range []string{"remain", "total", "used", "updatedAt", "updated_at",
-		"plan", "reset", "source", "available", "unit", "wallets", "subscription", "at"} {
+		"plan", "reset", "source", "available", "unit", "wallets", "subscription", "at",
+		"unlimited", "platform", "endpoint"} {
 		if v, ok := c[k]; ok {
 			out[k] = v
 		}
@@ -857,8 +861,8 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 		return update(func(r *accounts.Record) { r.ProxySlot = s }), nil
 	case "set_mistral_scope":
 		// Which budget a key spends from. Written into the record's provider
-		// metadata so routing (pool.EligibleScopes) reads it without a second
-		// lookup.
+		// metadata together with that scope's monthly face allowance so both
+		// routing (pool.EligibleScopes) and budget views stay in sync.
 		scope, err := pool.ParseScope(strOf(b.Params, "scope"))
 		if err != nil {
 			return nil, err
@@ -870,9 +874,11 @@ func (a *Accounts) batchFn(b batchReq) (jobs.Func, error) {
 			*r = *mistral.WithMistralFields(r, func(fields map[string]any) {
 				if scope == "" {
 					delete(fields, "scope")
+					delete(fields, "faceUsd")
 					return
 				}
 				fields["scope"] = scope
+				fields["faceUsd"] = mistral.FaceFor(scope)
 			})
 		}), nil
 	case "set_product":

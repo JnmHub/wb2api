@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Card, Checkbox, Col, Divider, Input, InputNumber, Row, Select, Space, Switch, Tag, Typography } from 'antd'
-import { Plus, Trash2 } from 'lucide-react'
+import { Alert, Button, Card, Checkbox, Col, Divider, Input, InputNumber, Popconfirm, Progress, Row, Select, Space, Switch, Tag, Typography } from 'antd'
+import { Download, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ApiError, get, patch, post, type PromptRule, type SettingsView, type UpdateStatus } from '../api'
 import { buildRealmOptions, getRealmLabel, isBuiltInRealm } from '../format'
 import { Toggle } from '../components/Modal'
@@ -43,7 +43,7 @@ const switchInfo: { key: string; label: string; hint: string }[] = [
   { key: 'daily_chat_web_retry', label: '网页会话失败重试', hint: '会话没在首轮等待时间内跑完时再试，等待时间每轮翻倍（首轮 120s → 240s → 480s），默认开启。' },
   { key: 'enable_anthropic_messages', label: '启用 Anthropic Messages（/v1/messages）', hint: '网关会忽略 cache_control，可能多耗积分，默认关闭。' },
   { key: 'auth_disabled', label: '关闭 API Key 校验', hint: '危险：任何能访问端口的人都能使用你的账号。仅限可信内网。' },
-  { key: 'update_check_enabled', label: '启用更新检查', hint: '每天最多查一次 GitHub Releases；只读，不下载、不替换、不重启。默认关闭。' },
+  { key: 'update_check_enabled', label: '启用自动更新检查', hint: '后台每天最多自动检查一次 GitHub Releases；实际更新仅在下方手动点击「一键无缝更新」时触发。默认关闭。' },
 ]
 
 export function SettingsPage() {
@@ -473,34 +473,172 @@ function ModelRoutingSection({ s }: { s: SettingsView }) {
   )
 }
 
+const applyStageLabel: Record<string, string> = {
+  downloading: '正在下载新版本二进制',
+  verifying: '正在校验 SHA-256 与文件签名',
+  installing: '正在原子安装新版本',
+  draining: '正在等待在途请求完成（不中断连接）',
+  restarting: '正在无缝热切换至新版本',
+  done: '更新完成',
+  error: '更新失败',
+}
+
 function UpdatesSection() {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['updates'], queryFn: () => get<UpdateStatus>('/api/v2/updates'), retry: false, refetchInterval: 60_000 })
+  const [waitingRestart, setWaitingRestart] = useState(false)
+  const [upgradedTo, setUpgradedTo] = useState<string | null>(null)
+  const baselineVersion = useRef<string>('')
+
+  const q = useQuery({
+    queryKey: ['updates'],
+    queryFn: () => get<UpdateStatus>('/api/v2/updates'),
+    retry: false,
+    refetchInterval: (query) => {
+      const data = query.state.data
+      if (waitingRestart || data?.applying || data?.apply_stage === 'restarting') {
+        return 1200
+      }
+      return 60_000
+    },
+  })
   const check = useMutation({
     mutationFn: () => post<UpdateStatus>('/api/v2/updates/check', {}),
     onSuccess: (st) => qc.setQueryData(['updates'], st),
   })
+  const apply = useMutation({
+    mutationFn: (opts?: { version?: string; force?: boolean }) => post<UpdateStatus>('/api/v2/updates/apply', opts ?? {}),
+    onSuccess: (st) => {
+      baselineVersion.current = st.current_version
+      setUpgradedTo(null)
+      setWaitingRestart(true)
+      qc.setQueryData(['updates'], st)
+    },
+  })
   const st = q.data
+
+  useEffect(() => {
+    if (!waitingRestart || !st) return
+    if (st.apply_stage === 'error') {
+      setWaitingRestart(false)
+      return
+    }
+    if (baselineVersion.current && st.current_version !== baselineVersion.current && !st.applying) {
+      setWaitingRestart(false)
+      setUpgradedTo(st.current_version)
+      const timer = window.setTimeout(() => window.location.reload(), 1800)
+      return () => window.clearTimeout(timer)
+    }
+  }, [waitingRestart, st])
+
+  const hasNewer = Boolean(st?.update_available)
+  const canApply = Boolean(st?.can_self_update && st?.latest_version && (hasNewer || st.current_version !== st.latest_version))
+  const isApplying = Boolean(st?.applying || waitingRestart)
+  const deployLabel = st?.deploy_mode === 'docker' ? 'Docker 容器' : '二进制部署'
+
   return (
     <Card
-      title="更新检查"
+      title="版本与一键更新"
       extra={
-        <Button size="small" loading={check.isPending} onClick={() => check.mutate()}>
-          立即检查
-        </Button>
+        <Space size={8}>
+          <Button size="small" icon={<RefreshCw size={14} />} loading={check.isPending} disabled={isApplying} onClick={() => check.mutate()}>
+            立即检查
+          </Button>
+          {st?.can_self_update && (
+            <Popconfirm
+              title={`确认无缝更新至 ${st.latest_tag || st.latest_version || '最新版本'}？`}
+              description={
+                st.deploy_mode === 'docker'
+                  ? '将下载并校验 SHA-256，把新版本写入持久目录后平滑排空在途请求并热切换进程（不退出容器、不中断当前请求）。'
+                  : '将下载并校验 SHA-256，原子替换二进制后平滑排空在途请求并无缝切换（不中断当前请求）。'
+              }
+              okText="立即更新"
+              cancelText="取消"
+              disabled={!canApply || isApplying}
+              onConfirm={() =>
+                apply.mutate({
+                  version: st.latest_tag || st.latest_version || '',
+                  force: !hasNewer,
+                })
+              }
+            >
+              <Button
+                type={hasNewer ? 'primary' : 'default'}
+                size="small"
+                icon={<Download size={14} />}
+                loading={apply.isPending || isApplying}
+                disabled={!canApply}
+              >
+                {hasNewer ? `一键更新 ${st.latest_tag || st.latest_version}` : '一键无缝更新'}
+              </Button>
+            </Popconfirm>
+          )}
+        </Space>
       }
     >
-      <Typography.Paragraph type="secondary">
-        只查询 GitHub Releases 并显示版本，不会下载或替换任何文件。默认关闭；开启后后台每天最多检查一次。
+      <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
+        兼容 <b>Docker 部署</b> 与 <b>二进制部署</b>：更新时先下载并严格校验 SHA-256，随后保留监听端口、等待在途请求完成再无缝热切换进程，不中断服务。
       </Typography.Paragraph>
-      {q.isError && <Typography.Text type="secondary">更新检查接口不可用。</Typography.Text>}
+      {q.isError && !waitingRestart && <Typography.Text type="secondary">更新检查接口不可用。</Typography.Text>}
+      {apply.isError && (
+        <Alert type="error" showIcon style={{ marginBottom: 10 }} message="发起更新失败" description={String(apply.error)} />
+      )}
+      {upgradedTo && (
+        <Alert
+          type="success"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message={`已无缝更新至 v${upgradedTo}`}
+          description="新版本已上线，正在刷新控制台页面…"
+          action={
+            <Button size="small" type="primary" onClick={() => window.location.reload()}>
+              立即刷新
+            </Button>
+          }
+        />
+      )}
+      {st?.apply_stage === 'error' && st.apply_error && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message="更新失败（当前运行中的服务未受影响）"
+          description={st.apply_error}
+        />
+      )}
+      {isApplying && (
+        <div style={{ marginBottom: 12 }}>
+          <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 4 }}>
+            <Typography.Text strong>
+              {waitingRestart && q.isError
+                ? '正在等待新版本上线…'
+                : applyStageLabel[st?.apply_stage || 'downloading'] ?? '正在更新…'}
+              {st?.apply_target ? ` (${st.apply_target})` : ''}
+            </Typography.Text>
+            <Typography.Text type="secondary" className="mono">
+              {st?.apply_progress ?? 0}%
+            </Typography.Text>
+          </Space>
+          <Progress percent={waitingRestart && q.isError ? 100 : (st?.apply_progress ?? 0)} status="active" showInfo={false} size="small" />
+          {(st?.apply_detail || (waitingRestart && q.isError)) && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {waitingRestart && q.isError ? '进程正在热切换并接管监听端口，几秒后自动恢复连接…' : st?.apply_detail}
+            </Typography.Text>
+          )}
+        </div>
+      )}
       {st && (
-        <Space wrap size={[12, 6]}>
-          <Typography.Text>当前版本 {st.current_version}</Typography.Text>
+        <Space wrap size={[10, 6]}>
+          <Typography.Text>当前版本 <span className="mono">{st.current_version}</span></Typography.Text>
+          <Tag color={st.deploy_mode === 'docker' ? 'blue' : 'default'}>{deployLabel}</Tag>
+          {st.platform && <Tag className="mono">{st.platform}</Tag>}
           {st.latest_version && (
             <Typography.Text>
-              最新 {st.latest_version}
-              {st.update_available && <Tag color="warning" style={{ marginLeft: 6 }}>有新版本</Tag>}
+              最新 <span className="mono">{st.latest_version}</span>
+              {st.update_available ? (
+                <Tag color="warning" style={{ marginLeft: 6 }}>有新版本</Tag>
+              ) : (
+                <Tag color="success" style={{ marginLeft: 6 }}>已是最新</Tag>
+              )}
             </Typography.Text>
           )}
           <Typography.Text type="secondary">{st.last_attempt ? `上次检查 ${st.last_attempt}` : '尚未检查'}</Typography.Text>

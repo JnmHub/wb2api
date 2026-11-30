@@ -381,12 +381,24 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                 { key: 'realm', label: '区域', children: getRealmLabel(a.realm, customChannels) },
                 { key: 'expires', label: 'Token 有效期', children: until(a.expires_at) },
                 { key: 'today', label: '今日', children: `${num(a.today.requests)} 次 · ${tokens(a.today.tokens)} tokens` },
-                ...(a.credits && (a.credits.remain != null || a.credits.total != null)
+                ...(a.credits && (a.credits.remain != null || a.credits.total != null || a.credits.unlimited)
                   ? [
                       {
                         key: 'credits',
-                        label: '积分',
-                        children: (
+                        label: isCustom || a.credits.unit === 'USD' ? '余额（USD）' : '积分',
+                        children: isCustom || a.credits.unit === 'USD' ? (
+                          <span>
+                            {a.credits.unlimited ? (
+                              <Tag color="green">无限额度</Tag>
+                            ) : a.credits.total != null && a.credits.total > 0 ? (
+                              <span className="mono">{`${usd(a.credits.remain ?? 0)} / ${usd(a.credits.total)}`}</span>
+                            ) : (
+                              <span className="mono">{usd(a.credits.remain ?? 0)}</span>
+                            )}
+                            {a.credits.platform ? <Tag style={{ marginLeft: 6 }}>{a.credits.platform}</Tag> : null}
+                            {a.credits.plan ? ` · ${a.credits.plan}` : ''}
+                          </span>
+                        ) : (
                           <span>
                             {a.credits.total != null
                               ? `${credit(a.credits.remain)} / ${credit(a.credits.total)}`
@@ -457,11 +469,9 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
 
             <Divider style={{ margin: '4px 0' }}>账号操作</Divider>
             <Space wrap size={[6, 6]}>
-              {!isCustom && (
-                <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
-                  刷新积分
-                </Button>
-              )}
+              <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
+                {isCustom ? '刷新余额' : '刷新积分'}
+              </Button>
               {(a.realm === 'cn' || a.realm === 'codearts' || a.realm === 'raccoon') && (
                 <Button size="small" loading={busy === 'checkin'} disabled={!!busy} onClick={() => runAction('checkin')}>
                   签到

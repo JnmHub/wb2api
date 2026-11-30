@@ -1,7 +1,7 @@
-// Package updates discovers new releases of the gateway on GitHub. It only
-// reads: it never downloads, unpacks, replaces or restarts anything. The check
-// is opt-in (settings.update_check_enabled) and runs at most once a day in the
-// background, with a manual "check now" that bypasses both gates.
+// Package updates discovers new releases of the gateway on GitHub and supports
+// verified, zero-downtime self-updates across both standalone binary and Docker
+// deployments. Background discovery remains opt-in (settings.update_check_enabled);
+// applying an update only happens when explicitly triggered by an operator.
 package updates
 
 import (
@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,24 @@ type Status struct {
 	RepoURL         string  `json:"repo_url"`
 	PublishedAt     string  `json:"published_at"`
 	Skipped         string  `json:"skipped,omitempty"`
+
+	// Self-update capabilities and live apply state.
+	DeployMode    string `json:"deploy_mode"`
+	Platform      string `json:"platform"`
+	AssetName     string `json:"asset_name,omitempty"`
+	CanSelfUpdate bool   `json:"can_self_update"`
+	Applying      bool   `json:"applying"`
+	ApplyStage    string `json:"apply_stage,omitempty"`
+	ApplyProgress int    `json:"apply_progress,omitempty"`
+	ApplyTarget   string `json:"apply_target,omitempty"`
+	ApplyDetail   string `json:"apply_detail,omitempty"`
+	ApplyError    string `json:"apply_error,omitempty"`
+}
+
+type releaseAsset struct {
+	Name        string
+	DownloadURL string
+	Size        int64
 }
 
 type release struct {
@@ -58,9 +77,10 @@ type release struct {
 	Published  string
 	Prerelease bool
 	Draft      bool
+	Assets     []releaseAsset
 }
 
-// Checker performs the discovery.
+// Checker performs release discovery and optional verified self-updates.
 type Checker struct {
 	Repo    string
 	Current string
@@ -73,10 +93,26 @@ type Checker struct {
 	WebBase string
 	Client  *http.Client
 
+	// Self-update dependencies (optional; nil disables in-place apply).
+	DataDir        string
+	DownloadClient *http.Client
+	OnUpgrade      func(targetBin string) error
+	ExecPath       func() (string, error)
+	// PlatformOverride ("linux/amd64", "windows/amd64", ...) overrides runtime GOOS/GOARCH in tests.
+	PlatformOverride string
+
 	mu       sync.Mutex
 	checking bool
 	last     *Status
 	lastErr  string
+
+	applying      bool
+	applyStage    string
+	applyProgress int
+	applyTarget   string
+	applyDetail   string
+	applyError    string
+	lastAssets    map[string][]releaseAsset
 }
 
 func (c *Checker) now() time.Time {
@@ -129,7 +165,17 @@ func (c *Checker) current() string {
 
 // Status reads the persisted state without running a check.
 func (c *Checker) Status() Status {
-	st := Status{CurrentVersion: c.current(), Enabled: c.enabled(), RepoURL: c.webBase() + "/" + c.repo()}
+	goos, goarch := c.targetPlatform()
+	asset := AssetNameFor(goos, goarch)
+	st := Status{
+		CurrentVersion: c.current(),
+		Enabled:        c.enabled(),
+		RepoURL:        c.webBase() + "/" + c.repo(),
+		DeployMode:     DetectDeployMode(),
+		Platform:       goos + "/" + goarch,
+		AssetName:      asset,
+		CanSelfUpdate:  c.OnUpgrade != nil && asset != "",
+	}
 	if c.Store != nil {
 		rec := c.Store.UpdateCheckState()
 		st.LastAttempt, _ = rec["last_attempt"].(string)
@@ -149,8 +195,23 @@ func (c *Checker) Status() Status {
 	}
 	st.LastError = c.lastErr
 	st.Checking = c.checking
+	st.Applying = c.applying
+	st.ApplyStage = c.applyStage
+	st.ApplyProgress = c.applyProgress
+	st.ApplyTarget = c.applyTarget
+	st.ApplyDetail = c.applyDetail
+	st.ApplyError = c.applyError
 	c.mu.Unlock()
 	return st
+}
+
+func (c *Checker) targetPlatform() (string, string) {
+	if p := strings.TrimSpace(c.PlatformOverride); p != "" {
+		if parts := strings.SplitN(p, "/", 2); len(parts) == 2 {
+			return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		}
+	}
+	return runtime.GOOS, runtime.GOARCH
 }
 
 // Check performs one discovery pass. manual bypasses the switch and the daily
@@ -190,11 +251,28 @@ func (c *Checker) check(ctx context.Context, manual, skipDue bool) Status {
 	}
 
 	rel, err := c.fetch(ctx)
-	st := Status{CurrentVersion: c.current(), Enabled: c.enabled(), LastAttempt: now.Format("2006-01-02 15:04:05"), RepoURL: c.webBase() + "/" + c.repo()}
+	goos, goarch := c.targetPlatform()
+	asset := AssetNameFor(goos, goarch)
+	st := Status{
+		CurrentVersion: c.current(),
+		Enabled:        c.enabled(),
+		LastAttempt:    now.Format("2006-01-02 15:04:05"),
+		RepoURL:        c.webBase() + "/" + c.repo(),
+		DeployMode:     DetectDeployMode(),
+		Platform:       goos + "/" + goarch,
+		AssetName:      asset,
+		CanSelfUpdate:  c.OnUpgrade != nil && asset != "",
+	}
 	if err != nil {
 		st.LastError = describe(err)
 		c.mu.Lock()
 		c.lastErr = st.LastError
+		st.Applying = c.applying
+		st.ApplyStage = c.applyStage
+		st.ApplyProgress = c.applyProgress
+		st.ApplyTarget = c.applyTarget
+		st.ApplyDetail = c.applyDetail
+		st.ApplyError = c.applyError
 		c.mu.Unlock()
 		if c.Store != nil {
 			_ = c.Store.RecordUpdateCheck(st.LastAttempt, false, "")
@@ -212,6 +290,18 @@ func (c *Checker) check(ctx context.Context, manual, skipDue bool) Status {
 	c.mu.Lock()
 	c.last = &st
 	c.lastErr = ""
+	if len(rel.Assets) > 0 {
+		if c.lastAssets == nil {
+			c.lastAssets = map[string][]releaseAsset{}
+		}
+		c.lastAssets[rel.Tag] = rel.Assets
+	}
+	st.Applying = c.applying
+	st.ApplyStage = c.applyStage
+	st.ApplyProgress = c.applyProgress
+	st.ApplyTarget = c.applyTarget
+	st.ApplyDetail = c.applyDetail
+	st.ApplyError = c.applyError
 	c.mu.Unlock()
 	if c.Store != nil {
 		_ = c.Store.RecordUpdateCheck(st.LastAttempt, true, ver)
@@ -273,6 +363,11 @@ func (c *Checker) fetchAPI(ctx context.Context) fetched {
 		Prerelease bool   `json:"prerelease"`
 		HTMLURL    string `json:"html_url"`
 		Published  string `json:"published_at"`
+		Assets     []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Size               int64  `json:"size"`
+		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&list); err != nil {
 		return fetched{err: fmt.Errorf("invalid JSON")}
@@ -285,6 +380,15 @@ func (c *Checker) fetchAPI(ctx context.Context) fetched {
 		rel := release{Tag: r.TagName, Published: r.Published}
 		if strings.HasPrefix(r.HTMLURL, "https://github.com/") {
 			rel.URL = truncate(r.HTMLURL, 300)
+		}
+		for _, a := range r.Assets {
+			if a.Name != "" && a.BrowserDownloadURL != "" {
+				rel.Assets = append(rel.Assets, releaseAsset{
+					Name:        a.Name,
+					DownloadURL: a.BrowserDownloadURL,
+					Size:        a.Size,
+				})
+			}
 		}
 		rels = append(rels, rel)
 	}

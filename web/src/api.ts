@@ -118,8 +118,11 @@ export interface Account {
     plan?: string
     reset?: string
     source?: string
-    /** Raccoon: the unit label ("积分") and the per-bucket breakdown. */
+    /** Raccoon: the unit label ("积分") or custom channel ("USD"). */
     unit?: string
+    unlimited?: boolean
+    platform?: string
+    endpoint?: string
     available?: number
     wallets?: { type: string; displayName?: string; balance: number }[]
     subscription?: { planName?: string; status?: string; expireAt?: string }
@@ -444,10 +447,13 @@ export interface CustomChannelModel {
   supports_vision?: boolean
 }
 
+export type CustomPlatformType = 'auto' | 'sub2api' | 'newapi'
+
 export interface CustomChannel {
   id: string
   name: string
   enabled: boolean
+  platform_type?: CustomPlatformType
   default_base_url?: string
   default_inflight: number
   max_request_images: number
@@ -729,6 +735,16 @@ export interface UpdateStatus {
   repo_url: string
   published_at: string
   skipped?: string
+  deploy_mode?: 'docker' | 'binary' | string
+  platform?: string
+  asset_name?: string
+  can_self_update?: boolean
+  applying?: boolean
+  apply_stage?: string
+  apply_progress?: number
+  apply_target?: string
+  apply_detail?: string
+  apply_error?: string
 }
 
 export interface DesktopFile {

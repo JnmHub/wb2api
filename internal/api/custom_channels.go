@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -75,6 +76,7 @@ func (c *CustomChannels) view(ch settings.CustomChannel) map[string]any {
 		"id":                 ch.ID,
 		"name":               ch.Name,
 		"enabled":            ch.Enabled,
+		"platform_type":      ch.PlatformType,
 		"default_base_url":   ch.DefaultBaseURL,
 		"default_inflight":   ch.DefaultInflight,
 		"max_request_images": ch.MaxRequestImages,
@@ -101,6 +103,7 @@ type customChannelInput struct {
 	ID               string                        `json:"id"`
 	Name             string                        `json:"name"`
 	Enabled          *bool                         `json:"enabled"`
+	PlatformType     string                        `json:"platform_type"`
 	DefaultBaseURL   string                        `json:"default_base_url"`
 	DefaultInflight  int                           `json:"default_inflight"`
 	MaxRequestImages int                           `json:"max_request_images"`
@@ -128,6 +131,7 @@ func (c *CustomChannels) create(w http.ResponseWriter, r *http.Request) {
 		ID:               id,
 		Name:             in.Name,
 		Enabled:          enabled,
+		PlatformType:     in.PlatformType,
 		DefaultBaseURL:   in.DefaultBaseURL,
 		DefaultInflight:  in.DefaultInflight,
 		MaxRequestImages: in.MaxRequestImages,
@@ -164,10 +168,15 @@ func (c *CustomChannels) update(w http.ResponseWriter, r *http.Request) {
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+	platformType := in.PlatformType
+	if strings.TrimSpace(platformType) == "" {
+		platformType = cur.PlatformType
+	}
 	next := settings.CustomChannel{
 		ID:               id,
 		Name:             in.Name,
 		Enabled:          enabled,
+		PlatformType:     platformType,
 		DefaultBaseURL:   in.DefaultBaseURL,
 		DefaultInflight:  in.DefaultInflight,
 		MaxRequestImages: in.MaxRequestImages,
@@ -462,4 +471,58 @@ func (c *CustomChannels) addAccount(w http.ResponseWriter, r *http.Request) {
 		"realm":    rec.Realm,
 		"base_url": baseURL,
 	})
+}
+
+// RefreshCustomAccountBalance queries a custom channel account's USD balance
+// using the channel's configured platform_type ("auto", "sub2api", or "newapi"),
+// updates the pool record's Credits field, and persists the updated record.
+func RefreshCustomAccountBalance(
+	ctx context.Context,
+	st *settings.Store,
+	p *pool.Pool,
+	up *upstream.Manager,
+	persist func(*accounts.Record) error,
+	acc *pool.Account,
+) (custom.Balance, error) {
+	if acc == nil {
+		return custom.Balance{}, errors.New("account no longer exists")
+	}
+	rec := acc.Record()
+	if rec == nil || !realm.IsCustom(rec.Realm) {
+		return custom.Balance{}, errors.New("仅自定义渠道账号支持此余额查询")
+	}
+	var ch settings.CustomChannel
+	if st != nil {
+		ch, _ = st.CustomChannel(rec.Realm)
+	}
+	baseURL := custom.BaseURLOf(rec, ch.DefaultBaseURL)
+	key := custom.KeyOf(rec)
+	if baseURL == "" || key == "" {
+		return custom.Balance{}, errors.New("账号缺少 Base URL 或 API Key")
+	}
+	var httpCli *http.Client
+	if up != nil {
+		httpCli = up.LeaseHTTPClient(acc.UID, acc.Proxy())
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	bal, err := custom.FetchBalance(probeCtx, httpCli, baseURL, key, ch.PlatformType, ch.Headers)
+	if err != nil {
+		return custom.Balance{}, err
+	}
+	now := time.Now()
+	var updated *accounts.Record
+	if p != nil {
+		updated, _ = p.Update(acc.UID, func(r *accounts.Record) {
+			*r = *custom.ApplyBalance(r, bal, now)
+		})
+	} else {
+		updated = custom.ApplyBalance(rec, bal, now)
+	}
+	if updated != nil && persist != nil {
+		if err := persist(updated); err != nil {
+			return bal, err
+		}
+	}
+	return bal, nil
 }

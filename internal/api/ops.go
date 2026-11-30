@@ -25,6 +25,7 @@ import (
 	"wb2api/internal/scheduler"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/mistral"
 )
 
@@ -69,7 +70,8 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 			switch b.Action {
 			case "refresh_credits":
 				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持刷新积分")
+					_, err := RefreshCustomAccountBalance(ctx, a.Store, a.Pool, a.Up, a.Persist, acc)
+					return err
 				}
 				if realm.IsRaccoon(acc.Record().Realm) {
 					if a.Raccoon == nil {
@@ -222,6 +224,8 @@ func syncAccountProfile(ctx context.Context, acc *pool.Account, wb *ops.Client, 
 type Operations struct {
 	Ops       *ops.Client
 	Pool      *pool.Pool
+	Store     *settings.Store
+	Up        *upstream.Manager
 	Prober    Prober
 	Scheduler *scheduler.Scheduler
 	Activity  *activity.Log
@@ -289,7 +293,31 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "credits":
 		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持刷新积分", "msg": "自定义渠道不支持刷新积分"}
+			out := map[string]any{"ok": false, "msg": "", "error": ""}
+			bal, err := RefreshCustomAccountBalance(ctx, o.Store, o.Pool, o.Up, o.Persist, acc)
+			if err != nil {
+				out["error"], out["msg"] = err.Error(), err.Error()
+				res = out
+				break
+			}
+			out["ok"] = true
+			out["unit"] = "USD"
+			out["platform"] = bal.DetectedPlatform
+			out["endpoint"] = bal.Endpoint
+			out["unlimited"] = bal.Unlimited
+			if bal.Unlimited {
+				out["msg"] = fmt.Sprintf("无限额度（%s）", bal.DetectedPlatform)
+			} else {
+				out["remain"] = bal.Remain
+				out["total"] = bal.Total
+				out["used"] = bal.Used
+				if bal.Total > 0 {
+					out["msg"] = fmt.Sprintf("剩 $%.2f / $%.2f USD（%s）", bal.Remain, bal.Total, bal.DetectedPlatform)
+				} else {
+					out["msg"] = fmt.Sprintf("剩 $%.2f USD（%s）", bal.Remain, bal.DetectedPlatform)
+				}
+			}
+			res = out
 			break
 		}
 		// Every channel reports credits through its own endpoint.

@@ -79,7 +79,7 @@ func TestSummaryEndpointCarriesEveryChannel(t *testing.T) {
 	if ms.Unit != "USD 额度" || ms.Remain != 240 {
 		t.Fatalf("mistral row = %+v, want unit USD 额度 and 240 left", ms)
 	}
-	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 1 || ms.Mistral.Scopes[0].LeftUSD != 240 {
+	if ms.Mistral == nil || len(ms.Mistral.Scopes) != 2 || ms.Mistral.Scopes[0].LeftUSD != 240 || ms.Mistral.Scopes[1].LeftUSD != 0 {
 		t.Fatalf("mistral detail = %+v", ms.Mistral)
 	}
 }

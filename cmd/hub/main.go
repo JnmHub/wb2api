@@ -157,6 +157,7 @@ func main() {
 	if *maxBodyMB > 1024 {
 		*maxBodyMB = 1024
 	}
+	bootstrapIfUpdated(*accountsDir, version)
 
 	if *lan && *host == "127.0.0.1" {
 		*host = "0.0.0.0"
@@ -165,13 +166,23 @@ func main() {
 	// stderr goes through a bounded queue: a stalled log reader must never block
 	// a request goroutine. Overflow lines are dropped and counted.
 	stderrSink := logbuf.NewAsyncWriter(os.Stderr, 4000)
-	defer stderrSink.Close()
+	var stderrOnce sync.Once
+	closeStderr := func() { stderrOnce.Do(func() { _ = stderrSink.Close() }) }
+	defer closeStderr()
 	log := slog.New(logbuf.NewHandler(logRing, slog.NewTextHandler(stderrSink, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(log)
 
 	startupCtx, startupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer startupCancel()
 	var pgDB *pg.Pool
+	var pgOnce sync.Once
+	closePG := func() {
+		pgOnce.Do(func() {
+			if pgDB != nil {
+				pgDB.Close()
+			}
+		})
+	}
 	if *postgresDSN != "" {
 		var err error
 		pgDB, err = pg.Open(startupCtx, *postgresDSN)
@@ -179,10 +190,18 @@ func main() {
 			log.Error("cannot open PostgreSQL", "err", err)
 			os.Exit(1)
 		}
-		defer pgDB.Close()
+		defer closePG()
 		log.Info("postgres connected")
 	}
 	var rdb *redisx.Client
+	var redisOnce sync.Once
+	closeRedis := func() {
+		redisOnce.Do(func() {
+			if rdb != nil {
+				_ = rdb.Close()
+			}
+		})
+	}
 	if *redisAddr != "" {
 		var err error
 		rdb, err = redisx.Open(startupCtx, *redisAddr, *redisPassword, *redisDB)
@@ -190,7 +209,7 @@ func main() {
 			log.Error("cannot open Redis", "err", err)
 			os.Exit(1)
 		}
-		defer rdb.Close()
+		defer closeRedis()
 		log.Info("redis connected", "addr", *redisAddr)
 	}
 
@@ -475,27 +494,31 @@ func main() {
 	// then stop/join all readers and producers, flush observations, close DB.
 	// This defer is registered after pgDB.Close, so the shared pool closes last.
 	var limits *usageest.Estimator
-	defer func() {
-		finishStorage(stopBG, func() {
-			refresher.StopAndWait()
-			for _, join := range backgroundJoins {
-				join()
-			}
-			background.wait()
-			if limits != nil {
-				if err := limits.Stop(context.Background()); err != nil {
-					log.Error("limit estimator stop failed", "err", err)
+	var storageOnce sync.Once
+	closeStorage := func() {
+		storageOnce.Do(func() {
+			finishStorage(stopBG, func() {
+				refresher.StopAndWait()
+				for _, join := range backgroundJoins {
+					join()
 				}
-			}
-		}, func(ctx context.Context) error {
-			if limits != nil {
-				return limits.FlushEvents(ctx)
-			}
-			return nil
-		}, udb.Close, func(err error) {
-			log.Error("usage storage shutdown failed", "err", err)
+				background.wait()
+				if limits != nil {
+					if err := limits.Stop(context.Background()); err != nil {
+						log.Error("limit estimator stop failed", "err", err)
+					}
+				}
+			}, func(ctx context.Context) error {
+				if limits != nil {
+					return limits.FlushEvents(ctx)
+				}
+				return nil
+			}, udb.Close, func(err error) {
+				log.Error("usage storage shutdown failed", "err", err)
+			})
 		})
-	}()
+	}
+	defer closeStorage()
 	h.UsageReady = udb.Ready
 	limits = &usageest.Estimator{DB: udb, Pool: p, Dir: *usageDir, Log: log}
 	limits.Start(bg)
@@ -588,7 +611,9 @@ func main() {
 		os.Exit(1)
 	}
 	sessions.StartFlusher(15 * time.Second)
-	defer sessions.Close()
+	var sessionsOnce sync.Once
+	closeSessions := func() { sessionsOnce.Do(func() { _ = sessions.Close() }) }
+	defer closeSessions()
 	auth := &panelauth.Auth{
 		Store: sessions, Pass: st, Proxies: panelauth.TrustedProxiesFromEnv(),
 		RequireChange: os.Getenv("WB_ALLOW_DEFAULT_PASSWORD") != "1",
@@ -667,7 +692,7 @@ func main() {
 	opsGate := api.NewOpsGate(st.OpsConcurrency(), time.Duration(st.OpsIntervalMS())*time.Millisecond)
 	accountsAPI := &api.Accounts{
 		Pool: p, Today: today, Store: st, Gate: opsGate, Persist: persist, Refresher: refresher, Jobs: jobMgr, Bus: bus,
-		Delete: deleteFn,
+		Delete: deleteFn, Up: up,
 	}
 	activityLog := &activity.Log{Dir: *usageDir}
 	opsClient := &ops.Client{
@@ -686,6 +711,10 @@ func main() {
 		Pool: p, Ops: opsClient, Refresher: refresher, Settings: st, Log: log, Windows: windows, Scan: scanner,
 		Leader: isLeader,
 		Hold:   func(realm string) time.Duration { return h.RiskHold(realm) },
+		CustomBalance: func(ctx context.Context, acc *pool.Account) error {
+			_, err := api.RefreshCustomAccountBalance(ctx, st, p, up, persist, acc)
+			return err
+		},
 	}
 	// The Huawei Cloud channel keeps its own credentials, catalogue and check-in.
 	// Its service is shared by the panel, the scheduler and the scan below so
@@ -750,11 +779,26 @@ func main() {
 	background.start(func() {
 		(&codeartsync.Scanner{Service: codeArtsSvc}).Run(bg)
 	})
-	(&api.Operations{Ops: opsClient, Pool: p, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
+	(&api.Operations{Ops: opsClient, Pool: p, Store: st, Up: up, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
 		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
 	(&api.Settings{Store: st, Pool: p, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: *perAccount}).Register(mux, auth.Require)
 	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
-	checker := &updates.Checker{Current: version, Enabled: st.UpdateCheckEnabled, Store: st, Log: log}
+	upgradeCh := make(chan string, 1)
+	checker := &updates.Checker{
+		Current: version,
+		Enabled: st.UpdateCheckEnabled,
+		Store:   st,
+		Log:     log,
+		DataDir: *accountsDir,
+		OnUpgrade: func(targetBin string) error {
+			select {
+			case upgradeCh <- targetBin:
+				return nil
+			default:
+				return errors.New("upgrade already scheduled")
+			}
+		},
+	}
 	(&api.Updates{Checker: checker}).Register(mux, auth.Require)
 	background.start(func() {
 		select {
@@ -799,6 +843,11 @@ func main() {
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
+	ln, inherited, err := listenHTTP(addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "listen failed:", err)
+		os.Exit(1)
+	}
 	requests, cancelRequests := context.WithCancel(context.Background())
 	drain := newRequestDrain()
 	srv := &http.Server{
@@ -813,23 +862,44 @@ func main() {
 	background.start(func() { sched.RunCredits(bg) })
 	background.start(func() { cat.RunDaily(bg) })
 	go func() {
-		log.Info("listening", "addr", addr, "accounts", p.Len(), "dir", *accountsDir, "leak_filter", map[leak.Mode]string{leak.Precise: "precise", leak.Legacy: "legacy"}[mode])
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Info("listening", "addr", addr, "inherited_socket", inherited, "version", version, "accounts", p.Len(), "dir", *accountsDir, "leak_filter", map[leak.Mode]string{leak.Precise: "precise", leak.Legacy: "legacy"}[mode])
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, "listen failed:", err)
 			os.Exit(1)
 		}
 	}()
 
+	var closeAllOnce sync.Once
+	closeAll := func(grace time.Duration) {
+		closeAllOnce.Do(func() {
+			quiesceHTTP(srv, drain, grace, cancelRequests, func(err error) {
+				log.Warn("HTTP shutdown required forced cancellation", "err", err)
+			})
+			closeSessions()
+			closeStorage()
+			closeRedis()
+			closePG()
+			closeStderr()
+		})
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
-	log.Info("shutting down")
-	signal.Stop(stop)
-	quiesceHTTP(srv, drain, 15*time.Second, cancelRequests, func(err error) {
-		log.Warn("HTTP shutdown required forced cancellation", "err", err)
-	})
-	// The single storage finalizer now stops/joins background readers, flushes
-	// observations, and closes usage storage before the shared PostgreSQL pool.
+	select {
+	case <-stop:
+		log.Info("shutting down")
+		signal.Stop(stop)
+		closeAll(15 * time.Second)
+	case targetBin := <-upgradeCh:
+		log.Info("starting zero-downtime upgrade", "target", targetBin)
+		signal.Stop(stop)
+		if err := execZeroDowntime(targetBin, ln, func() {
+			closeAll(30 * time.Second)
+		}); err != nil {
+			log.Error("zero-downtime upgrade failed", "err", err)
+			os.Exit(1)
+		}
+	}
 }
 
 // refreshPricingLoop keeps the OpenRouter pricing snapshot warm without doing

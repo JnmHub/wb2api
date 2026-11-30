@@ -16,12 +16,21 @@ permissions:
 
 jobs:
   binary:
-    name: linux-${{ matrix.arch }}
+    name: ${{ matrix.goos }}-${{ matrix.arch }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - goos: linux
+            arch: amd64
+            ext: ""
+          - goos: linux
+            arch: arm64
+            ext: ""
+          - goos: windows
+            arch: amd64
+            ext: ".exe"
     steps:
       - uses: actions/checkout@v4
 
@@ -44,20 +53,22 @@ jobs:
 
       - name: Build binary
         env:
-          GOOS: linux
+          GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.arch }}
+          EXT: ${{ matrix.ext }}
           CGO_ENABLED: "0"
           VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
         run: |
           mkdir -p dist
+          OUT="wb2api-${GOOS}-${GOARCH}${EXT}"
           go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-            -o "dist/wb2api-linux-${GOARCH}" ./cmd/hub
-          (cd dist && sha256sum "wb2api-linux-${GOARCH}" > "wb2api-linux-${GOARCH}.sha256")
+            -o "dist/${OUT}" ./cmd/hub
+          (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-linux-${{ matrix.arch }}
-          path: dist/wb2api-linux-${{ matrix.arch }}*
+          name: wb2api-${{ matrix.goos }}-${{ matrix.arch }}
+          path: dist/wb2api-${{ matrix.goos }}-${{ matrix.arch }}*
 
   release:
     name: publish release

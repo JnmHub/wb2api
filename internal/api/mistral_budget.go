@@ -137,9 +137,11 @@ func (a *Accounts) mistralSummary(now time.Time) map[string]any {
 	}
 	order := make([]any, 0, 2)
 	for _, s := range []string{mistral.ScopeVibe, mistral.ScopeStudio} {
-		if row, ok := scopes[s]; ok {
-			order = append(order, row)
-		}
+		row := view(s)
+		row["face_usd"] = round2(row["face_usd"].(float64))
+		row["spent_usd"] = round2(row["spent_usd"].(float64))
+		row["left_usd"] = round2(row["left_usd"].(float64))
+		order = append(order, row)
 	}
 	return map[string]any{
 		"keys": total, "enabled": enabled, "scopes": order, "preferred": preferred,

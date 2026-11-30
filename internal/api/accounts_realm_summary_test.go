@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -107,5 +108,54 @@ func TestRealmUnitWording(t *testing.T) {
 		if got := realmUnit(r); got != want {
 			t.Fatalf("realmUnit(%q) = %q, want %q", r, got, want)
 		}
+	}
+}
+
+func TestMistralRealmRowAlwaysHasTwoScopesAndSetScopeUpdatesFaceUSD(t *testing.T) {
+	now := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	rec := mistral.AdoptKey(&accounts.Record{UID: "ms-only", Realm: realm.Mistral, Enabled: true, Weight: 1},
+		"mstrl_plainkey123456", mistral.ScopeStudio, 30)
+	p := pool.New([]*accounts.Record{rec})
+	a := &Accounts{Pool: p, Today: &Today{}, Now: func() time.Time { return now }}
+
+	// Batch switch scope from studio ($30) to vibe ($300) must also update faceUsd.
+	fn, err := a.batchFn(batchReq{Action: "set_mistral_scope", UIDs: []string{"ms-only"}, Params: map[string]any{"scope": "vibe"}})
+	if err != nil {
+		t.Fatalf("batchFn(set_mistral_scope): %v", err)
+	}
+	if err := fn(context.Background(), "ms-only"); err != nil {
+		t.Fatalf("set_mistral_scope exec: %v", err)
+	}
+	updated := p.Get("ms-only").Record()
+	if got := mistral.ScopeOfRecord(updated); got != mistral.ScopeVibe {
+		t.Fatalf("scope = %q, want vibe", got)
+	}
+	if got := mistral.FaceUSDOf(updated); got != 300 {
+		t.Fatalf("faceUsd = %v, want 300", got)
+	}
+	if raw := mistral.MistralFields(updated)["faceUsd"]; raw != 300.0 {
+		t.Fatalf("persisted faceUsd = %#v, want 300.0", raw)
+	}
+
+	// Summary row must always emit BOTH vibe and studio scopes even when only vibe has keys.
+	rows := a.buildRealmRows(now, nil)
+	if len(rows) != 1 || rows[0].Mistral == nil {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+	ms := rows[0]
+	if ms.Remain != 300 {
+		t.Fatalf("remain = %v, want 300", ms.Remain)
+	}
+	if len(ms.Mistral.Scopes) != 2 {
+		t.Fatalf("scopes len = %d, want 2: %+v", len(ms.Mistral.Scopes), ms.Mistral.Scopes)
+	}
+	if ms.Mistral.Scopes[0].Scope != mistral.ScopeVibe || ms.Mistral.Scopes[0].Keys != 1 || ms.Mistral.Scopes[0].LeftUSD != 300 {
+		t.Fatalf("first scope = %+v, want vibe with $300", ms.Mistral.Scopes[0])
+	}
+	if ms.Mistral.Scopes[1].Scope != mistral.ScopeStudio || ms.Mistral.Scopes[1].Keys != 0 || ms.Mistral.Scopes[1].LeftUSD != 0 {
+		t.Fatalf("second scope = %+v, want empty studio", ms.Mistral.Scopes[1])
+	}
+	if ms.Mistral.Preferred != mistral.ScopeVibe || ms.Mistral.AllExhausted {
+		t.Fatalf("preferred=%q exhausted=%v", ms.Mistral.Preferred, ms.Mistral.AllExhausted)
 	}
 }

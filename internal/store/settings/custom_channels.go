@@ -29,6 +29,11 @@ type CustomChannel struct {
 	ID               string               `json:"id"`
 	Name             string               `json:"name"`
 	Enabled          bool                 `json:"enabled"`
+	// PlatformType controls how balance queries probe the upstream:
+	// "auto" (default, probes sub2api / newapi / OpenAI billing / generic),
+	// "sub2api" (Wei-Shaw/sub2api /v1/usage), or
+	// "newapi" (QuantumNous/new-api /api/usage/token + dashboard/billing).
+	PlatformType     string               `json:"platform_type,omitempty"`
 	DefaultBaseURL   string               `json:"default_base_url,omitempty"`
 	DefaultInflight  int                  `json:"default_inflight"`
 	MaxRequestImages int                  `json:"max_request_images"`
@@ -122,6 +127,16 @@ func normalizeCustomChannel(c CustomChannel) CustomChannel {
 	if c.Name == "" {
 		c.Name = c.ID
 	}
+	switch strings.ToLower(strings.TrimSpace(c.PlatformType)) {
+	case "", "auto":
+		c.PlatformType = "auto"
+	case "sub2api", "sub-2-api":
+		c.PlatformType = "sub2api"
+	case "newapi", "new-api", "oneapi", "one-api":
+		c.PlatformType = "newapi"
+	default:
+		c.PlatformType = strings.ToLower(strings.TrimSpace(c.PlatformType))
+	}
 	c.DefaultBaseURL = strings.TrimRight(strings.TrimSpace(c.DefaultBaseURL), "/")
 	if c.DefaultInflight < 0 {
 		c.DefaultInflight = 0
@@ -205,6 +220,11 @@ func validateCustomChannel(c CustomChannel) error {
 	}
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("渠道名称不能为空")
+	}
+	switch c.PlatformType {
+	case "", "auto", "sub2api", "newapi":
+	default:
+		return fmt.Errorf("不支持的平台类型 %q（可选 auto / sub2api / newapi）", c.PlatformType)
 	}
 	if c.DefaultBaseURL != "" {
 		u, err := url.Parse(c.DefaultBaseURL)

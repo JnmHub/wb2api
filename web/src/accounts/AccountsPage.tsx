@@ -230,6 +230,35 @@ export function AccountsPage() {
             </span>
           )
         }
+        // A custom channel reports USD balance (sub2api / newapi / auto-detected).
+        if (!isBuiltInRealm(a.realm) || a.credits?.unit === 'USD') {
+          if (a.credits?.unlimited) {
+            return (
+              <Tag color="green" title={a.credits.platform ? `平台 ${a.credits.platform}` : undefined}>
+                无限额度
+              </Tag>
+            )
+          }
+          if (a.credits?.remain != null) {
+            const titleParts = [
+              a.credits.platform ? `平台 ${a.credits.platform}` : '',
+              a.credits.used != null ? `已用 ${usd(a.credits.used)}` : '',
+              a.credits.total != null && a.credits.total > 0 ? `总额 ${usd(a.credits.total)}` : '',
+            ].filter(Boolean)
+            return (
+              <span className="mono" title={titleParts.join(' · ') || undefined}>
+                <span className={a.credits.remain <= 0 ? 'acct-warn' : undefined}>{usd(a.credits.remain)}</span>
+                {a.credits.total != null && a.credits.total > 0 && (
+                  <span className="dim" style={{ fontSize: 11 }}>
+                    {' '}
+                    / {usd(a.credits.total, 0)}
+                  </span>
+                )}
+              </span>
+            )
+          }
+          return <Typography.Text type="secondary">—</Typography.Text>
+        }
         // A WorkBuddy account reports a balance; the Huawei channel has no
         // balance endpoint, so its check-in credit is what is shown.
         if (a.credits?.remain != null) return <span className="mono">{credit(a.credits.remain)}</span>
@@ -587,43 +616,72 @@ function RealmBoard({
                     {r.expiring_7d > 0 && <> · 7 天到期 {fmt(r, r.expiring_7d)}</>}
                     {r.today_used === 0 && r.expiring_7d === 0 && r.unit === '积分' && <> · 无临期</>}
                   </>
+                ) : !isBuiltInRealm(r.realm) ? (
+                  <>尚未查询余额（可在账号操作或批量操作中刷新，单位 USD）</>
                 ) : (
                   <>该渠道无余额接口，只累计签到所得（今日 {credit(r.today_used)}）</>
                 )}
               </div>
-              {isMistral && r.mistral && (
+              {isMistral && r.mistral && (() => {
+                const byScope = new Map(r.mistral.scopes.map((s) => [s.scope, s]))
+                const dualScopes = (['vibe', 'studio'] as const).map(
+                  (scope) =>
+                    byScope.get(scope) ?? {
+                      scope,
+                      label: mistralScopeLabel[scope],
+                      keys: 0,
+                      ready: 0,
+                      exhausted: 0,
+                      face_usd: 0,
+                      spent_usd: 0,
+                      left_usd: 0,
+                    },
+                )
+                const statusText = r.mistral.all_exhausted
+                  ? <span className="acct-warn">两份额度都已用尽</span>
+                  : r.mistral.preferred
+                    ? <>优先 {mistralScopeLabel[r.mistral.preferred] ?? r.mistral.preferred}</>
+                    : null
+                return (
                 <div style={{ marginTop: 8 }}>
-                  {r.mistral.scopes.map((s) => (
-                    <div key={s.scope} style={{ marginBottom: 4 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                        <span>
-                          {mistralScopeLabel[s.scope] ?? s.label}
-                          <span className="dim"> {s.ready}/{s.keys}</span>
-                        </span>
-                        <span className="mono">
-                          <b className={s.left_usd <= 0 ? 'acct-warn' : undefined}>{usd(s.left_usd)}</b>
-                          <span className="dim"> / {usd(s.face_usd, 0)}</span>
-                        </span>
+                  {dualScopes.map((s) => {
+                    const empty = s.keys === 0
+                    const exhausted = !empty && s.left_usd <= 0
+                    return (
+                      <div key={s.scope} style={{ marginBottom: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                          <span>
+                            {mistralScopeLabel[s.scope] ?? s.label}
+                            <span className="dim"> {s.ready}/{s.keys}</span>
+                          </span>
+                          <span className="mono">
+                            {empty ? (
+                              <span className="dim">暂无 Key</span>
+                            ) : (
+                              <>
+                                <b className={exhausted ? 'acct-warn' : undefined}>{usd(s.left_usd)}</b>
+                                <span className="dim"> / {usd(s.face_usd, 0)}</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <Progress
+                          percent={s.face_usd > 0 ? Math.min(100, Math.round((s.spent_usd / s.face_usd) * 100)) : 0}
+                          size="small"
+                          status={exhausted ? 'exception' : 'normal'}
+                          showInfo={false}
+                        />
                       </div>
-                      <Progress
-                        percent={s.face_usd > 0 ? Math.min(100, Math.round((s.spent_usd / s.face_usd) * 100)) : 0}
-                        size="small"
-                        status={s.left_usd <= 0 ? 'exception' : 'normal'}
-                        showInfo={false}
-                      />
-                    </div>
-                  ))}
+                    )
+                  })}
                   <div className="credit-meta">
-                    {r.mistral.all_exhausted ? (
-                      <span className="acct-warn">两份额度都已用尽</span>
-                    ) : r.mistral.preferred ? (
-                      <>优先 {mistralScopeLabel[r.mistral.preferred] ?? r.mistral.preferred}</>
-                    ) : null}
-                    {' · '}
+                    {statusText}
+                    {statusText ? ' · ' : null}
                     {new Date(r.mistral.refresh_at * 1000).toLocaleDateString()} 刷新
                   </div>
                 </div>
-              )}
+                )
+              })()}
             </Card>
           </Col>
         )

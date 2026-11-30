@@ -52,6 +52,8 @@ type Scheduler struct {
 	Channel Channel
 	// Raccoon is the 小浣熊 channel's operations service (nil = disabled).
 	Raccoon *raccoonsync.Service
+	// CustomBalance refreshes one custom-channel account's USD balance (nil = skipped).
+	CustomBalance func(context.Context, *pool.Account) error
 	// raccoon tracks the channel's daily run.
 	raccoon raccoonRun
 	// Scan is the active quota scan (nil = disabled).

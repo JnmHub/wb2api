@@ -36,6 +36,17 @@ func TestFaceUSDDefaultsPerScope(t *testing.T) {
 	if v := FaceUSDOf(sampleRecord(map[string]any{"scope": "studio"})); v != DefaultFaceStudio {
 		t.Fatalf("studio face = %v, want %v", v, DefaultFaceStudio)
 	}
+	// Stale faceUsd left over from switching scope must self-heal to the new scope's allowance.
+	if v := FaceUSDOf(sampleRecord(map[string]any{"scope": "vibe", "faceUsd": 30.0})); v != DefaultFaceVibe {
+		t.Fatalf("vibe with stale studio face = %v, want %v", v, DefaultFaceVibe)
+	}
+	if v := FaceUSDOf(sampleRecord(map[string]any{"scope": "studio", "faceUsd": 300.0})); v != DefaultFaceStudio {
+		t.Fatalf("studio with stale vibe face = %v, want %v", v, DefaultFaceStudio)
+	}
+	// Explicit non-default custom face value is preserved.
+	if v := FaceUSDOf(sampleRecord(map[string]any{"scope": "vibe", "faceUsd": 150.0})); v != 150.0 {
+		t.Fatalf("custom vibe face = %v, want 150", v)
+	}
 }
 
 func TestCanonicalResolvesAliasesAndPrefixes(t *testing.T) {

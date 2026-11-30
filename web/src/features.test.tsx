@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { AccountsPage } from './accounts/AccountsPage'
 import { ModelsPage } from './models/ModelsPage'
 import { SettingsPage } from './settings/SettingsPage'
 
@@ -24,6 +25,7 @@ const baseSettings = {
       id: 'zako',
       name: 'Zako Relay',
       enabled: true,
+      platform_type: 'sub2api',
       default_base_url: 'https://zako.abq.asia',
       default_inflight: 16,
       max_request_images: 8,
@@ -95,6 +97,7 @@ describe('New SettingsPage features', () => {
     renderPage(<SettingsPage />)
     expect(await screen.findByText('自定义渠道（OpenAI 兼容 URL + Key）')).toBeInTheDocument()
     expect(screen.getByText('Zako Relay')).toBeInTheDocument()
+    expect(screen.getByText('Sub2API')).toBeInTheDocument()
     expect(screen.getByText('单账号并发限制')).toBeInTheDocument()
     expect(screen.getAllByText('100').length).toBeGreaterThanOrEqual(2)
     expect(screen.getByText('系统提示词净化（按渠道独立配置）')).toBeInTheDocument()
@@ -142,6 +145,126 @@ describe('ModelsPage custom pricing modal', () => {
     fireEvent.click(saveBtn)
     await waitFor(() => {
       expect(postedBody).toMatchObject({ model: 'gpt-5.4', mode: 'manual', input: 1.5, output: 6 })
+    })
+  })
+})
+
+describe('Mistral dual progress bars and one-click update UI', () => {
+  it('renders both Vibe $300 and 直连 $30 bars on the Mistral channel card', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/v2/settings')) return json(baseSettings)
+      if (url.includes('/api/v2/accounts/summary')) {
+        return json({
+          total: 1,
+          by_status: { ready: 1 },
+          by_realm: { mistral: { ready: 1 } },
+          today: { requests: 0, tokens: 0, credit: 0 },
+          keys: 0,
+          realms: [
+            {
+              realm: 'mistral',
+              label: 'Mistral',
+              unit: 'USD 额度',
+              balance_known: true,
+              remain: 300,
+              available: 300,
+              expiring_7d: 0,
+              today_used: 0,
+              total: 1,
+              ready: 1,
+              zero: 0,
+              keys: 0,
+              exhausted: 0,
+              mistral: {
+                preferred: 'vibe',
+                all_exhausted: false,
+                refresh_at: 1796083200,
+                scopes: [
+                  { scope: 'vibe', label: 'Vibe $300', keys: 1, ready: 1, exhausted: 0, face_usd: 300, spent_usd: 0, left_usd: 300 },
+                  { scope: 'studio', label: '直连 $30', keys: 0, ready: 0, exhausted: 0, face_usd: 0, spent_usd: 0, left_usd: 0 },
+                ],
+              },
+            },
+          ],
+        })
+      }
+      if (url.includes('/api/v2/scheduler/state')) {
+        return json({ inflight: 0, capacity: 100, avg_ttft_ms: 0, avg_error_rate: 0, top_k: 1, sticky_bindings: 0, accounts: [] })
+      }
+      if (url.includes('/api/v2/accounts')) return json({ items: [], total: 0, limit: 100, offset: 0 })
+      return json({}, 404)
+    }) as unknown as typeof fetch
+
+    renderPage(<AccountsPage />)
+    expect((await screen.findAllByText('$300.00')).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Vibe $300')).toBeInTheDocument()
+    expect(screen.getByText('直连 $30')).toBeInTheDocument()
+    expect(screen.getByText('暂无 Key')).toBeInTheDocument()
+  })
+
+  it('shows Docker/binary deploy badge and triggers POST /api/v2/updates/apply', async () => {
+    let applyPosted: unknown = null
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/v2/settings')) return json(baseSettings)
+      if (url.includes('/api/v2/agents')) return json({ clients: [], loopback: true, base_url: 'http://127.0.0.1:8788' })
+      if (url.includes('/api/v2/updates/apply') && init?.method === 'POST') {
+        applyPosted = JSON.parse(String(init.body))
+        return json({
+          current_version: '2.13.0',
+          latest_version: '2.14.0',
+          latest_tag: 'v2.14.0',
+          update_available: true,
+          enabled: true,
+          checking: false,
+          last_attempt: '2026-11-30 10:00:00',
+          last_success: true,
+          last_error: '',
+          release_url: 'https://github.com/JnmHub/wb2api/releases/tag/v2.14.0',
+          repo_url: 'https://github.com/JnmHub/wb2api',
+          published_at: '',
+          deploy_mode: 'docker',
+          platform: 'linux/amd64',
+          can_self_update: true,
+          applying: true,
+          apply_stage: 'downloading',
+          apply_progress: 35,
+          apply_target: 'v2.14.0',
+          apply_detail: '已下载 8.00 / 22.00 MiB',
+        }, 202)
+      }
+      if (url.includes('/api/v2/updates')) {
+        return json({
+          current_version: '2.13.0',
+          latest_version: '2.14.0',
+          latest_tag: 'v2.14.0',
+          update_available: true,
+          enabled: true,
+          checking: false,
+          last_attempt: '2026-11-30 10:00:00',
+          last_success: true,
+          last_error: '',
+          release_url: 'https://github.com/JnmHub/wb2api/releases/tag/v2.14.0',
+          repo_url: 'https://github.com/JnmHub/wb2api',
+          published_at: '',
+          deploy_mode: 'docker',
+          platform: 'linux/amd64',
+          can_self_update: true,
+          applying: false,
+        })
+      }
+      return json({}, 404)
+    }) as unknown as typeof fetch
+
+    renderPage(<SettingsPage />)
+    expect(await screen.findByText('Docker 容器')).toBeInTheDocument()
+    const updateBtn = await screen.findByRole('button', { name: /一键更新 v2\.14\.0/ })
+    fireEvent.click(updateBtn)
+    const confirmBtn = await screen.findByRole('button', { name: '立即更新' })
+    fireEvent.click(confirmBtn)
+    await waitFor(() => {
+      expect(applyPosted).toMatchObject({ version: 'v2.14.0', force: false })
     })
   })
 })

@@ -10,6 +10,7 @@ import {
   InputNumber,
   Modal,
   Row,
+  Select,
   Space,
   Switch,
   Table,
@@ -18,10 +19,22 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { del, post, put, type CustomChannel, type SettingsView } from '../api'
+import { del, post, put, type CustomChannel, type CustomPlatformType, type SettingsView } from '../api'
 
 type HeaderRow = { key: string; value: string }
 type ModelImageRow = { model: string; limit: number }
+
+const PLATFORM_OPTIONS: { value: CustomPlatformType; label: string }[] = [
+  { value: 'auto', label: '自动探测（Sub2API / New-API / OpenAI 账单 / 通用余额）' },
+  { value: 'sub2api', label: 'Sub2API（/v1/usage）' },
+  { value: 'newapi', label: 'New-API / One-API（/api/usage/token 与账单接口）' },
+]
+
+const PLATFORM_LABEL: Record<string, string> = {
+  auto: '自动探测',
+  sub2api: 'Sub2API',
+  newapi: 'New-API',
+}
 
 export function CustomChannelsSection({ s }: { s: SettingsView }) {
   const qc = useQueryClient()
@@ -76,6 +89,9 @@ export function CustomChannelsSection({ s }: { s: SettingsView }) {
       render: (_, c) => (
         <div>
           <b>{c.name}</b> <Tag color="cyan" className="mono">{c.id}</Tag>
+          <Tag color={c.platform_type === 'sub2api' ? 'purple' : c.platform_type === 'newapi' ? 'geekblue' : 'default'}>
+            {PLATFORM_LABEL[c.platform_type ?? 'auto'] ?? c.platform_type ?? '自动探测'}
+          </Tag>
           {!c.enabled && <Tag>已停用</Tag>}
           {c.default_base_url && <div className="mono dim" style={{ fontSize: 12 }}>{c.default_base_url}</div>}
           {refreshMsg[c.id] && (
@@ -216,6 +232,7 @@ function CustomChannelEditor(props: { initial: CustomChannel | null; onClose: ()
   const [id, setId] = useState(c?.id ?? '')
   const [name, setName] = useState(c?.name ?? '')
   const [enabled, setEnabled] = useState(c?.enabled ?? true)
+  const [platformType, setPlatformType] = useState<CustomPlatformType>(c?.platform_type ?? 'auto')
   const [defaultBaseURL, setDefaultBaseURL] = useState(c?.default_base_url ?? '')
   const [defaultInflight, setDefaultInflight] = useState<number>(c?.default_inflight ?? 0)
   const [maxImages, setMaxImages] = useState<number>(c?.max_request_images ?? 0)
@@ -245,6 +262,7 @@ function CustomChannelEditor(props: { initial: CustomChannel | null; onClose: ()
         id: id.trim().toLowerCase(),
         name: name.trim() || id.trim(),
         enabled,
+        platform_type: platformType,
         default_base_url: defaultBaseURL.trim(),
         default_inflight: defaultInflight,
         max_request_images: maxImages,
@@ -295,6 +313,15 @@ function CustomChannelEditor(props: { initial: CustomChannel | null; onClose: ()
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：Zako 中转" />
           </Col>
         </Row>
+        <div>
+          <Typography.Text type="secondary">平台类型（用于余额查询，默认单位为美元 USD）</Typography.Text>
+          <Select
+            style={{ width: '100%', marginTop: 4 }}
+            value={platformType}
+            onChange={(v) => setPlatformType(v as CustomPlatformType)}
+            options={PLATFORM_OPTIONS}
+          />
+        </div>
         <div>
           <Typography.Text type="secondary">默认 Base URL（可选；账号自带 URL 时优先用账号 URL，自动拼接 /v1）</Typography.Text>
           <Input
