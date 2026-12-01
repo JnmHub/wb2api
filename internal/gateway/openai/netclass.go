@@ -53,6 +53,7 @@ var transientMarkers = []string{
 	"ssl", "tls", "unexpected eof", "eof", "remote end closed", "connection reset", "connection aborted",
 	"broken pipe", "timed out", "timeout", "temporarily unavailable", "bad gateway", "502", "503", "504",
 	"incomplete", "forcibly closed", "use of closed",
+	"stream error", "protocol_error", "internal_error", "goaway", "client connection lost",
 }
 
 func isTransient(err error) bool {

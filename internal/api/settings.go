@@ -17,6 +17,7 @@ import (
 	"wb2api/internal/pricing"
 	"wb2api/internal/realm"
 	"wb2api/internal/realmswitch"
+	"wb2api/internal/sched"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
@@ -35,7 +36,22 @@ type Settings struct {
 	Catalog         *catalog.Service
 	Ops             *OpsGate
 	Pricing         *pricing.Store
+	Sched           *sched.Stats
+	HasRedis        bool
 	DefaultInflight int
+}
+
+func (s *Settings) globalInflightFallback() int {
+	if s.Store != nil {
+		ov := s.Store.RuntimeOverrides()
+		if ov.PerAccountInflight != nil || ov.RedisInflight != nil {
+			return s.Store.RuntimeConfig().GlobalInflight()
+		}
+		if g := s.Store.RuntimeConfig().GlobalInflight(); g > 0 {
+			return g
+		}
+	}
+	return s.DefaultInflight
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -124,20 +140,24 @@ func (s *Settings) snapshot() map[string]any {
 	if promptRules == nil {
 		promptRules = []settings.PromptRule{}
 	}
+	globalFallback := s.globalInflightFallback()
 	inflightOverrides := s.Store.ChannelInflight()
 	inflightEffective := map[string]int{
-		"global": s.Store.EffectiveGlobalInflight(s.DefaultInflight),
+		"global": s.Store.EffectiveGlobalInflight(globalFallback),
 	}
 	inflightDefaults := map[string]int{
-		"global": settings.BuiltInDefaultInflight("global", s.DefaultInflight),
+		"global": settings.BuiltInDefaultInflight("global", globalFallback),
 	}
 	for _, r := range realm.AllRealms() {
-		inflightEffective[r] = s.Store.EffectiveChannelInflight(r, s.DefaultInflight)
-		inflightDefaults[r] = settings.BuiltInDefaultInflight(r, s.DefaultInflight)
+		inflightEffective[r] = s.Store.EffectiveChannelInflight(r, globalFallback)
+		inflightDefaults[r] = settings.BuiltInDefaultInflight(r, globalFallback)
 	}
 	out := map[string]any{
 		"realm":                map[string]any{"current": s.Realm.Get(), "options": realm.AllRealms()},
 		"custom_channels":      customChannels,
+		"runtime":              s.Store.RuntimeConfig(),
+		"runtime_defaults":     s.Store.RuntimeDefaults(),
+		"redis_connected":      s.HasRedis,
 		"channel_inflight": map[string]any{
 			"overrides": inflightOverrides,
 			"effective": inflightEffective,
@@ -569,15 +589,26 @@ func (s *Settings) attachModelPrices(models []any) {
 	}
 }
 
-// applyRuntime pushes settings that the pool or guards cache into them.
+// applyRuntime pushes settings that the pool, scheduler, upstream or guards cache into them.
 func (s *Settings) applyRuntime() {
 	var slots []pool.ProxySlot
 	for _, sl := range s.Store.ProxySlots() {
 		slots = append(slots, pool.ProxySlot{ID: sl.ID, URL: sl.URL, Enabled: sl.Enabled})
 	}
+	rc := s.Store.RuntimeConfig()
+	ov := s.Store.RuntimeOverrides()
+	hasDefaults := s.Store.HasRuntimeDefaults()
 	if s.Pool != nil {
+		if hasDefaults || ov.SchedTopK != nil {
+			s.Pool.SetTopK(rc.SchedTopK)
+		}
 		s.Pool.ApplyProxySlots(slots)
 		s.Pool.RefreshInflight()
+	}
+	if s.Sched != nil {
+		if hasDefaults || ov.StickyEscapeTTFTMS != nil || ov.StickyEscapeErrorRate != nil {
+			s.Sched.SetEscapeThresholds(time.Duration(rc.StickyEscapeTTFTMS)*time.Millisecond, rc.StickyEscapeErrorRate)
+		}
 	}
 	if s.Guards != nil {
 		s.Guards.Apply(true)
@@ -592,6 +623,7 @@ type settingsPatch struct {
 	Switches             map[string]bool        `json:"switches"`
 	AutoSwitchProducts   *[]string              `json:"auto_switch_products"`
 	Upstream             map[string]any         `json:"upstream"`
+	Runtime              map[string]any         `json:"runtime"`
 	Prompt               map[string]any         `json:"prompt"`
 	CreditsRefreshHours  *float64               `json:"credits_refresh_hours"`
 	Limits               map[string]limitChange `json:"limits"`
@@ -648,6 +680,12 @@ func (s *Settings) patch(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Upstream != nil {
 		if _, err := s.Store.SetUpstream(p.Upstream); err != nil {
+			fail(err)
+			return
+		}
+	}
+	if p.Runtime != nil {
+		if _, err := s.Store.SetRuntime(p.Runtime); err != nil {
 			fail(err)
 			return
 		}

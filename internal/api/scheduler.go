@@ -23,11 +23,17 @@ type Scheduler struct {
 	// account has no explicit local cap. Without it the panel reports zero
 	// capacity even though the shared limiter is enforcing a bound.
 	MaxInflight int
+	// MaxInflightFn optionally resolves the live fallback limit when runtime
+	// settings change without a restart.
+	MaxInflightFn func() int
 }
 
 func (s *Scheduler) limit(a *pool.Account) int {
 	if max := a.MaxInflight(); max > 0 {
 		return max
+	}
+	if s.MaxInflightFn != nil {
+		return s.MaxInflightFn()
 	}
 	return s.MaxInflight
 }

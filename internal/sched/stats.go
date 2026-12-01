@@ -75,6 +75,34 @@ func NewStats(ttftLimit time.Duration, errLimit float64) *Stats {
 	}
 }
 
+// SetEscapeThresholds hot-updates the TTFT and error-rate limits used by
+// ShouldEscape without discarding collected EWMA samples.
+func (s *Stats) SetEscapeThresholds(ttftLimit time.Duration, errLimit float64) {
+	if s == nil {
+		return
+	}
+	if ttftLimit <= 0 {
+		ttftLimit = defaultTTFTLimit
+	}
+	if errLimit <= 0 || errLimit > 1 {
+		errLimit = defaultErrLimit
+	}
+	s.mu.Lock()
+	s.ttftLimit = ttftLimit
+	s.errLimit = errLimit
+	s.mu.Unlock()
+}
+
+// EscapeThresholds returns the current TTFT and error-rate escape thresholds.
+func (s *Stats) EscapeThresholds() (time.Duration, float64) {
+	if s == nil {
+		return defaultTTFTLimit, defaultErrLimit
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ttftLimit, s.errLimit
+}
+
 // SetShared enables cross-replica feedback. replica must be stable for the
 // lifetime of the process; it identifies this process's Redis snapshot.
 func (s *Stats) SetShared(store SharedStore, replica string) {

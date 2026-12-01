@@ -95,7 +95,7 @@ func (h *Handler) pickAccount(q *request) *pool.Account {
 		}
 		// A short-lived cached full hint cannot permanently exclude an account
 		// released since the previous request, even with AccountWait == 0.
-		if _, ok := h.Limiter.(OccupancyLimiter); !ok || q.at.capacity.fresh || pass != 0 {
+		if _, ok := h.activeLimiter().(OccupancyLimiter); !ok || q.at.capacity.fresh || pass != 0 {
 			break
 		}
 		counts = h.loadOccupancy(q, candidates, true)

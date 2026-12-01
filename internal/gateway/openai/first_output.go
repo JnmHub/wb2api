@@ -29,10 +29,11 @@ const maxFirstOutputPrelude = 8 << 20
 //
 // A zero timeout keeps the old behavior and does not read ahead.
 func (h *Handler) stageFirstOutput(q *request, body io.Reader, cancel context.CancelFunc) (io.Reader, error) {
-	if h.FirstOutputTimeout <= 0 {
+	timeout := h.firstOutputTimeout()
+	if timeout <= 0 {
 		return body, nil
 	}
-	return stageOutput(q, body, cancel, h.FirstOutputTimeout)
+	return stageOutput(q, body, cancel, timeout)
 }
 
 func (h *Handler) stageCodeArtsOutput(q *request, body io.Reader) (io.Reader, error) {

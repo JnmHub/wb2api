@@ -47,6 +47,7 @@ type snapshot struct {
 	customByID      map[string]CustomChannel
 	channelInflight map[string]int
 	promptCfg       PromptConfig
+	runtimeOv       RuntimeOverrides
 }
 
 func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Doc) *snapshot {
@@ -68,22 +69,24 @@ func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Do
 		customByID:      byID,
 		channelInflight: parseChannelInflight(doc),
 		promptCfg:       parsePromptConfig(doc),
+		runtimeOv:       parseRuntimeOverrides(doc),
 	}
 }
 
 // Store is the settings.json handle for one accounts directory.
 type Store struct {
-	dev        deviceTokenCache
-	path       string
-	loadFn     func() (Doc, error)
-	saveFn     func(Doc) error
-	updateFn   func(func(Doc) error) (Doc, error)
-	lastCheck  atomic.Int64 // unix nanos of the last stat
-	revSeq     atomic.Uint64
-	mu         sync.Mutex    // serialises writers
-	refreshMu  sync.Mutex    // serialises refresh I/O, independent of committed writes
-	refreshSeq atomic.Uint64 // completed refreshes, including unchanged/error results
-	snap       atomic.Pointer[snapshot]
+	dev         deviceTokenCache
+	path        string
+	loadFn      func() (Doc, error)
+	saveFn      func(Doc) error
+	updateFn    func(func(Doc) error) (Doc, error)
+	lastCheck   atomic.Int64 // unix nanos of the last stat
+	revSeq      atomic.Uint64
+	mu          sync.Mutex    // serialises writers
+	refreshMu   sync.Mutex    // serialises refresh I/O, independent of committed writes
+	refreshSeq  atomic.Uint64 // completed refreshes, including unchanged/error results
+	snap        atomic.Pointer[snapshot]
+	runtimeDefs atomic.Pointer[RuntimeConfig]
 }
 
 // Open returns a Store for dir/settings.json. The file need not exist.

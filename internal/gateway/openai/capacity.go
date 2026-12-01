@@ -33,8 +33,8 @@ type admissionState struct {
 func (h *Handler) startAdmission(q *request) {
 	if q.at.capacity == nil {
 		q.at.capacity = &admissionState{started: time.Now()}
-		if h.AccountWait > 0 {
-			q.at.admissionDeadline = time.Now().Add(h.AccountWait)
+		if wait := h.accountWait(); wait > 0 {
+			q.at.admissionDeadline = time.Now().Add(wait)
 			if !q.codeArtsDeadline.IsZero() && q.codeArtsDeadline.Before(q.at.admissionDeadline) {
 				q.at.admissionDeadline = q.codeArtsDeadline
 			}
@@ -82,35 +82,37 @@ func (h *Handler) admissionFailed(q *request) bool {
 // accountLimit is the per-account concurrency ceiling that applies to acc:
 // per-account override > channel setting > global setting.
 func (h *Handler) accountLimit(acc *pool.Account) int {
+	fallback := h.globalInflightFallback()
 	if acc != nil {
 		if rec := acc.Record(); rec != nil {
 			if h.Settings != nil {
-				return h.Settings.EffectiveAccountInflight(rec, h.AccountInflight)
+				return h.Settings.EffectiveAccountInflight(rec, fallback)
 			}
 			if rec.MaxInflight > 0 {
 				return rec.MaxInflight
 			}
-			return realm.InflightFor(rec.Realm, h.AccountInflight)
+			return realm.InflightFor(rec.Realm, fallback)
 		}
 	}
 	if h.Settings != nil {
-		return h.Settings.EffectiveGlobalInflight(h.AccountInflight)
+		return h.Settings.EffectiveGlobalInflight(fallback)
 	}
-	return h.AccountInflight
+	return fallback
 }
 
 // realmLimit is accountLimit for a realm-wide query: every account of one realm
 // belongs to the same channel.
 func (h *Handler) realmLimit(r string) int {
+	fallback := h.globalInflightFallback()
 	if h.Settings != nil {
-		return h.Settings.EffectiveChannelInflight(r, h.AccountInflight)
+		return h.Settings.EffectiveChannelInflight(r, fallback)
 	}
-	return realm.InflightFor(r, h.AccountInflight)
+	return realm.InflightFor(r, fallback)
 }
 
 func (h *Handler) loadOccupancy(q *request, candidates []*pool.Account, fresh bool) map[string]int {
 	h.startAdmission(q)
-	lim, ok := h.Limiter.(OccupancyLimiter)
+	lim, ok := h.activeLimiter().(OccupancyLimiter)
 	if !ok || h.realmLimit(q.realm) <= 0 {
 		return nil
 	}
@@ -133,7 +135,7 @@ func (h *Handler) loadOccupancy(q *request, candidates []*pool.Account, fresh bo
 	if err != nil {
 		// Hints never replace atomic admission. Explicit availability mode can
 		// ignore a failed hint and leave the final gate to its normal policy.
-		if !h.SharedLimitFailOpen && q.r.Context().Err() == nil && (q.at.admissionDeadline.IsZero() || time.Now().Before(q.at.admissionDeadline)) {
+		if !h.sharedLimitFailOpen() && q.r.Context().Err() == nil && (q.at.admissionDeadline.IsZero() || time.Now().Before(q.at.admissionDeadline)) {
 			s.err = err
 		}
 		s.counts, s.loaded, s.refresh = nil, true, false
@@ -188,13 +190,17 @@ func (h *Handler) acquireAccount(q *request, a *pool.Account) (func(), bool, err
 	var ok bool
 	var err error
 	limit := h.accountLimit(a)
-	if lim, bounded := h.Limiter.(BoundedInflightLimiter); bounded {
+	activeLim := h.activeLimiter()
+	if activeLim == nil {
+		return func() {}, true, nil
+	}
+	if lim, bounded := activeLim.(BoundedInflightLimiter); bounded {
 		rel, ok, err = lim.AcquireWithin(q.r.Context(), a.UID, limit, q.turnID, budget)
 	} else {
 		// Compatibility: the legacy interface cannot separate admission I/O
 		// from renewal lifetime. Keep its original request context and fence
 		// late success rather than canceling an admitted lease prematurely.
-		rel, ok, err = h.Limiter.Acquire(q.r.Context(), a.UID, limit, q.turnID)
+		rel, ok, err = activeLim.Acquire(q.r.Context(), a.UID, limit, q.turnID)
 	}
 	if q.r.Context().Err() != nil || (!q.at.admissionDeadline.IsZero() && !time.Now().Before(q.at.admissionDeadline)) {
 		if rel != nil {

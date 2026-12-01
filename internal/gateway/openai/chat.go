@@ -113,6 +113,9 @@ type Handler struct {
 	OnUsage func(UsageEvent)
 	// Limiter optionally enforces account concurrency across processes.
 	Limiter InflightLimiter
+	// SharedLimiter holds the connected Redis limiter even when redis_inflight
+	// starts at 0 so the panel can toggle shared account limiting on/off live.
+	SharedLimiter InflightLimiter
 	// SharedLimitFailOpen explicitly trades cluster-wide concurrency safety for
 	// availability during Redis failure. The default is fail closed.
 	SharedLimitFailOpen bool
@@ -157,6 +160,7 @@ type Handler struct {
 	Limits *usageest.Estimator
 
 	keyCache   atomic.Pointer[keyCache]
+	runtimeRev atomic.Uint64
 	keyMu      sync.Mutex
 	keyGates   map[string]*keyGate
 	promptMu   sync.Mutex
@@ -191,20 +195,6 @@ func (h *Handler) activeKeys() []settings.APIKey {
 	keys := h.Settings.APIKeys(false)
 	h.keyCache.Store(&keyCache{rev: rev, keys: keys})
 	return keys
-}
-
-func (h *Handler) maxBody() int64 {
-	if h.MaxBody > 0 {
-		return h.MaxBody
-	}
-	return 16 << 20
-}
-
-func (h *Handler) maxAttempts() int {
-	if h.MaxAttempts > 0 {
-		return h.MaxAttempts
-	}
-	return 5
 }
 
 func (h *Handler) logger() *slog.Logger {

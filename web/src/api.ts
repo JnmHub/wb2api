@@ -527,9 +527,26 @@ export interface ChannelInflightView {
   defaults: Record<string, number>
 }
 
+export interface RuntimeConfig {
+  sched_top_k: number
+  max_attempts: number
+  sticky_escape_ttft_ms: number
+  sticky_escape_error_rate: number
+  per_account_inflight: number
+  redis_inflight: number
+  redis_wait_ms: number
+  shared_limit_fail_open: boolean
+  max_body_mb: number
+  first_output_ms: number
+  downstream_write_ms: number
+}
+
 export interface SettingsView {
   realm: { current: Realm; options: string[] }
   custom_channels?: CustomChannel[]
+  runtime?: RuntimeConfig
+  runtime_defaults?: RuntimeConfig
+  redis_connected?: boolean
   channel_inflight?: ChannelInflightView
   keys: KeyView[]
   auth_required: boolean

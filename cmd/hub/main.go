@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -252,6 +253,24 @@ func main() {
 		os.Exit(1)
 	}
 	st.SyncCustomChannels()
+	// Startup CLI flags / env vars serve only as initial baseline defaults;
+	// panel edits persisted in settings.json / PostgreSQL wb_settings take
+	// precedence and hot-reload without restarting.
+	cliRuntime := settings.RuntimeConfig{
+		SchedTopK:             *topK,
+		MaxAttempts:           *maxAttempts,
+		StickyEscapeTTFTMS:    *stickyTTFT,
+		StickyEscapeErrorRate: *stickyErr,
+		PerAccountInflight:    *perAccount,
+		RedisInflight:         *redisInflight,
+		RedisWaitMS:           *redisWaitMS,
+		SharedLimitFailOpen:   *sharedFailOpen,
+		MaxBodyMB:             *maxBodyMB,
+		FirstOutputMS:         *firstOutputMS,
+		DownstreamWriteMS:     *downstreamWriteMS,
+	}
+	st.SetRuntimeDefaults(cliRuntime)
+	rc := st.RuntimeConfig()
 
 	var recs []*accounts.Record
 	var errs []accounts.LoadError
@@ -346,16 +365,16 @@ func main() {
 	p := pool.New(recs)
 	accountPool = p
 	mistralsync.HealQuotaRejections(p, persist, log, time.Now())
-	p.SetTopK(*topK)
+	p.SetTopK(rc.SchedTopK)
 	// Unify the global per-account fallback across the account pool, Settings
 	// panel, CodeArts sessions, scheduler view, and gateway handler so the
-	// panel and live admission always report and enforce the exact same ceiling.
-	globalInflight := *perAccount
-	if *redisInflight > 0 && (globalInflight <= 0 || *redisInflight < globalInflight) {
-		globalInflight = *redisInflight
+	// panel and live admission always report and enforce the exact same ceiling
+	// and update live whenever settings change.
+	liveGlobalInflight := func() int {
+		return st.RuntimeConfig().GlobalInflight()
 	}
 	p.SetInflightResolver(func(rec *accounts.Record) int {
-		return st.EffectiveAccountInflight(rec, globalInflight)
+		return st.EffectiveAccountInflight(rec, liveGlobalInflight())
 	})
 	applyProxySlots := func() {
 		var slots []pool.ProxySlot
@@ -376,26 +395,27 @@ func main() {
 	if pgDB != nil {
 		refresher.SetCodeArtsPostgres(pgDB.Pool)
 	}
-	feedback := sched.NewStats(time.Duration(*stickyTTFT)*time.Millisecond, *stickyErr)
+	feedback := sched.NewStats(time.Duration(rc.StickyEscapeTTFTMS)*time.Millisecond, rc.StickyEscapeErrorRate)
 	if *upstreamOverride != "" {
 		refresher.BaseURL = func(*pool.Account) string { return *upstreamOverride }
 	}
 	h := &openai.Handler{
 		Pool: p, Up: up, Settings: st, Log: log, Refresher: refresher, Persist: persist,
-		UpstreamOverride: *upstreamOverride, MaxAttempts: *maxAttempts, FilterMode: mode,
-		MaxBody:                int64(*maxBodyMB) << 20,
-		AccountInflight:        globalInflight,
-		AccountWait:            time.Duration(*redisWaitMS) * time.Millisecond,
-		SharedLimitFailOpen:    *sharedFailOpen,
-		DownstreamWriteTimeout: time.Duration(*downstreamWriteMS) * time.Millisecond,
-		FirstOutputTimeout:     time.Duration(*firstOutputMS) * time.Millisecond,
+		UpstreamOverride: *upstreamOverride, MaxAttempts: cliRuntime.MaxAttempts, FilterMode: mode,
+		MaxBody:                int64(cliRuntime.MaxBodyMB) << 20,
+		AccountInflight:        cliRuntime.GlobalInflight(),
+		AccountWait:            time.Duration(cliRuntime.RedisWaitMS) * time.Millisecond,
+		SharedLimitFailOpen:    cliRuntime.SharedLimitFailOpen,
+		DownstreamWriteTimeout: time.Duration(cliRuntime.DownstreamWriteMS) * time.Millisecond,
+		FirstOutputTimeout:     time.Duration(cliRuntime.FirstOutputMS) * time.Millisecond,
 		Sched:                  feedback,
 	}
 	p.SetScorer(h.AccountScore)
 	if rdb != nil {
 		lim := redisx.NewLimiter(rdb)
 		h.KeyLimiter = lim
-		if *redisInflight > 0 {
+		h.SharedLimiter = lim
+		if cliRuntime.RedisInflight > 0 {
 			h.Limiter = lim
 		}
 		// Conversation affinity is best-effort cross-replica state: a missed
@@ -714,7 +734,7 @@ func main() {
 	(&api.Scheduler{
 		Pool: p, Feedback: feedback, TopK: p.TopK,
 		Score: func(a *pool.Account) int64 { return h.AccountScore(a, "") },
-		Realm: realmSw.Get, MaxInflight: globalInflight,
+		Realm: realmSw.Get, MaxInflight: cliRuntime.GlobalInflight(), MaxInflightFn: liveGlobalInflight,
 	}).Register(mux, auth.Require)
 	sched := &scheduler.Scheduler{
 		Pool: p, Ops: opsClient, Refresher: refresher, Settings: st, Log: log, Windows: windows, Scan: scanner,
@@ -776,7 +796,7 @@ func main() {
 	// lease per attempt instead of firing blindly.
 	h.Sessions = &codeartsync.Sessions{
 		Pool: p, Log: log, Base: *upstreamOverride, Client: up.LeaseHTTPClient,
-		Limit: func(rec *accounts.Record) int { return st.EffectiveAccountInflight(rec, globalInflight) },
+		Limit: func(rec *accounts.Record) int { return st.EffectiveAccountInflight(rec, liveGlobalInflight()) },
 	}
 	// The mistral channel has no chore and no refresh grant: its service only
 	// reads each key's own catalogue and plan figures. One service for the panel
@@ -800,9 +820,36 @@ func main() {
 	})
 	(&api.Operations{Ops: opsClient, Pool: p, Store: st, Up: up, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
 		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
-	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: globalInflight}).Register(mux, auth.Require)
+	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, Sched: feedback, HasRedis: rdb != nil, DefaultInflight: cliRuntime.GlobalInflight()}).Register(mux, auth.Require)
 	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
 	upgradeCh := make(chan string, 1)
+	var execScheduled atomic.Bool
+	resolveCurrentBinary := func() (string, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("resolve executable path: %w", err)
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+			exe = resolved
+		}
+		return exe, nil
+	}
+	scheduleRestart := func() error {
+		exe, err := resolveCurrentBinary()
+		if err != nil {
+			return err
+		}
+		if !execScheduled.CompareAndSwap(false, true) {
+			return api.ErrRestartBusy
+		}
+		// Give the HTTP 202 response a brief moment to flush cleanly before
+		// quiesceHTTP starts closing idle connections.
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			upgradeCh <- exe
+		}()
+		return nil
+	}
 	checker := &updates.Checker{
 		Current: version,
 		Enabled: st.UpdateCheckEnabled,
@@ -810,15 +857,14 @@ func main() {
 		Log:     log,
 		DataDir: *accountsDir,
 		OnUpgrade: func(targetBin string) error {
-			select {
-			case upgradeCh <- targetBin:
-				return nil
-			default:
-				return errors.New("upgrade already scheduled")
+			if !execScheduled.CompareAndSwap(false, true) {
+				return api.ErrRestartBusy
 			}
+			upgradeCh <- targetBin
+			return nil
 		},
 	}
-	(&api.Updates{Checker: checker}).Register(mux, auth.Require)
+	(&api.Updates{Checker: checker, OnRestart: scheduleRestart}).Register(mux, auth.Require)
 	background.start(func() {
 		select {
 		case <-time.After(30 * time.Second):
@@ -904,18 +950,51 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	reload := make(chan os.Signal, 1)
+	notifyReload(reload)
 	select {
 	case <-stop:
 		log.Info("shutting down")
 		signal.Stop(stop)
+		signal.Stop(reload)
 		closeAll(15 * time.Second)
-	case targetBin := <-upgradeCh:
-		log.Info("starting zero-downtime upgrade", "target", targetBin)
+	case <-reload:
+		if !execScheduled.CompareAndSwap(false, true) {
+			// Another upgrade/restart is already in flight on upgradeCh.
+			targetBin := <-upgradeCh
+			log.Info("starting zero-downtime exec", "target", targetBin)
+			signal.Stop(stop)
+			signal.Stop(reload)
+			if err := execZeroDowntime(targetBin, ln, func() {
+				closeAll(30 * time.Second)
+			}); err != nil {
+				log.Error("zero-downtime exec failed", "err", err)
+				os.Exit(1)
+			}
+			return
+		}
+		exe, err := resolveCurrentBinary()
+		if err != nil {
+			log.Error("SIGHUP zero-downtime restart failed: cannot locate binary", "err", err)
+			os.Exit(1)
+		}
+		log.Info("received SIGHUP; starting zero-downtime restart", "target", exe)
 		signal.Stop(stop)
+		signal.Stop(reload)
+		if err := execZeroDowntime(exe, ln, func() {
+			closeAll(30 * time.Second)
+		}); err != nil {
+			log.Error("SIGHUP zero-downtime restart failed", "err", err)
+			os.Exit(1)
+		}
+	case targetBin := <-upgradeCh:
+		log.Info("starting zero-downtime exec", "target", targetBin)
+		signal.Stop(stop)
+		signal.Stop(reload)
 		if err := execZeroDowntime(targetBin, ln, func() {
 			closeAll(30 * time.Second)
 		}); err != nil {
-			log.Error("zero-downtime upgrade failed", "err", err)
+			log.Error("zero-downtime exec failed", "err", err)
 			os.Exit(1)
 		}
 	}

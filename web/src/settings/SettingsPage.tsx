@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, Button, Card, Checkbox, Col, Divider, Input, InputNumber, Popconfirm, Progress, Row, Select, Space, Switch, Tag, Typography } from 'antd'
-import { Download, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Download, Plus, RefreshCw, RotateCw, Trash2 } from 'lucide-react'
 import { ApiError, get, patch, post, type PromptRule, type SettingsView, type UpdateStatus } from '../api'
 import { buildRealmOptions, getRealmLabel, isBuiltInRealm } from '../format'
 import { Toggle } from '../components/Modal'
@@ -10,6 +10,7 @@ import { ConcurrencySection } from './ConcurrencySection'
 import { CustomChannelsSection } from './CustomChannelsSection'
 import { KeysSection } from './KeysSection'
 import { ProxySection } from './ProxySection'
+import { RuntimeTuningSection } from './RuntimeTuningSection'
 
 export function useSettings() {
   return useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings') })
@@ -90,6 +91,7 @@ export function SettingsPage() {
       </Card>
 
       <CustomChannelsSection s={s} />
+      <RuntimeTuningSection s={s} />
       <ConcurrencySection s={s} />
       <CatalogSection s={s} />
       <KeysSection s={s} />
@@ -539,8 +541,11 @@ const applyStageLabel: Record<string, string> = {
 function UpdatesSection() {
   const qc = useQueryClient()
   const [waitingRestart, setWaitingRestart] = useState(false)
+  const [manualRestarting, setManualRestarting] = useState(false)
+  const [restartedOk, setRestartedOk] = useState(false)
   const [upgradedTo, setUpgradedTo] = useState<string | null>(null)
   const baselineVersion = useRef<string>('')
+  const manualRestartAt = useRef<number>(0)
 
   const q = useQuery({
     queryKey: ['updates'],
@@ -548,7 +553,7 @@ function UpdatesSection() {
     retry: false,
     refetchInterval: (query) => {
       const data = query.state.data
-      if (waitingRestart || data?.applying || data?.apply_stage === 'restarting') {
+      if (waitingRestart || manualRestarting || data?.applying || data?.apply_stage === 'restarting') {
         return 1200
       }
       return 60_000
@@ -563,8 +568,17 @@ function UpdatesSection() {
     onSuccess: (st) => {
       baselineVersion.current = st.current_version
       setUpgradedTo(null)
+      setRestartedOk(false)
       setWaitingRestart(true)
       qc.setQueryData(['updates'], st)
+    },
+  })
+  const restart = useMutation({
+    mutationFn: () => post<{ ok: boolean; message: string }>('/api/v2/updates/restart', {}),
+    onSuccess: () => {
+      manualRestartAt.current = Date.now()
+      setRestartedOk(false)
+      setManualRestarting(true)
     },
   })
   const st = q.data
@@ -583,19 +597,43 @@ function UpdatesSection() {
     }
   }, [waitingRestart, st])
 
+  useEffect(() => {
+    if (!manualRestarting || !st || q.isError) return
+    // Wait at least 1.5s after trigger so the first post-exec poll proves the
+    // new process image is serving cleanly.
+    const elapsed = Date.now() - manualRestartAt.current
+    if (elapsed >= 1500 && !st.applying) {
+      setManualRestarting(false)
+      setRestartedOk(true)
+    }
+  }, [manualRestarting, st, q.isError, q.dataUpdatedAt])
+
   const hasNewer = Boolean(st?.update_available)
   const canApply = Boolean(st?.can_self_update && st?.latest_version && (hasNewer || st.current_version !== st.latest_version))
   const isApplying = Boolean(st?.applying || waitingRestart)
+  const isBusy = isApplying || manualRestarting
   const deployLabel = st?.deploy_mode === 'docker' ? 'Docker 容器' : '二进制部署'
 
   return (
     <Card
-      title="版本与一键更新"
+      title="版本、热更新与零停机重启"
       extra={
-        <Space size={8}>
-          <Button size="small" icon={<RefreshCw size={14} />} loading={check.isPending} disabled={isApplying} onClick={() => check.mutate()}>
+        <Space size={8} wrap>
+          <Button size="small" icon={<RefreshCw size={14} />} loading={check.isPending} disabled={isBusy} onClick={() => check.mutate()}>
             立即检查
           </Button>
+          <Popconfirm
+            title="确认执行零停机重启？"
+            description="将继承当前监听端口、排空全部在飞请求后原地热切换拉起新进程，不中断在线客户端连接（Unix 下亦可发送 SIGHUP 触发）。"
+            okText="零停机重启"
+            cancelText="取消"
+            disabled={isBusy}
+            onConfirm={() => restart.mutate()}
+          >
+            <Button size="small" icon={<RotateCw size={14} />} loading={restart.isPending || manualRestarting} disabled={isBusy}>
+              零停机重启
+            </Button>
+          </Popconfirm>
           {st?.can_self_update && (
             <Popconfirm
               title={`确认无缝更新至 ${st.latest_tag || st.latest_version || '最新版本'}？`}
@@ -606,7 +644,7 @@ function UpdatesSection() {
               }
               okText="立即更新"
               cancelText="取消"
-              disabled={!canApply || isApplying}
+              disabled={!canApply || isBusy}
               onConfirm={() =>
                 apply.mutate({
                   version: st.latest_tag || st.latest_version || '',
@@ -619,7 +657,7 @@ function UpdatesSection() {
                 size="small"
                 icon={<Download size={14} />}
                 loading={apply.isPending || isApplying}
-                disabled={!canApply}
+                disabled={!canApply || manualRestarting}
               >
                 {hasNewer ? `一键更新 ${st.latest_tag || st.latest_version}` : '一键无缝更新'}
               </Button>
@@ -629,11 +667,34 @@ function UpdatesSection() {
       }
     >
       <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-        兼容 <b>Docker 部署</b> 与 <b>二进制部署</b>：更新时先下载并严格校验 SHA-256，随后保留监听端口、等待在途请求完成再无缝热切换进程，不中断服务。
+        兼容 <b>Docker 部署</b> 与 <b>二进制部署</b>：支持一键无缝升级与原地<b>零停机重启</b>（保留监听 Socket FD、排空在飞请求后热切换，Unix 环境也支持{' '}
+        <code>kill -HUP &lt;pid&gt;</code>）。
       </Typography.Paragraph>
-      {q.isError && !waitingRestart && <Typography.Text type="secondary">更新检查接口不可用。</Typography.Text>}
+      {q.isError && !waitingRestart && !manualRestarting && <Typography.Text type="secondary">更新检查接口不可用。</Typography.Text>}
       {apply.isError && (
         <Alert type="error" showIcon style={{ marginBottom: 10 }} message="发起更新失败" description={String(apply.error)} />
+      )}
+      {restart.isError && (
+        <Alert type="error" showIcon style={{ marginBottom: 10 }} message="发起零停机重启失败" description={String(restart.error)} />
+      )}
+      {manualRestarting && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message="正在执行零停机重启…"
+          description="正在继承监听端口并排空在飞请求，新进程就绪后将自动恢复状态。"
+        />
+      )}
+      {restartedOk && (
+        <Alert
+          type="success"
+          showIcon
+          closable
+          onClose={() => setRestartedOk(false)}
+          style={{ marginBottom: 10 }}
+          message="零停机重启已完成，服务已平滑切入新进程。"
+        />
       )}
       {upgradedTo && (
         <Alert
@@ -716,6 +777,10 @@ function UpstreamSection({ s }: { s: SettingsView }) {
   const save = useSaveSettings()
   const [hdr, setHdr] = useState(String(s.upstream.header_timeout_seconds))
   const [idle, setIdle] = useState(String(s.upstream.idle_timeout_seconds))
+  useEffect(() => {
+    setHdr(String(s.upstream.header_timeout_seconds))
+    setIdle(String(s.upstream.idle_timeout_seconds))
+  }, [s.upstream.header_timeout_seconds, s.upstream.idle_timeout_seconds])
   const [codeArtsHistoryLimit, setCodeArtsHistoryLimit] = useState<number | undefined>()
   const [raccoonHistoryLimit, setRaccoonHistoryLimit] = useState<number | undefined>()
   const [token, setToken] = useState('')
@@ -783,6 +848,9 @@ function UpstreamSection({ s }: { s: SettingsView }) {
         </Button>
       }
     >
+      <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
+        上游超时与 Mistral HTTP/2 连接配置保存后<b>立即对新请求热生效</b>，不重启进程、不打断当前在飞的流式请求。
+      </Typography.Paragraph>
       <Row gutter={[12, 12]}>
         <Col xs={24} md={8}>
           <Typography.Text type="secondary">响应头超时（秒）：连接 + 首字节</Typography.Text>

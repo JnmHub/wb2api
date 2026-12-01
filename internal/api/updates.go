@@ -9,8 +9,16 @@ import (
 	"wb2api/internal/updates"
 )
 
-// Updates serves update status, manual check, and verified zero-downtime apply.
-type Updates struct{ Checker *updates.Checker }
+// ErrRestartBusy is returned when a zero-downtime restart or upgrade is already
+// in progress.
+var ErrRestartBusy = errors.New("restart or upgrade already scheduled")
+
+// Updates serves update status, manual check, verified zero-downtime apply,
+// and in-place zero-downtime restart.
+type Updates struct {
+	Checker   *updates.Checker
+	OnRestart func() error
+}
 
 func (u *Updates) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, u.Checker.Status())
@@ -49,13 +57,35 @@ func (u *Updates) apply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, st)
 }
 
+func (u *Updates) restart(w http.ResponseWriter, r *http.Request) {
+	if u.OnRestart == nil {
+		writeErr(w, http.StatusNotImplemented, "zero-downtime restart is not available in this mode")
+		return
+	}
+	if err := u.OnRestart(); err != nil {
+		if errors.Is(err, ErrRestartBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":      true,
+		"message": "已触发零停机重启（继承监听端口并排空在飞请求），服务将在数秒内完成切换。",
+	})
+}
+
 // Register mounts the routes; wrap is the panel authentication.
 func (u *Updates) Register(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
-	if u.Checker == nil {
+	if u.Checker == nil && u.OnRestart == nil {
 		return
 	}
 	h := func(f http.HandlerFunc) http.Handler { return wrap(f) }
-	mux.Handle("GET /api/v2/updates", h(u.get))
-	mux.Handle("POST /api/v2/updates/check", h(u.check))
-	mux.Handle("POST /api/v2/updates/apply", h(u.apply))
+	if u.Checker != nil {
+		mux.Handle("GET /api/v2/updates", h(u.get))
+		mux.Handle("POST /api/v2/updates/check", h(u.check))
+		mux.Handle("POST /api/v2/updates/apply", h(u.apply))
+	}
+	mux.Handle("POST /api/v2/updates/restart", h(u.restart))
 }

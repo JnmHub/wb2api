@@ -98,10 +98,7 @@ func (d *deadlineWriter) Close() {
 // is terminal: the paid generation must never be replayed or followed by a second
 // error envelope after a partial 200 response.
 func (h *Handler) completeJSON(w http.ResponseWriter, r *http.Request, cancelUp func(), b []byte, ev UsageEvent) {
-	timeout := h.DownstreamWriteTimeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
-	}
+	timeout := h.downstreamWriteTimeout()
 	d := newDeadlineWriter(r.Context(), w, timeout)
 	defer d.Close()
 	w.Header().Set("Content-Type", "application/json")
@@ -137,10 +134,7 @@ func (h *Handler) completeJSON(w http.ResponseWriter, r *http.Request, cancelUp 
 }
 
 func (h *Handler) newRelayWriter(w http.ResponseWriter, r *http.Request) *relayWriter {
-	timeout := h.DownstreamWriteTimeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
-	}
+	timeout := h.downstreamWriteTimeout()
 	d := newDeadlineWriter(r.Context(), w, timeout)
 	out := newRelayWriter(w)
 	out.Writer.Reset(d)

@@ -44,7 +44,7 @@ func (h *Handler) acquireKeyResult(ctx context.Context, keyID, member string, li
 	if keyID == "" {
 		return func() {}, true, nil
 	}
-	wait := h.AccountWait
+	wait := h.accountWait()
 	if wait <= 0 {
 		wait = 2 * time.Second
 	}
@@ -56,7 +56,7 @@ func (h *Handler) acquireKeyResult(ctx context.Context, keyID, member string, li
 		if ctx.Err() != nil {
 			return nil, false, nil
 		}
-		if !h.SharedLimitFailOpen {
+		if !h.sharedLimitFailOpen() {
 			return nil, false, err
 		}
 		h.logger().Warn("shared key limiter unavailable; explicitly configured local fallback", "key", keyID, "err", err)

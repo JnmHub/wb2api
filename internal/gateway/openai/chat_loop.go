@@ -116,11 +116,12 @@ func (q *request) rateErr(wait int, message, detail string) {
 
 // run serves one parsed request: payload is a chat-completions body.
 func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, key *settings.APIKey, payload *jsonx.Obj, opts runOpts) {
+	h.syncRuntime()
 	r, stopLatency := startLatency(r, start)
 	defer stopLatency()
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	if owner, ok := h.Limiter.(leaseLossAware); ok {
+	if owner, ok := h.activeLimiter().(leaseLossAware); ok {
 		ctx = owner.WithLeaseLoss(ctx, cancel)
 	}
 	if owner, ok := h.KeyLimiter.(leaseLossAware); ok {
@@ -403,7 +404,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 					if acc.AtCapacity(h.accountLimit(acc)) {
 						q.at.allFull = true
 						q.at.full = map[string]*pool.Account{acc.UID: acc}
-						if !q.at.waited && h.AccountWait > 0 {
+						if !q.at.waited && h.accountWait() > 0 {
 							wa, rel, ok := h.waitForFullAccount(q)
 							if ok {
 								acc, release, slotHeld = wa, rel, true
@@ -445,7 +446,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 					// Every ready account has now been probed once. Only now
 					// is it safe to queue: a free account must win before we
 					// wait on a full one.
-					if pinned == nil && !q.at.waited && len(q.at.full) > 0 && h.AccountWait > 0 {
+					if pinned == nil && !q.at.waited && len(q.at.full) > 0 && h.accountWait() > 0 {
 						if wa, rel, ok := h.waitForFullAccount(q); ok {
 							acc, release, slotHeld = wa, rel, true
 							q.at.waited = true
@@ -470,7 +471,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			}
 			q.at.tried[acc.UID] = struct{}{}
 			q.at.lastUID = acc.UID
-			if !slotHeld && h.Limiter != nil && h.accountLimit(acc) > 0 {
+			if !slotHeld && h.activeLimiter() != nil && h.accountLimit(acc) > 0 {
 				var rel func()
 				var ok bool
 				var lerr error
@@ -483,7 +484,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 					if r.Context().Err() != nil {
 						return
 					}
-					if !h.SharedLimitFailOpen {
+					if !h.sharedLimitFailOpen() {
 						q.at.capacity.err = lerr
 						h.admissionFailed(q)
 						return
@@ -493,7 +494,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 					// Pinned routes cannot fail over, so they are the one case
 					// where waiting on the selected account is correct. For
 					// ordinary routing we first probe every other free account.
-					if pinned != nil && h.AccountWait > 0 && !q.at.waited {
+					if pinned != nil && h.accountWait() > 0 && !q.at.waited {
 						h.noteAccountFull(q, acc)
 						if wa, wr, acquired := h.waitForFullAccount(q); acquired {
 							acc, rel, ok, slotHeld = wa, wr, true, true

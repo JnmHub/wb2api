@@ -16,7 +16,7 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 	q.at.waited = true
 	q.at.allFull = true
 	ctx := q.r.Context()
-	if ctx.Err() != nil || h.AccountWait <= 0 {
+	if ctx.Err() != nil || h.accountWait() <= 0 {
 		return nil, nil, false
 	}
 	h.startAdmission(q)
@@ -73,7 +73,8 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 				continue
 			}
 			sharedRelease := func() {}
-			if h.Limiter != nil && limit > 0 {
+			activeLim := h.activeLimiter()
+			if activeLim != nil && limit > 0 {
 				remaining := time.Until(deadline)
 				if remaining <= 0 || ctx.Err() != nil {
 					localRelease()
@@ -81,11 +82,11 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 				}
 				var rel func()
 				var err error
-				if bounded, canBound := h.Limiter.(BoundedInflightLimiter); canBound {
+				if bounded, canBound := activeLim.(BoundedInflightLimiter); canBound {
 					// Hints already found potential space. Do one atomic probe,
 					// not a per-account queue that serially stalls alternatives.
 					rel, ok, err = bounded.AcquireWithin(ctx, a.UID, limit, q.turnID, minDur(remaining, 10*time.Millisecond))
-				} else if waiter, canWait := h.Limiter.(WaitingInflightLimiter); canWait {
+				} else if waiter, canWait := activeLim.(WaitingInflightLimiter); canWait {
 					budget := remaining
 					if multiple {
 						// Leave the rest of this round a share even when AccountWait
@@ -104,9 +105,10 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 					// its request-scoped lease context; a blocking implementation
 					// can overrun AccountWait (checked again on return). It must
 					// implement AcquireWait to bound I/O independently of lease life.
-					rel, ok, err = h.Limiter.Acquire(ctx, a.UID, limit, q.turnID)
+					rel, ok, err = activeLim.Acquire(ctx, a.UID, limit, q.turnID)
 				}
-				if err != nil && h.SharedLimitFailOpen && ctx.Err() == nil {
+				failOpen := h.sharedLimitFailOpen()
+				if err != nil && failOpen && ctx.Err() == nil {
 					// Explicit availability policy, never a silent downgrade.
 					err, ok = nil, true
 				}
@@ -119,7 +121,7 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 						if ctx.Err() == nil && time.Now().Before(deadline) {
 							q.at.capacity.err = err
 						}
-						if !h.SharedLimitFailOpen {
+						if !failOpen {
 							return nil, nil, false
 						}
 						failed[a.UID] = true
@@ -130,7 +132,7 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 					if !multiple {
 						// AcquireWait already spent the owner's whole budget; an
 						// atomic-only probe must refresh and retry until deadline.
-						if _, atomicOnly := h.Limiter.(BoundedInflightLimiter); !atomicOnly {
+						if _, atomicOnly := activeLim.(BoundedInflightLimiter); !atomicOnly {
 							return nil, nil, false
 						}
 					}
