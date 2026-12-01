@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,15 +35,23 @@ type Request struct {
 	// FreshConnection gives a generation its own socket for the entire exchange.
 	FreshConnection bool
 	// StandardHTTP routes the call through a dedicated per-(account, proxy)
-	// net/http.Transport with HTTP/2 multiplexing, generous idle pooling, and
-	// transparent gzip decompression instead of the custom HTTP/1.1 + uTLS
-	// Wire framing. Use for standard public OpenAI-style endpoints (e.g.
-	// Mistral) that do not require CPython header ordering or TLS mimicry.
+	// net/http.Transport connection pool with transparent gzip decompression
+	// instead of the custom uTLS Wire framing. By default it uses parallel
+	// HTTP/1.1 Keep-Alive connections (eliminating HTTP/2 head-of-line
+	// blocking, upload congestion, and PROTOCOL_ERROR under high concurrency);
+	// setting WB_MISTRAL_H2_CONNS=N (or WB_UPSTREAM_H2_CONNS=N) switches to N
+	// sharded HTTP/2 transports per account.
 	StandardHTTP bool
 	// HeaderTimeout overrides the wire's response-header timeout (0 = default).
 	HeaderTimeout time.Duration
 	// OnPhase observes the duration of an outbound phase, including failed I/O.
 	OnPhase func(phase string, elapsed time.Duration)
+}
+
+type stdShard struct {
+	client    *http.Client
+	transport *http.Transport
+	inflight  atomic.Int32
 }
 
 // Wire is a minimal HTTP/1.1 client that owns the exact bytes put on the
@@ -55,14 +64,19 @@ type Wire struct {
 	Proxy *url.URL
 	// Roots overrides the trust store (tests); nil uses the system pool.
 	Roots *x509.CertPool
+	// StandardH2Shards optionally overrides the HTTP/2 shard count for
+	// StandardHTTP (0 = pure HTTP/1.1 parallel Keep-Alive pool; >0 = N sharded
+	// HTTP/2 transports). Negative means read WB_MISTRAL_H2_CONNS /
+	// WB_UPSTREAM_H2_CONNS (default 0).
+	StandardH2Shards int
 
 	mu            sync.Mutex
 	idle          map[string][]*wireConn
 	leaseHTTPOnce sync.Once
 	leaseHTTP     *http.Client
 	stdHTTPOnce   sync.Once
-	stdClient     *http.Client
-	stdTransport  atomic.Pointer[http.Transport]
+	stdShards     atomic.Pointer[[]*stdShard]
+	stdRR         atomic.Uint64
 }
 
 type wireConn struct {
@@ -74,7 +88,7 @@ type wireConn struct {
 
 // NewWire creates a Wire; proxy may be nil (direct).
 func NewWire(t Timeouts, proxy *url.URL) *Wire {
-	return &Wire{T: t, Proxy: proxy, idle: map[string][]*wireConn{}}
+	return &Wire{T: t, Proxy: proxy, StandardH2Shards: -1, idle: map[string][]*wireConn{}}
 }
 
 // maxIdlePerHost matches high per-account concurrency ceilings (e.g. Mistral
@@ -173,47 +187,122 @@ func (w *Wire) CloseIdle() {
 		delete(w.idle, k)
 	}
 	w.mu.Unlock()
-	if tr := w.stdTransport.Load(); tr != nil {
-		tr.CloseIdleConnections()
+	if shards := w.stdShards.Load(); shards != nil {
+		for _, sh := range *shards {
+			if sh != nil && sh.transport != nil {
+				sh.transport.CloseIdleConnections()
+			}
+		}
 	}
 }
 
-func (w *Wire) standardHTTPClient() *http.Client {
-	w.stdHTTPOnce.Do(func() {
-		dialer := &net.Dialer{Timeout: w.T.Dial, KeepAlive: 30 * time.Second}
-		var proxyFn func(*http.Request) (*url.URL, error)
-		if w.Proxy != nil {
-			proxyFn = http.ProxyURL(w.Proxy)
+func standardH2ShardsFromEnv() int {
+	for _, key := range []string{"WB_MISTRAL_H2_CONNS", "WB_UPSTREAM_H2_CONNS"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				if n <= 0 {
+					return 0
+				}
+				if n > 64 {
+					return 64
+				}
+				return n
+			}
 		}
-		tr := &http.Transport{
-			Proxy:                 proxyFn,
-			DialContext:           dialer.DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   maxIdlePerHost,
-			IdleConnTimeout:       idleTTL,
-			TLSHandshakeTimeout:   w.T.TLS,
-			ExpectContinueTimeout: 1 * time.Second,
-			TLSClientConfig: &tls.Config{
-				RootCAs:    w.roots(),
-				MinVersion: tls.VersionTLS12,
-			},
+	}
+	return 0
+}
+
+func (w *Wire) newStandardShard(useHTTP2 bool) *stdShard {
+	dialer := &net.Dialer{Timeout: w.T.Dial, KeepAlive: 30 * time.Second}
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if w.Proxy != nil {
+		proxyFn = http.ProxyURL(w.Proxy)
+	}
+	tlsCfg := &tls.Config{
+		RootCAs:    w.roots(),
+		MinVersion: tls.VersionTLS12,
+	}
+	tr := &http.Transport{
+		Proxy:                 proxyFn,
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		IdleConnTimeout:       idleTTL,
+		TLSHandshakeTimeout:   w.T.TLS,
+		ExpectContinueTimeout: 1 * time.Second,
+		ReadBufferSize:        32 << 10,
+		WriteBufferSize:       32 << 10,
+		TLSClientConfig:       tlsCfg,
+	}
+	if useHTTP2 {
+		tr.ForceAttemptHTTP2 = true
+		tr.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     10 * time.Second,
 		}
-		w.stdTransport.Store(tr)
-		w.stdClient = &http.Client{
+	} else {
+		// Explicitly pin to HTTP/1.1 Keep-Alive so high-concurrency LLM streams
+		// fan out across parallel reused TCP connections without HTTP/2
+		// single-connection head-of-line blocking, upload congestion, or
+		// PROTOCOL_ERROR / GOAWAY cascades.
+		tr.ForceAttemptHTTP2 = false
+		tlsCfg.NextProtos = []string{"http/1.1"}
+		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	}
+	return &stdShard{
+		transport: tr,
+		client: &http.Client{
 			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
+		},
+	}
+}
+
+func (w *Wire) pickStandardShard() *stdShard {
+	w.stdHTTPOnce.Do(func() {
+		h2Shards := w.StandardH2Shards
+		if h2Shards < 0 {
+			h2Shards = standardH2ShardsFromEnv()
 		}
+		if h2Shards > 64 {
+			h2Shards = 64
+		}
+		var list []*stdShard
+		if h2Shards > 0 {
+			list = make([]*stdShard, h2Shards)
+			for i := range list {
+				list[i] = w.newStandardShard(true)
+			}
+		} else {
+			list = []*stdShard{w.newStandardShard(false)}
+		}
+		w.stdShards.Store(&list)
 	})
-	return w.stdClient
+	shards := *w.stdShards.Load()
+	if len(shards) == 1 {
+		return shards[0]
+	}
+	start := int(w.stdRR.Add(1) % uint64(len(shards)))
+	best := shards[start]
+	bestLoad := best.inflight.Load()
+	for i := 1; i < len(shards); i++ {
+		cand := shards[(start+i)%len(shards)]
+		if load := cand.inflight.Load(); load < bestLoad {
+			best = cand
+			bestLoad = load
+		}
+	}
+	return best
 }
 
 type stdBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
-	once   sync.Once
+	cancel  context.CancelFunc
+	onClose func()
+	once    sync.Once
 }
 
 func (b *stdBody) Read(p []byte) (int, error) {
@@ -227,10 +316,13 @@ func (b *stdBody) Read(p []byte) (int, error) {
 func (b *stdBody) Close() error {
 	var err error
 	b.once.Do(func() {
-		// Close body BEFORE cancelling reqCtx so HTTP/2 streams terminate
-		// cleanly with END_STREAM instead of RST_STREAM, preserving pooling.
+		// Close body BEFORE cancelling reqCtx so connections return cleanly to
+		// the Keep-Alive / HTTP/2 pool.
 		err = b.ReadCloser.Close()
 		b.cancel()
+		if b.onClose != nil {
+			b.onClose()
+		}
 	})
 	return err
 }
@@ -335,9 +427,12 @@ func (w *Wire) doStandard(ctx context.Context, r Request) (*http.Response, error
 		httpReq.Header.Set(p.Name, p.Value)
 	}
 
-	resp, err := w.standardHTTPClient().Do(httpReq)
+	shard := w.pickStandardShard()
+	shard.inflight.Add(1)
+	resp, err := shard.client.Do(httpReq)
 	stopHeaderTimer()
 	if err != nil {
+		shard.inflight.Add(-1)
 		cancelReq()
 		if hdrTimedOut.Load() && ctx.Err() == nil {
 			err = context.DeadlineExceeded
@@ -349,7 +444,11 @@ func (w *Wire) doStandard(ctx context.Context, r Request) (*http.Response, error
 		}
 		return nil, err
 	}
-	resp.Body = &stdBody{ReadCloser: resp.Body, cancel: cancelReq}
+	resp.Body = &stdBody{
+		ReadCloser: resp.Body,
+		cancel:     cancelReq,
+		onClose:    func() { shard.inflight.Add(-1) },
+	}
 	return resp, nil
 }
 
