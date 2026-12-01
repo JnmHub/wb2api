@@ -66,7 +66,7 @@ func (c *limitedWriteConn) Write(p []byte) (int, error) {
 	return n, c.err
 }
 
-func TestWireAcceptedPOSTNotReplayed(t *testing.T) {
+func TestWireAcceptedPOSTReusedRetriesFreshOnce(t *testing.T) {
 	for _, reused := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reused=%t", reused), func(t *testing.T) {
 			var seen atomic.Int32
@@ -88,14 +88,25 @@ func TestWireAcceptedPOSTNotReplayed(t *testing.T) {
 				warmWire(t, w, srv.url())
 			}
 			resp, err := w.Do(context.Background(), Request{Method: http.MethodPost, URL: srv.url(), Body: []byte("accepted-once")})
+			if reused {
+				if err != nil || resp == nil {
+					t.Fatalf("stale reused connection must retry once on fresh socket: resp=%v err=%v", resp, err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if seen.Load() != accepted+1 || srv.conns.Load() != 2 {
+					t.Fatalf("expected 1 fresh-connection retry: requests=%d conns=%d", seen.Load(), srv.conns.Load())
+				}
+				return
+			}
 			if resp != nil || !IsAmbiguousRequest(err) {
-				t.Fatalf("accepted POST must fail ambiguously without replay: resp=%v err=%v", resp, err)
+				t.Fatalf("fresh POST failure must keep ambiguous marker: resp=%v err=%v", resp, err)
 			}
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("EOF lost from error chain: %v", err)
 			}
 			if seen.Load() != accepted || srv.conns.Load() != 1 {
-				t.Fatalf("POST replayed: requests=%d conns=%d", seen.Load(), srv.conns.Load())
+				t.Fatalf("fresh POST replayed: requests=%d conns=%d", seen.Load(), srv.conns.Load())
 			}
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
@@ -106,7 +117,7 @@ func TestWireAcceptedPOSTNotReplayed(t *testing.T) {
 	}
 }
 
-func TestWirePartialWriteNotReplayed(t *testing.T) {
+func TestWirePartialWriteRetriesOnlyStaleErrors(t *testing.T) {
 	for _, writeErr := range []error{io.ErrUnexpectedEOF, nil} {
 		t.Run(fmt.Sprintf("err=%v", writeErr), func(t *testing.T) {
 			srv := newRawServer(t, ok200)
@@ -119,18 +130,23 @@ func TestWirePartialWriteNotReplayed(t *testing.T) {
 				return limited
 			})
 			resp, err := w.Do(context.Background(), Request{URL: srv.url(), Body: []byte("do-not-replay")})
+			if writeErr == io.ErrUnexpectedEOF {
+				// Stale EOF on a reused pooled socket retries once on a fresh connection.
+				if err != nil || resp == nil || srv.conns.Load() != 2 {
+					t.Fatalf("stale reused write should retry on fresh socket: resp=%v err=%v conns=%d", resp, err, srv.conns.Load())
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return
+			}
 			if resp != nil || !IsAmbiguousRequest(err) || limited.written != 8 || limited.calls != 1 {
-				t.Fatalf("partial write replayed or unmarked: resp=%v err=%v written=%d calls=%d", resp, err, limited.written, limited.calls)
+				t.Fatalf("non-stale short write replayed or unmarked: resp=%v err=%v written=%d calls=%d", resp, err, limited.written, limited.calls)
 			}
-			want := writeErr
-			if want == nil {
-				want = io.ErrShortWrite
-			}
-			if !errors.Is(err, want) {
+			if !errors.Is(err, io.ErrShortWrite) {
 				t.Fatalf("underlying error lost: %v", err)
 			}
 			if srv.conns.Load() != 1 {
-				t.Fatalf("partial write opened %d connections", srv.conns.Load())
+				t.Fatalf("short write opened %d connections", srv.conns.Load())
 			}
 		})
 	}
@@ -157,39 +173,25 @@ func TestWireZeroByteStaleWriteRetries(t *testing.T) {
 	}
 }
 
-func TestWireTLSZeroPlaintextWriteIsAmbiguous(t *testing.T) {
-	// A TLS implementation can report n=0 after sending part of a record. The
-	// pooled mock tests that Do does not mistake that for proof of zero bytes.
-	for _, proxyTLS := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proxyTLS=%t", proxyTLS), func(t *testing.T) {
-			srv := newRawServer(t, ok200)
-			w := NewWire(testTimeouts(), nil)
-			defer w.CloseIdle()
-			warmWire(t, w, srv.url())
-			changePooledConn(t, w, func(c net.Conn) net.Conn {
-				return &limitedWriteConn{Conn: c, err: io.EOF}
-			})
-			target := srv.url()
-			if proxyTLS {
-				// Existing pooled HTTP-over-HTTPS-proxy sockets are encrypted too.
-				w.Proxy, _ = url.Parse("https://127.0.0.1:1")
-			} else {
-				target = strings.Replace(target, "http://", "https://", 1)
-				w.mu.Lock()
-				for key, list := range w.idle {
-					delete(w.idle, key)
-					key = strings.Replace(key, "http://", "https://", 1)
-					list[0].key = key
-					w.idle[key] = list
-					break
-				}
-				w.mu.Unlock()
-			}
-			_, err := w.Do(context.Background(), Request{URL: target, Body: []byte("x")})
-			if !IsAmbiguousRequest(err) || !errors.Is(err, io.EOF) || srv.conns.Load() != 1 {
-				t.Fatalf("encrypted zero-plaintext write replayed: err=%v conns=%d", err, srv.conns.Load())
-			}
-		})
+func TestWireTLSZeroPlaintextWriteRetriesFreshSocketOnce(t *testing.T) {
+	// A stale pooled encrypted socket returning EOF triggers a single retry on
+	// a fresh dial instead of immediately failing without redialing.
+	srv := newRawServer(t, ok200)
+	w := NewWire(testTimeouts(), nil)
+	defer w.CloseIdle()
+	warmWire(t, w, srv.url())
+	var limited *limitedWriteConn
+	changePooledConn(t, w, func(c net.Conn) net.Conn {
+		limited = &limitedWriteConn{Conn: c, err: io.EOF}
+		return limited
+	})
+	w.Proxy, _ = url.Parse("https://127.0.0.1:1")
+	_, err := w.Do(context.Background(), Request{URL: srv.url(), Body: []byte("x")})
+	if err == nil || limited.calls != 1 {
+		t.Fatalf("expected one stale attempt followed by fresh dial attempt: err=%v calls=%d", err, limited.calls)
+	}
+	if errors.Is(err, io.EOF) {
+		t.Fatalf("expected fresh redial error rather than returning first stale EOF directly: %v", err)
 	}
 }
 

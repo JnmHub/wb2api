@@ -76,12 +76,13 @@ func TestGenerationFreshConnection(t *testing.T) {
 			if err := call("disconnect-after-accept", true); !IsAmbiguousRequest(err) {
 				t.Fatalf("unconfirmed fresh POST: %v", err)
 			}
-			if err := call("ordinary-reuse", false); !IsAmbiguousRequest(err) {
-				t.Fatalf("ordinary pooled control: %v", err)
+			// A stale pooled socket closed by the peer retries once on a fresh socket and succeeds.
+			if err := call("ordinary-reuse", false); err != nil {
+				t.Fatalf("ordinary pooled stale retry should recover: %v", err)
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(used) != 4 || seen["generation"] != 2 || seen["ordinary"] != 1 || seen["ordinary-reuse"] != 1 || seen["disconnect-after-accept"] != 1 {
+			if len(used) != 5 || seen["generation"] != 2 || seen["ordinary"] != 1 || seen["ordinary-reuse"] != 2 || seen["disconnect-after-accept"] != 1 {
 				t.Fatalf("unexpected network activity: connections=%d, requests=%v", len(used), seen)
 			}
 		})

@@ -62,6 +62,10 @@ func isTransient(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
 	t := strings.ToLower(err.Error())
 	for _, m := range transientMarkers {
 		if strings.Contains(t, m) {
@@ -69,6 +73,24 @@ func isTransient(err error) bool {
 		}
 	}
 	return false
+}
+
+// isTimeoutErr reports whether err represents an upstream timeout (header
+// timeout, context deadline, or net timeout) so callers can bound repeated
+// timeout retries and avoid stacking multi-minute waits.
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	t := strings.ToLower(err.Error())
+	return strings.Contains(t, "timed out") || strings.Contains(t, "timeout")
 }
 
 // ---------------------------------------------------------------- egress

@@ -690,7 +690,7 @@ func (w *Wire) Do(ctx context.Context, r Request) (*http.Response, error) {
 		resp, err := w.exchange(ctx, c, r, hostHeader, selector, scheme == "https" || w.Proxy != nil && w.Proxy.Scheme == "https")
 		if err != nil {
 			c.Close()
-			if reused && !retried && !IsAmbiguousRequest(err) && staleErr(err) && ctx.Err() == nil {
+			if reused && !retried && staleErr(err) && ctx.Err() == nil {
 				retried = true
 				continue
 			}

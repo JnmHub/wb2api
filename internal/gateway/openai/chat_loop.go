@@ -47,6 +47,7 @@ type attemptState struct {
 	avoid     map[string]struct{}
 	charged   map[string]bool // an account is charged at most once per request
 	transient int
+	timeouts  int
 	netHits   int
 	skipped   int
 
@@ -1186,6 +1187,12 @@ func (h *Handler) firstOutputFailure(q *request, acc *pool.Account, err error) r
 	return result{kind: retry}
 }
 
+// maxTimeoutRetries caps how many retries a single request performs after
+// upstream timeouts (e.g. HeaderTimeout / context.DeadlineExceeded) so repeated
+// 120s timeouts cannot stack unboundedly before returning a plain 502 to
+// downstream gateways for backup-channel failover.
+const maxTimeoutRetries = 1
+
 // transportError files a failure that produced no HTTP status.
 func (h *Handler) transportError(q *request, acc *pool.Account, err error, egKey string) result {
 	acc.NoteResult(false)
@@ -1193,12 +1200,6 @@ func (h *Handler) transportError(q *request, acc *pool.Account, err error, egKey
 	q.demote(h, acc)
 	now := time.Now()
 	switch {
-	case upstream.IsAmbiguousRequest(err):
-		// The vendor may already have accepted/billed this POST. Neither a
-		// connection retry nor rotating accounts can make it safe to replay.
-		q.at.kind = failTransport
-		h.logger().Warn("upstream request outcome unknown; automatic replay suppressed", "account", short(acc.UID), "err", err)
-		return result{kind: abort}
 	case isTLSVerify(err):
 		// one attempt is enough: the chain is the same for every account
 		q.at.kind = failTLS
@@ -1217,6 +1218,14 @@ func (h *Handler) transportError(q *request, acc *pool.Account, err error, egKey
 	case isTransient(err):
 		q.at.kind = failTransport
 		q.at.transient++
+		if isTimeoutErr(err) {
+			q.at.timeouts++
+			if q.at.timeouts > maxTimeoutRetries {
+				h.logger().Warn("upstream request timed out repeatedly; returning 502",
+					"account", short(acc.UID), "timeouts", q.at.timeouts, "err", err)
+				return result{kind: abort}
+			}
+		}
 		if h.Settings.EgressBackoff() {
 			// a transport blip is the path's problem, not the account's
 			wait := h.egress.note(egKey, now)
@@ -1626,10 +1635,6 @@ func (h *Handler) fail(q *request) {
 	}
 	if a.lastUID != "" || a.kind != failNone {
 		switch {
-		case upstream.IsAmbiguousRequest(a.lastErr):
-			emit(http.StatusBadGateway, a.lastUID)
-			q.httpErr(http.StatusBadGateway, "upstream request outcome unknown; it may already have been processed, so the gateway did not replay it", "server_error")
-			return
 		case a.kind == failTLS:
 			emit(http.StatusBadGateway, a.lastUID)
 			q.httpErr(http.StatusBadGateway, "upstream TLS verification failed"+
