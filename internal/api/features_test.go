@@ -32,18 +32,37 @@ func TestMistralDefaultInflightAndDynamicConcurrency(t *testing.T) {
 		{UID: "ms-2", Realm: realm.Mistral, AccessToken: "mstrl_def", Enabled: true, Weight: 1, MaxInflight: 7},
 	})
 	p.SetInflightResolver(func(rec *accounts.Record) int {
-		return st.EffectiveAccountInflight(rec, 0)
+		return st.EffectiveAccountInflight(rec, 8)
 	})
 	if got := p.Get("ms-1").MaxInflight(); got != 100 {
-		t.Fatalf("ms-1 initial MaxInflight = %d, want 100", got)
+		t.Fatalf("ms-1 initial MaxInflight under global=8 = %d, want 100", got)
 	}
 	if got := p.Get("ms-2").MaxInflight(); got != 7 {
 		t.Fatalf("ms-2 per-account MaxInflight = %d, want 7", got)
 	}
 
-	sAPI := &Settings{Store: st, Pool: p, Realm: realmswitch.Open(dir, realm.Intl)}
+	sAPI := &Settings{Store: st, Pool: p, Realm: realmswitch.Open(dir, realm.Intl), DefaultInflight: 8}
 	mux := http.NewServeMux()
 	sAPI.Register(mux, func(h http.Handler) http.Handler { return h })
+
+	// GET settings must report unified effective concurrency: global/intl=8, mistral=100.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v2/settings", nil)
+	getW := httptest.NewRecorder()
+	mux.ServeHTTP(getW, getReq)
+	if getW.Code != http.StatusOK {
+		t.Fatalf("GET settings status = %d: %s", getW.Code, getW.Body.String())
+	}
+	var snap struct {
+		ChannelInflight struct {
+			Effective map[string]int `json:"effective"`
+		} `json:"channel_inflight"`
+	}
+	if err := json.Unmarshal(getW.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.ChannelInflight.Effective["global"] != 8 || snap.ChannelInflight.Effective["intl"] != 8 || snap.ChannelInflight.Effective["mistral"] != 100 {
+		t.Fatalf("unexpected effective inflight map: %+v", snap.ChannelInflight.Effective)
+	}
 
 	// Patch channel_inflight for mistral -> 42
 	req := httptest.NewRequest(http.MethodPatch, "/api/v2/settings", strings.NewReader(`{"channel_inflight":{"mistral":42}}`))

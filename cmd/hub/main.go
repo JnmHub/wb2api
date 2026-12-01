@@ -347,8 +347,15 @@ func main() {
 	accountPool = p
 	mistralsync.HealQuotaRejections(p, persist, log, time.Now())
 	p.SetTopK(*topK)
+	// Unify the global per-account fallback across the account pool, Settings
+	// panel, CodeArts sessions, scheduler view, and gateway handler so the
+	// panel and live admission always report and enforce the exact same ceiling.
+	globalInflight := *perAccount
+	if *redisInflight > 0 && (globalInflight <= 0 || *redisInflight < globalInflight) {
+		globalInflight = *redisInflight
+	}
 	p.SetInflightResolver(func(rec *accounts.Record) int {
-		return st.EffectiveAccountInflight(rec, *perAccount)
+		return st.EffectiveAccountInflight(rec, globalInflight)
 	})
 	applyProxySlots := func() {
 		var slots []pool.ProxySlot
@@ -377,7 +384,7 @@ func main() {
 		Pool: p, Up: up, Settings: st, Log: log, Refresher: refresher, Persist: persist,
 		UpstreamOverride: *upstreamOverride, MaxAttempts: *maxAttempts, FilterMode: mode,
 		MaxBody:                int64(*maxBodyMB) << 20,
-		AccountInflight:        *redisInflight,
+		AccountInflight:        globalInflight,
 		AccountWait:            time.Duration(*redisWaitMS) * time.Millisecond,
 		SharedLimitFailOpen:    *sharedFailOpen,
 		DownstreamWriteTimeout: time.Duration(*downstreamWriteMS) * time.Millisecond,
@@ -707,7 +714,7 @@ func main() {
 	(&api.Scheduler{
 		Pool: p, Feedback: feedback, TopK: p.TopK,
 		Score: func(a *pool.Account) int64 { return h.AccountScore(a, "") },
-		Realm: realmSw.Get, MaxInflight: *redisInflight,
+		Realm: realmSw.Get, MaxInflight: globalInflight,
 	}).Register(mux, auth.Require)
 	sched := &scheduler.Scheduler{
 		Pool: p, Ops: opsClient, Refresher: refresher, Settings: st, Log: log, Windows: windows, Scan: scanner,
@@ -769,7 +776,7 @@ func main() {
 	// lease per attempt instead of firing blindly.
 	h.Sessions = &codeartsync.Sessions{
 		Pool: p, Log: log, Base: *upstreamOverride, Client: up.LeaseHTTPClient,
-		Limit: func(rec *accounts.Record) int { return st.EffectiveAccountInflight(rec, *perAccount) },
+		Limit: func(rec *accounts.Record) int { return st.EffectiveAccountInflight(rec, globalInflight) },
 	}
 	// The mistral channel has no chore and no refresh grant: its service only
 	// reads each key's own catalogue and plan figures. One service for the panel
@@ -793,7 +800,7 @@ func main() {
 	})
 	(&api.Operations{Ops: opsClient, Pool: p, Store: st, Up: up, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
 		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
-	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: *perAccount}).Register(mux, auth.Require)
+	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: globalInflight}).Register(mux, auth.Require)
 	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
 	upgradeCh := make(chan string, 1)
 	checker := &updates.Checker{

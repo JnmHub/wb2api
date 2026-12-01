@@ -114,18 +114,15 @@ func LlmBase() string {
 	return strings.TrimRight(raw, "/")
 }
 
-// InflightFor narrows a global per-account concurrency limit with the
-// channel's own ceiling. Mistral takes several parallel chats per key; the
-// ceiling exists so one key is not hammered into a 429 storm.
+// InflightFor returns the channel's own per-account concurrency ceiling
+// (DefaultInflight = 100) without truncating it down to a smaller WorkBuddy
+// global limit such as WB_REDIS_INFLIGHT=8.
 func InflightFor(global int) int {
 	const ch = DefaultInflight
 	if ch <= 0 {
 		return global
 	}
-	if global <= 0 || ch < global {
-		return ch
-	}
-	return global
+	return ch
 }
 
 // DefaultInflight is how many turns one key may run at once.

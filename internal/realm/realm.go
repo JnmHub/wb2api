@@ -244,36 +244,47 @@ func CodeArtsInflight() int {
 	return n
 }
 
-// InflightFor narrows a global per-account concurrency limit with the
-// channel's own ceiling. WorkBuddy channels inherit the global value; a limit
-// of 0 means "unlimited" on either side.
+// InflightFor resolves a channel's default per-account concurrency ceiling
+// given a global fallback limit (e.g. WB_REDIS_INFLIGHT / -per-account-inflight).
 //
-// The two vendors do not share a capacity model: one WorkBuddy account can run
-// a dozen turns, while a CodeArts account starts pushing back at three. One
-// global number would either throttle WorkBuddy or overrun CodeArts.
+// WorkBuddy channels inherit the global value; low-ceiling channels (CodeArts,
+// Raccoon) narrow the global value with min(channel, global); high-concurrency
+// channels with their own explicit capacity model (Mistral = 100, or custom
+// channels with DefaultInflight > 0) honor their channel ceiling directly
+// instead of being truncated down by WorkBuddy's smaller global default (e.g. 8).
 func InflightFor(r string, global int) int {
-	var ch int
 	switch {
 	case IsCodeArts(r):
-		ch = CodeArtsInflight()
-	case IsRaccoon(r):
-		ch = RaccoonInflight()
-	case IsMistral(r):
-		ch = MistralInflight()
-	case IsCustom(r):
-		if c, ok := CustomChannel(r); ok {
-			ch = c.DefaultInflight
+		ch := CodeArtsInflight()
+		if ch <= 0 {
+			return global
 		}
+		if global <= 0 || ch < global {
+			return ch
+		}
+		return global
+	case IsRaccoon(r):
+		ch := RaccoonInflight()
+		if ch <= 0 {
+			return global
+		}
+		if global <= 0 || ch < global {
+			return ch
+		}
+		return global
+	case IsMistral(r):
+		if ch := MistralInflight(); ch > 0 {
+			return ch
+		}
+		return global
+	case IsCustom(r):
+		if c, ok := CustomChannel(r); ok && c.DefaultInflight > 0 {
+			return c.DefaultInflight
+		}
+		return global
 	default:
 		return global
 	}
-	if ch <= 0 {
-		return global
-	}
-	if global <= 0 || ch < global {
-		return ch
-	}
-	return global
 }
 
 // DefaultMistralInflight is how many turns one mistral key may run at once.
