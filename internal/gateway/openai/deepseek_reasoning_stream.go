@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"wb2api/internal/realm"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -18,7 +19,7 @@ func deepSeekModel(model string) bool {
 // deepSeekReasoningBody adapts the shared Chat Completions stream without
 // imposing the CodeArts event, error or tool-name conventions on other realms.
 func deepSeekReasoningBody(q *request, body io.Reader) io.Reader {
-	if !deepSeekModel(q.model) {
+	if q == nil || realm.IsMistral(q.realm) || !deepSeekModel(q.model) {
 		return body
 	}
 	return &deepSeekReasoningStream{

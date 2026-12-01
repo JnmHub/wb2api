@@ -96,84 +96,123 @@ func mistralRewriteFrame(line []byte) []byte {
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
 		return line
 	}
-	if !bytes.Contains(data, []byte("\"choices\"")) {
+	hasChoices := bytes.Contains(data, []byte(`"choices"`))
+	if !hasChoices {
 		// A usage-only tail frame: still worth stripping the padding field.
-		if !bytes.Contains(data, []byte("\"p\":")) {
+		if !bytes.Contains(data, []byte(`"p":`)) {
 			return line
 		}
-	}
-	var top map[string]any
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if dec.Decode(&top) != nil || top == nil {
-		return line
-	}
-	changed := false
-	if _, padded := top["p"]; padded {
+		var top rawObj
+		if json.Unmarshal(data, &top) != nil || top == nil {
+			return line
+		}
+		if _, padded := top["p"]; !padded {
+			return line
+		}
 		delete(top, "p")
-		changed = true
+		out, err := marshalNoEscape(top)
+		if err != nil {
+			return line
+		}
+		return appendSSELine(nil, out)
 	}
-	choices, _ := top["choices"].([]any)
-	for i, rawChoice := range choices {
-		choice, ok := rawChoice.(map[string]any)
-		if !ok {
-			continue
+	// Fast path: when choices contain no "message" key and every "content"
+	// field already looks like a JSON string or null, decode only the top-level
+	// rawObj and drop "p" without unmarshaling choices/deltas at all.
+	if bytes.Contains(data, []byte(`"p":`)) && !bytes.Contains(data, []byte(`"message"`)) && contentFieldsLookSimple(data) {
+		var top rawObj
+		if json.Unmarshal(data, &top) != nil || top == nil {
+			return line
 		}
-		// Some upstream variants nest the text under "message" on the final
-		// frame of a non-delta stream; ACP clients read it as a delta.
-		if _, hasDelta := choice["delta"]; !hasDelta {
-			if message, ok := choice["message"].(map[string]any); ok {
-				choice["delta"] = message
-				delete(choice, "message")
-				changed = true
-			}
+		if _, padded := top["p"]; !padded {
+			return line
 		}
-		delta, ok := choice["delta"].(map[string]any)
-		if !ok {
-			continue
+		delete(top, "p")
+		out, err := marshalNoEscape(top)
+		if err != nil {
+			return line
 		}
-		if flattenMistralDelta(delta) {
-			changed = true
-			choices[i] = choice
-		}
+		return appendSSELine(nil, out)
 	}
-	if !changed {
+	c, ok := parseChunk(data)
+	if !ok {
 		return line
 	}
-	out, err := marshalNoEscape(top)
+	if !c.normalizeMistral() {
+		return line
+	}
+	out, err := c.encodeTracked()
 	if err != nil {
 		return line
 	}
 	return appendSSELine(nil, out)
 }
 
-// flattenMistralDelta turns a typed-part content array into the OpenAI string
-// shape. Returns whether anything changed.
-//
-// The mapping is the one every OpenAI-compatible client already understands:
-//
-//	{"type":"text","text":"..."}        -> delta.content
-//	{"type":"thinking","thinking":"..."} -> delta.reasoning_content
-//	{"type":"thinking","text":"..."}    -> delta.reasoning_content
-//	any other part                     -> delta.content (best effort)
-func flattenMistralDelta(delta map[string]any) bool {
+// contentFieldsLookSimple reports whether every occurrence of `"content"`
+// followed by `:` in data begins with a JSON string (`"`) or `null` (`n`).
+// It can have false negatives (falling back to full parseChunk) but never
+// false positives, so correctness is identical to full decoding.
+func contentFieldsLookSimple(data []byte) bool {
+	const needle = `"content"`
+	b := data
+	for {
+		idx := bytes.Index(b, []byte(needle))
+		if idx < 0 {
+			return true
+		}
+		b = b[idx+len(needle):]
+		i := 0
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		if i >= len(b) || b[i] != ':' {
+			continue
+		}
+		i++
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		if i >= len(b) {
+			return false
+		}
+		if b[i] != '"' && b[i] != 'n' {
+			return false
+		}
+		b = b[i+1:]
+	}
+}
+
+// flattenMistralRawDelta turns a typed-part content array (or non-string
+// scalar) on a rawObj delta into the OpenAI string shape. Ordinary string or
+// null deltas return false immediately with zero allocations.
+func flattenMistralRawDelta(delta rawObj) bool {
 	raw, ok := delta["content"]
 	if !ok {
 		return false
 	}
-	if s, isString := raw.(string); isString {
-		_ = s
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '"' || bytes.Equal(trimmed, []byte("null")) {
 		return false
 	}
-	if raw == nil {
-		return false
-	}
-	parts, isList := raw.([]any)
-	if !isList {
-		// A scalar that is not a string (rare, but a client would choke on it):
-		// render it as text instead of forwarding the wrong type.
-		delta["content"] = toStringValue(raw)
+	if trimmed[0] != '[' {
+		var v any
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if dec.Decode(&v) != nil {
+			return false
+		}
+		b, err := marshalNoEscape(toStringValue(v))
+		if err != nil {
+			return false
+		}
+		delta["content"] = b
 		return true
+	}
+	var parts []any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if dec.Decode(&parts) != nil {
+		return false
 	}
 	var answer, reasoning strings.Builder
 	for _, item := range parts {
@@ -196,11 +235,8 @@ func flattenMistralDelta(delta map[string]any) bool {
 	}
 	if answer.Len() == 0 {
 		delete(delta, "content")
-	} else {
-		// Plain Go values: the map is re-encoded by marshalNoEscape below, so
-		// storing a json.RawMessage here would double-encode the string (and
-		// turn it into base64).
-		delta["content"] = answer.String()
+	} else if b, err := marshalNoEscape(answer.String()); err == nil {
+		delta["content"] = b
 	}
 	if reasoning.Len() > 0 {
 		native := rawStringValue(delta["reasoning_content"])
@@ -208,7 +244,9 @@ func flattenMistralDelta(delta map[string]any) bool {
 			native = rawStringValue(delta["reasoning"])
 		}
 		delete(delta, "reasoning")
-		delta["reasoning_content"] = native + reasoning.String()
+		if b, err := marshalNoEscape(native + reasoning.String()); err == nil {
+			delta["reasoning_content"] = b
+		}
 	}
 	return true
 }

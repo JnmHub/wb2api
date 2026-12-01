@@ -189,6 +189,7 @@ func usageTotal(u json.RawMessage) int64 {
 func (h *Handler) pipeStream(w http.ResponseWriter, r *http.Request, cancelUp func(), idleD time.Duration, body io.Reader,
 	acc *pool.Account, model, keyID, effort string, start time.Time, maxTPS float64, names *codearts.ToolNameMap, shape *RequestShape, usageOpt ...bool) {
 	isCodeArts := realm.IsCodeArts(acc.Realm)
+	isMistral := realm.IsMistral(acc.Realm)
 	includeUsage := isCodeArts && len(usageOpt) > 0 && usageOpt[0]
 	removedPromptTokens := removedPromptTokensFrom(r.Context())
 
@@ -239,31 +240,38 @@ func (h *Handler) pipeStream(w http.ResponseWriter, r *http.Request, cancelUp fu
 	if holdMax <= 0 {
 		holdMax = 20 * time.Second
 	}
-	filter := leak.NewFilter(h.FilterMode)
+	var filter *leak.Filter
+	if !isMistral {
+		filter = leak.NewFilter(h.FilterMode)
+	}
 	pacer := newStreamPacer(maxTPS)
 	var (
-		br            *bufio.Reader
-		acc2          []byte
-		meta          = streamMeta{model: model, pin: model}
-		est           tokenEstimator
-		lastUsage     json.RawMessage
-		pendingFin    string
-		synthesized   bool
-		emitted       bool
-		sawContent    bool
-		sawTools      bool
-		sawReasoning  bool
-		reasoningOnly bool
-		nChunks       int
-		firstAt       time.Time
-		lastAt        time.Time
-		heldSince     time.Time
-		heldTotal     time.Duration
-		outcome       = "completed"
-		status        = http.StatusOK
-		streamErr     error
-		clientClosed  = headerErr != nil
+		br             *bufio.Reader
+		acc2           []byte
+		meta           = streamMeta{model: model, pin: model}
+		pinnedModelRaw json.RawMessage
+		est            tokenEstimator
+		lastUsage      json.RawMessage
+		pendingFin     string
+		synthesized    bool
+		emitted        bool
+		sawContent     bool
+		sawTools       bool
+		sawReasoning   bool
+		reasoningOnly  bool
+		nChunks        int
+		firstAt        time.Time
+		lastAt         time.Time
+		heldSince      time.Time
+		heldTotal      time.Duration
+		outcome        = "completed"
+		status         = http.StatusOK
+		streamErr      error
+		clientClosed   = headerErr != nil
 	)
+	if meta.pin != "" {
+		pinnedModelRaw = json.RawMessage(strconv.Quote(meta.pin))
+	}
 	br = bufio.NewReaderSize(&relayReader{body: body, idle: idleD, cancel: cancelUp, beforeRead: func() error {
 		err := flush()
 		if err != nil {
@@ -298,7 +306,7 @@ func (h *Handler) pipeStream(w http.ResponseWriter, r *http.Request, cancelUp fu
 		return nil
 	}
 	noteHeld := func(now time.Time) {
-		if filter.Held() > 0 {
+		if filter != nil && filter.Held() > 0 {
 			if heldSince.IsZero() {
 				heldSince = now
 			}
@@ -328,6 +336,9 @@ loop:
 				}
 				nChunks++
 				c, ok := parseChunk(data)
+				if ok && isMistral {
+					c.normalizeMistral()
+				}
 				if ok && pacer != nil {
 					if n := c.outputTokens(); n > 0 {
 						if perr := pacer.waitBefore(r.Context(), n, flush); perr != nil {
@@ -350,8 +361,8 @@ loop:
 					if !isCodeArts || !emitted {
 						meta.update(c.top)
 					}
-					if meta.pin != "" && c.top != nil {
-						c.top["model"] = json.RawMessage(strconv.Quote(meta.pin))
+					if pinnedModelRaw != nil && c.top != nil {
+						c.top["model"] = pinnedModelRaw
 					}
 					if u := c.usage(); u != nil && (lastUsage == nil || usageTotal(u) >= usageTotal(lastUsage)) {
 						lastUsage = append(json.RawMessage(nil), u...)
@@ -375,25 +386,27 @@ loop:
 						if piece != "" {
 							sawContent = true
 							est.add(piece)
-							acts := filter.Feed(piece)
-							if len(acts) == 1 && acts[0].Kind == leak.Text && acts[0].Text == piece && filter.Held() == 0 {
-								// Common case: nothing held back, forward the
-								// upstream chunk as it is (keeps its id/created).
-							} else {
-								c.removeContent(i)
-								if werr := emitActions(acts); werr != nil {
-									clientClosed = true
-									break loop
+							if filter != nil {
+								acts := filter.Feed(piece)
+								if len(acts) == 1 && acts[0].Kind == leak.Text && acts[0].Text == piece && filter.Held() == 0 {
+									// Common case: nothing held back, forward the
+									// upstream chunk as it is (keeps its id/created).
+								} else {
+									c.removeContent(i)
+									if werr := emitActions(acts); werr != nil {
+										clientClosed = true
+										break loop
+									}
 								}
+								noteHeld(now)
 							}
-							noteHeld(now)
 						}
 						if fr := c.holdFinish(i); fr != "" {
 							pendingFin = fr
 						}
 					}
 					if (!isCodeArts || len(c.choices) > 0) && c.clean() {
-						enc, eerr := c.encode()
+						enc, eerr := c.encodeTracked()
 						if eerr == nil {
 							if werr := writeChunk(enc); werr != nil {
 								clientClosed = true
@@ -402,7 +415,7 @@ loop:
 							emitted = true
 						}
 					}
-					if !heldSince.IsZero() && now.Sub(heldSince) > holdMax {
+					if filter != nil && !heldSince.IsZero() && now.Sub(heldSince) > holdMax {
 						if werr := emitActions(filter.ReleaseHeld()); werr != nil {
 							clientClosed = true
 							break loop
@@ -422,10 +435,12 @@ loop:
 
 	if !clientClosed {
 		now := time.Now()
-		if werr := emitActions(filter.Flush()); werr != nil {
-			clientClosed = true
+		if filter != nil {
+			if werr := emitActions(filter.Flush()); werr != nil {
+				clientClosed = true
+			}
+			noteHeld(now)
 		}
-		noteHeld(now)
 		if isCodeArts && streamErr == nil {
 			switch {
 			case pendingFin == "", sawTools && pendingFin == "stop":
@@ -578,6 +593,10 @@ func (h *Handler) collect(r *http.Request, cancelUp func(), idleD time.Duration,
 				res.lastAt = now
 				res.nChunks++
 				if c, ok := parseChunk(data); ok {
+					// Normalize Mistral typed content arrays / message-only
+					// frames inline so collect does not need an extra
+					// mistralStreamBody wrapper pass.
+					c.normalizeMistral()
 					res.meta.update(c.top)
 					if u := c.usage(); u != nil && (res.usage == nil || usageTotal(u) >= usageTotal(res.usage)) {
 						res.usage = append(json.RawMessage(nil), u...)

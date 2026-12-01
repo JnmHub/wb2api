@@ -331,6 +331,7 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 		Method: http.MethodPost, URL: h.chatURL(acc, product), Headers: hdrs, Body: out.body,
 		HeaderTimeout:   cfg.HeaderTimeout,
 		FreshConnection: realm.IsCodeArts(acc.Realm) || realm.IsRaccoon(acc.Realm),
+		StandardHTTP:    realm.IsMistral(acc.Realm),
 	})
 	if err != nil {
 		cancel()

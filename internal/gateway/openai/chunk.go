@@ -24,14 +24,21 @@ func isFalsyRaw(v json.RawMessage) bool {
 
 // chunk is one parsed upstream SSE data object.
 type chunk struct {
-	top     rawObj
-	choices []rawObj // each element decoded one level
-	deltas  []rawObj // delta object per choice (nil when absent)
+	top          rawObj
+	choices      []rawObj // each element decoded one level
+	deltas       []rawObj // delta object per choice (nil when absent)
+	deltaDirty   []bool   // tracks choices whose delta was modified via tracked helpers
+	choicesDirty bool     // tracks whether choices slice needs re-encoding
 }
 
 var errUpstreamSSE = errors.New("upstream SSE error")
 
 func upstreamSSEError(data []byte) (error, bool) {
+	// Fast path: 99.99%+ of SSE frames are normal deltas without any "error" or
+	// "error_code" key. Avoid a full JSON unmarshal + map allocation per chunk.
+	if !bytes.Contains(data, []byte(`"error`)) && !bytes.Contains(data, []byte(`\u0065`)) {
+		return nil, false
+	}
 	var top rawObj
 	if err := json.Unmarshal(data, &top); err != nil || top == nil {
 		return nil, false
@@ -86,6 +93,7 @@ func parseChunk(data []byte) (*chunk, bool) {
 		if err := json.Unmarshal(raw, &arr); err == nil {
 			c.choices = arr
 			c.deltas = make([]rawObj, len(arr))
+			c.deltaDirty = make([]bool, len(arr))
 			for i, ch := range arr {
 				if dr, ok := ch["delta"]; ok {
 					var d rawObj
@@ -187,6 +195,7 @@ func (c *chunk) clean() (keep bool) {
 	for i, ch := range c.choices {
 		if fr, ok := ch["finish_reason"]; ok && string(bytes.TrimSpace(fr)) == `""` {
 			ch["finish_reason"] = json.RawMessage("null")
+			c.choicesDirty = true
 		}
 		d := c.deltas[i]
 		if d == nil {
@@ -203,14 +212,17 @@ func (c *chunk) clean() (keep bool) {
 			}
 			if empty {
 				delete(d, "function_call")
+				c.markDeltaDirty(i)
 			}
 		}
 		if tc, ok := d["tool_calls"]; ok && string(bytes.TrimSpace(tc)) == "[]" {
 			delete(d, "tool_calls")
+			c.markDeltaDirty(i)
 		}
 		for _, k := range noiseKeys {
 			if v, ok := d[k]; ok && isFalsyRaw(v) {
 				delete(d, k)
+				c.markDeltaDirty(i)
 			}
 		}
 		if len(d) == 0 && c.finishReason(i) == "" {
@@ -220,11 +232,54 @@ func (c *chunk) clean() (keep bool) {
 	return true
 }
 
+func (c *chunk) markDeltaDirty(i int) {
+	if i < len(c.deltaDirty) {
+		c.deltaDirty[i] = true
+	}
+	c.choicesDirty = true
+}
+
+// normalizeMistral strips Mistral's undocumented "p" padding field, promotes
+// choice.message to choice.delta when delta is absent, and flattens typed-part
+// content arrays into OpenAI string content + reasoning_content in place on an
+// already-parsed chunk.
+func (c *chunk) normalizeMistral() bool {
+	if c == nil || c.top == nil {
+		return false
+	}
+	changed := false
+	if _, padded := c.top["p"]; padded {
+		delete(c.top, "p")
+		changed = true
+	}
+	for i, ch := range c.choices {
+		if c.deltas[i] == nil {
+			if rawMsg, ok := ch["message"]; ok && len(rawMsg) > 0 {
+				var msg rawObj
+				if json.Unmarshal(rawMsg, &msg) == nil && msg != nil {
+					c.deltas[i] = msg
+					delete(ch, "message")
+					c.markDeltaDirty(i)
+					changed = true
+				}
+			}
+		}
+		if c.deltas[i] != nil && flattenMistralRawDelta(c.deltas[i]) {
+			c.markDeltaDirty(i)
+			changed = true
+		}
+	}
+	return changed
+}
+
 // removeContent drops delta.content of choice i (the text was taken over by
 // the stream filter).
 func (c *chunk) removeContent(i int) {
 	if i < len(c.deltas) && c.deltas[i] != nil {
-		delete(c.deltas[i], "content")
+		if _, ok := c.deltas[i]["content"]; ok {
+			delete(c.deltas[i], "content")
+			c.markDeltaDirty(i)
+		}
 	}
 }
 
@@ -233,8 +288,41 @@ func (c *chunk) holdFinish(i int) string {
 	fr := c.finishReason(i)
 	if fr != "" {
 		c.choices[i]["finish_reason"] = json.RawMessage("null")
+		c.choicesDirty = true
 	}
 	return fr
+}
+
+// encodeTracked re-serialises the chunk while reusing untouched choice and
+// delta raw JSON bytes. Only safe when every mutation to c.choices/c.deltas
+// went through chunk's tracked methods (clean, normalizeMistral, removeContent,
+// holdFinish).
+func (c *chunk) encodeTracked() ([]byte, error) {
+	if c.choicesDirty && len(c.choices) > 0 {
+		for i, ch := range c.choices {
+			if i < len(c.deltaDirty) && c.deltaDirty[i] && c.deltas[i] != nil {
+				db, err := marshalNoEscape(c.deltas[i])
+				if err != nil {
+					return nil, err
+				}
+				ch["delta"] = db
+			}
+		}
+		arr := make([]json.RawMessage, len(c.choices))
+		for i, ch := range c.choices {
+			b, err := marshalNoEscape(ch)
+			if err != nil {
+				return nil, err
+			}
+			arr[i] = b
+		}
+		ab, err := marshalNoEscape(arr)
+		if err != nil {
+			return nil, err
+		}
+		c.top["choices"] = ab
+	}
+	return marshalNoEscape(c.top)
 }
 
 // encode re-serialises the chunk as an SSE data line (without trailing blank line).

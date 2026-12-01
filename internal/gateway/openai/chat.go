@@ -369,6 +369,9 @@ type request struct {
 	// mistralKeySpent tracks per-key spent budgets within one request so a
 	// single key can fail over vibe <-> studio once without looping.
 	mistralKeySpent map[string]map[string]bool
+	// mistralOut caches prepared wire bodies per (wireModel, activeScope) so
+	// key failovers within one turn do not re-sanitize/re-marshal large bodies.
+	mistralOut map[string]outbound
 	stream              bool
 	keyID               string
 	realm               string

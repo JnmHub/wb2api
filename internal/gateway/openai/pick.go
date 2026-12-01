@@ -116,7 +116,7 @@ func accountAllowsModel(rec *accounts.Record, model string) bool {
 	case realm.Raccoon:
 		return raccoon.AllowsModel(rec, model)
 	case realm.Mistral:
-		return mistral.AllowsModel(mistral.ModelsDiscovered(rec), model)
+		return mistral.RecordAllowsModel(rec, model)
 	default:
 		return true
 	}

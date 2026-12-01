@@ -66,7 +66,7 @@ var ImagePartTypes = map[string]bool{
 // request is then left alone and the upstream refusal is what the client
 // sees, because trimming to 0 would silently delete the user's attachments.
 func MaxRequestImages(id string) int {
-	if p := Preset(id); p != nil && p.MaxRequestImages != 0 {
+	if p := presetRef(id); p != nil && p.MaxRequestImages != 0 {
 		if p.MaxRequestImages < 0 {
 			return DefaultMaxRequestImages
 		}

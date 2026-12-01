@@ -379,7 +379,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		// Adopt windows other replicas learned for this model, so a cooldown is
 		// cluster-wide instead of per process. A chain step is forced fresh:
 		// the model just changed.
-		h.refreshSharedWindows(q.r.Context(), q.realm, q.model, h.Pool.All(), q.chainPos > 0)
+		h.refreshSharedWindows(q.r.Context(), q.realm, q.model, h.Pool.RealmAccounts(q.realm), q.chainPos > 0)
 		for attempt := 0; attempt < max+2; attempt++ {
 			if r.Context().Err() != nil {
 				return
@@ -732,7 +732,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		// upstream, so continue with another compatible account.
 		return result{kind: retry}
 	}
-	if realm.IsMistral(rec.Realm) && !mistral.AllowsModel(mistral.ModelsDiscovered(rec), q.model) {
+	if realm.IsMistral(rec.Realm) && !mistral.RecordAllowsModel(rec, q.model) {
 		// Same rule: a model one key cannot call is not a failure of the turn.
 		return result{kind: retry}
 	}
@@ -831,6 +831,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		Method: http.MethodPost, URL: target, Headers: hdrs,
 		Body: out.body, HeaderTimeout: cfg.HeaderTimeout,
 		FreshConnection: isCodeArts || realm.IsRaccoon(rec.Realm),
+		StandardHTTP:    realm.IsMistral(rec.Realm),
 	}
 	if isCodeArts {
 		// The pre-output timer is the CodeArts header cap as well. Its longer
@@ -893,7 +894,13 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		body = deepSeekReasoningBody(q, body)
 		// Mistral's SSE carries typed content arrays and an undocumented "p"
 		// padding field on every frame; both break a strict OpenAI client.
-		body = mistralStreamBody(q, body)
+		// Chat Completions (q.sink == nil) normalizes these inline inside
+		// pipeStream/collect to avoid an extra 64 KiB reader and JSON pass;
+		// alternate sinks (Anthropic /v1/messages, OpenAI /v1/responses) keep
+		// the stream adapter.
+		if q.sink != nil {
+			body = mistralStreamBody(q, body)
+		}
 		// Custom OpenAI-compatible upstreams return JSON for stream=false and
 		// SSE for stream=true; adapt plain JSON completions into SSE frames.
 		body = customResponseBody(q, body)
@@ -1007,18 +1014,30 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		if wireModel == "" {
 			return outbound{err: fmt.Errorf("model is required on the mistral channel")}
 		}
-		if !mistral.AllowsModel(mistral.ModelsDiscovered(rec), q.model) {
+		if !mistral.RecordAllowsModel(rec, q.model) {
 			return outbound{err: fmt.Errorf("model %q is not available on the mistral channel", q.model)}
+		}
+		activeScope := pool.MistralScope(rec)
+		if s := mistral.ScopeName(q.mistralScope); s != "" {
+			activeScope = s
+		}
+		cacheKey := wireModel + "\x00" + activeScope
+		if q.mistralOut != nil {
+			if cached, ok := q.mistralOut[cacheKey]; ok {
+				return cached
+			}
 		}
 		limit := 0
 		if h.Settings != nil {
 			limit = historyLimitBytes(h.Settings.UpstreamConfig().MistralHistoryLimitMiB)
 		}
-		payload := h.channelPayload(q, rec.Realm)
+		basePayload := h.channelPayload(q, rec.Realm)
+		if basePayload == nil {
+			return outbound{err: mistral.ErrEmptyBody}
+		}
+		payload := basePayload.Clone()
 		if h.Catalog != nil && !payload.Has("max_tokens") && !payload.Has("max_completion_tokens") {
-			n := h.Catalog.MaxOutputTokens(wireModel)
-			if n > 0 {
-				payload = payload.Clone()
+			if n := h.Catalog.MaxOutputTokens(wireModel); n > 0 {
 				payload.Set("max_tokens", n)
 			}
 		}
@@ -1029,22 +1048,22 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		// same call with the official client's metadata block draws from Vibe.
 		// Route according to the active scope on a clone so switching scopes on
 		// retry never leaves stale metadata on q.payload.
-		activeScope := pool.MistralScope(rec)
-		if s := mistral.ScopeName(q.mistralScope); s != "" {
-			activeScope = s
-		}
-		payload = payload.Clone()
 		payload.Set("model", wireModel)
 		if activeScope != mistral.ScopeStudio {
 			payload = mistral.StampMetadata(payload, q.sessionKey, q.turnID)
 		} else {
 			payload.Delete(mistral.MetadataKey)
 		}
-		body, removedPromptTokens, err := mistral.PrepareBody(payload, wireModel, limit)
+		body, removedPromptTokens, err := mistral.PrepareBodyOwned(payload, wireModel, limit)
 		if err != nil {
 			return outbound{err: err}
 		}
-		return outbound{body: body, removedPromptTokens: removedPromptTokens}
+		res := outbound{body: body, removedPromptTokens: removedPromptTokens}
+		if q.mistralOut == nil {
+			q.mistralOut = make(map[string]outbound, 2)
+		}
+		q.mistralOut[cacheKey] = res
+		return res
 	}
 	if realm.IsRaccoon(rec.Realm) {
 		wireModel, ok := raccoon.ResolveChatModel(rec, q.model)

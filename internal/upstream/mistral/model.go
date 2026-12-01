@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"wb2api/internal/jsonx"
+	"wb2api/internal/store/accounts"
 	"wb2api/internal/upstream/chathistory"
 )
 
@@ -75,6 +76,32 @@ var presets = []ModelPreset{
 		Input: []string{"text", "image"}, Efforts: []string{"none", "high"}},
 }
 
+// presetByKey indexes presets by lower-case canonical ID and alias for O(1),
+// allocation-free lookups on the request hot path.
+var presetByKey map[string]*ModelPreset
+
+func init() {
+	presetByKey = make(map[string]*ModelPreset, len(presets)*2)
+	for i := range presets {
+		p := &presets[i]
+		presetByKey[strings.ToLower(p.ID)] = p
+		for _, alias := range p.Alias {
+			presetByKey[strings.ToLower(alias)] = p
+		}
+	}
+}
+
+func presetRef(id string) *ModelPreset {
+	m := strings.TrimSpace(id)
+	if i := strings.LastIndexByte(m, '/'); i >= 0 && i < len(m)-1 {
+		m = m[i+1:]
+	}
+	if m == "" {
+		return nil
+	}
+	return presetByKey[strings.ToLower(m)]
+}
+
 // DefaultModels is the catalogue the panel offers before discovery runs.
 func DefaultModels() []ModelPreset {
 	out := make([]ModelPreset, len(presets))
@@ -84,24 +111,14 @@ func DefaultModels() []ModelPreset {
 
 // Preset resolves a model id (or one of its aliases) to its static entry.
 func Preset(id string) *ModelPreset {
-	want := Canonical(id)
-	for i := range presets {
-		if strings.EqualFold(presets[i].ID, want) {
-			p := presets[i]
-			p.Input = append([]string(nil), p.Input...)
-			p.Efforts = append([]string(nil), p.Efforts...)
-			return &p
-		}
-		for _, alias := range presets[i].Alias {
-			if strings.EqualFold(alias, want) {
-				p := presets[i]
-				p.Input = append([]string(nil), p.Input...)
-				p.Efforts = append([]string(nil), p.Efforts...)
-				return &p
-			}
-		}
+	src := presetRef(id)
+	if src == nil {
+		return nil
 	}
-	return nil
+	p := *src
+	p.Input = append([]string(nil), src.Input...)
+	p.Efforts = append([]string(nil), src.Efforts...)
+	return &p
 }
 
 // Canonical maps a client spelling onto the catalogue id: it trims a
@@ -112,15 +129,8 @@ func Canonical(id string) string {
 		m = m[i+1:]
 	}
 	lower := strings.ToLower(m)
-	for _, p := range presets {
-		if strings.EqualFold(p.ID, lower) {
-			return p.ID
-		}
-		for _, alias := range p.Alias {
-			if strings.EqualFold(alias, lower) {
-				return p.ID
-			}
-		}
+	if p := presetByKey[lower]; p != nil {
+		return p.ID
 	}
 	return lower
 }
@@ -542,10 +552,17 @@ func DefaultEffort(id string) (string, bool) {
 // logprobs, tools[].function.strict) are passed through untouched -- the
 // WorkBuddy shaping layer must NOT run for this channel.
 func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
+	return normalizeBody(payload, model, true)
+}
+
+func normalizeBody(payload *jsonx.Obj, model string, clone bool) *jsonx.Obj {
 	if payload == nil {
 		return nil
 	}
-	out := payload.Clone()
+	out := payload
+	if clone {
+		out = payload.Clone()
+	}
 	// Accept OpenAI / camelCase aliases and ALWAYS delete the alias key even
 	// when the canonical field is already present; sending both (e.g.
 	// max_tokens + max_completion_tokens) triggers Mistral HTTP 422
@@ -645,7 +662,19 @@ func NormalizeBody(payload *jsonx.Obj, model string) *jsonx.Obj {
 // PrepareBody renders the wire body of one attempt: the thinking fields are
 // normalised, then the history window is trimmed to the account's byte limit.
 func PrepareBody(payload *jsonx.Obj, model string, historyLimit int) ([]byte, int, error) {
-	norm := NormalizeBody(payload, model)
+	return prepareBody(payload, model, historyLimit, true)
+}
+
+// PrepareBodyOwned is like PrepareBody for callers that already own a freshly
+// cloned top-level payload, avoiding a redundant shallow Clone on the hot path.
+// Nested messages/tools slices are still copied on write by sanitizeRequest and
+// TrimImagesCopy so shared nested structures are never mutated.
+func PrepareBodyOwned(payload *jsonx.Obj, model string, historyLimit int) ([]byte, int, error) {
+	return prepareBody(payload, model, historyLimit, false)
+}
+
+func prepareBody(payload *jsonx.Obj, model string, historyLimit int, cloneTop bool) ([]byte, int, error) {
+	norm := normalizeBody(payload, model, cloneTop)
 	if norm == nil {
 		return nil, 0, ErrEmptyBody
 	}
@@ -699,7 +728,7 @@ func AllowsModel(known []string, model string) bool {
 	if model == "" {
 		return false
 	}
-	if Preset(model) != nil {
+	if presetRef(model) != nil {
 		return true
 	}
 	want := Canonical(model)
@@ -709,6 +738,32 @@ func AllowsModel(known []string, model string) bool {
 		}
 	}
 	// A model the operator added by hand (store.models) trusts the upstream.
+	return false
+}
+
+// RecordAllowsModel checks whether rec can serve model without allocating a
+// ModelsDiscovered slice when model is already in the static preset catalogue.
+func RecordAllowsModel(rec *accounts.Record, model string) bool {
+	if model == "" {
+		return false
+	}
+	if presetRef(model) != nil {
+		return true
+	}
+	want := Canonical(model)
+	raw, ok := MistralFields(rec)["models"]
+	list, isList := raw.([]any)
+	if !ok || !isList {
+		return false
+	}
+	for _, item := range list {
+		if s, ok := item.(string); ok {
+			s = strings.TrimSpace(s)
+			if s != "" && strings.EqualFold(Canonical(s), want) {
+				return true
+			}
+		}
+	}
 	return false
 }
 

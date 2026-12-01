@@ -12,10 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wb2api/internal/upstream/identity"
@@ -31,6 +33,12 @@ type Request struct {
 	Body    []byte
 	// FreshConnection gives a generation its own socket for the entire exchange.
 	FreshConnection bool
+	// StandardHTTP routes the call through a dedicated per-(account, proxy)
+	// net/http.Transport with HTTP/2 multiplexing, generous idle pooling, and
+	// transparent gzip decompression instead of the custom HTTP/1.1 + uTLS
+	// Wire framing. Use for standard public OpenAI-style endpoints (e.g.
+	// Mistral) that do not require CPython header ordering or TLS mimicry.
+	StandardHTTP bool
 	// HeaderTimeout overrides the wire's response-header timeout (0 = default).
 	HeaderTimeout time.Duration
 	// OnPhase observes the duration of an outbound phase, including failed I/O.
@@ -52,6 +60,9 @@ type Wire struct {
 	idle          map[string][]*wireConn
 	leaseHTTPOnce sync.Once
 	leaseHTTP     *http.Client
+	stdHTTPOnce   sync.Once
+	stdClient     *http.Client
+	stdTransport  atomic.Pointer[http.Transport]
 }
 
 type wireConn struct {
@@ -66,10 +77,9 @@ func NewWire(t Timeouts, proxy *url.URL) *Wire {
 	return &Wire{T: t, Proxy: proxy, idle: map[string][]*wireConn{}}
 }
 
-// maxIdlePerHost is deliberately larger than the old four-connection value:
-// one Wire is already scoped to a single account, and high-concurrency bursts
-// otherwise pay a fresh TLS handshake for almost every request.
-const maxIdlePerHost = 32
+// maxIdlePerHost matches high per-account concurrency ceilings (e.g. Mistral
+// DefaultInflight=100) so bursts do not thrash TLS handshakes on return.
+const maxIdlePerHost = 128
 const idleTTL = 90 * time.Second
 
 var (
@@ -156,13 +166,191 @@ func (w *Wire) putIdle(c *wireConn) {
 // CloseIdle closes every pooled connection.
 func (w *Wire) CloseIdle() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	for k, list := range w.idle {
 		for _, c := range list {
 			c.Close()
 		}
 		delete(w.idle, k)
 	}
+	w.mu.Unlock()
+	if tr := w.stdTransport.Load(); tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (w *Wire) standardHTTPClient() *http.Client {
+	w.stdHTTPOnce.Do(func() {
+		dialer := &net.Dialer{Timeout: w.T.Dial, KeepAlive: 30 * time.Second}
+		var proxyFn func(*http.Request) (*url.URL, error)
+		if w.Proxy != nil {
+			proxyFn = http.ProxyURL(w.Proxy)
+		}
+		tr := &http.Transport{
+			Proxy:                 proxyFn,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   maxIdlePerHost,
+			IdleConnTimeout:       idleTTL,
+			TLSHandshakeTimeout:   w.T.TLS,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig: &tls.Config{
+				RootCAs:    w.roots(),
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+		w.stdTransport.Store(tr)
+		w.stdClient = &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return w.stdClient
+}
+
+type stdBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *stdBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = &AmbiguousRequestError{Err: err}
+	}
+	return n, err
+}
+
+func (b *stdBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		// Close body BEFORE cancelling reqCtx so HTTP/2 streams terminate
+		// cleanly with END_STREAM instead of RST_STREAM, preserving pooling.
+		err = b.ReadCloser.Close()
+		b.cancel()
+	})
+	return err
+}
+
+func (w *Wire) doStandard(ctx context.Context, r Request) (*http.Response, error) {
+	if _, _, _, _, _, err := splitTarget(r.URL); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	method := r.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	hdrTimeout := w.T.ResponseHeader
+	if r.HeaderTimeout > 0 {
+		hdrTimeout = r.HeaderTimeout
+	}
+	var (
+		wrote       atomic.Bool
+		hdrTimedOut atomic.Bool
+		hdrMu       sync.Mutex
+		hdrTimer    *time.Timer
+		hdrDone     bool
+	)
+	armHeaderTimer := func() {
+		if hdrTimeout <= 0 {
+			return
+		}
+		hdrMu.Lock()
+		if !hdrDone && hdrTimer == nil {
+			hdrTimer = time.AfterFunc(hdrTimeout, func() {
+				hdrTimedOut.Store(true)
+				cancelReq()
+			})
+		}
+		hdrMu.Unlock()
+	}
+	stopHeaderTimer := func() {
+		hdrMu.Lock()
+		hdrDone = true
+		t := hdrTimer
+		hdrTimer = nil
+		hdrMu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+	}
+
+	var tlsStart, wroteAt time.Time
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			wrote.Store(true)
+			armHeaderTimer()
+		},
+		WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			wrote.Store(true)
+			armHeaderTimer()
+			if r.OnPhase != nil {
+				wroteAt = time.Now()
+			}
+		},
+	}
+	if r.OnPhase != nil {
+		trace.ConnectStart = func(_, _ string) { tlsStart = time.Now() }
+		trace.TLSHandshakeDone = func(_ tls.ConnectionState, _ error) {
+			if !tlsStart.IsZero() {
+				r.OnPhase("connect_tls", time.Since(tlsStart))
+			}
+		}
+		trace.GotFirstResponseByte = func() {
+			if !wroteAt.IsZero() {
+				r.OnPhase("headers", time.Since(wroteAt))
+			}
+		}
+	}
+	traceCtx := httptrace.WithClientTrace(reqCtx, trace)
+
+	var bodyReader io.Reader
+	if len(r.Body) > 0 {
+		bodyReader = bytes.NewReader(r.Body)
+	}
+	httpReq, err := http.NewRequestWithContext(traceCtx, method, r.URL, bodyReader)
+	if err != nil {
+		cancelReq()
+		return nil, err
+	}
+	httpReq.ContentLength = int64(len(r.Body))
+	if r.FreshConnection {
+		httpReq.Close = true
+	}
+	for _, p := range r.Headers {
+		if strings.ContainsAny(p.Name, "\r\n:") || strings.ContainsAny(p.Value, "\r\n") {
+			continue
+		}
+		if strings.EqualFold(p.Name, "Host") {
+			httpReq.Host = p.Value
+			continue
+		}
+		httpReq.Header.Set(p.Name, p.Value)
+	}
+
+	resp, err := w.standardHTTPClient().Do(httpReq)
+	stopHeaderTimer()
+	if err != nil {
+		cancelReq()
+		if hdrTimedOut.Load() && ctx.Err() == nil {
+			err = context.DeadlineExceeded
+		} else if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if wrote.Load() {
+			err = &AmbiguousRequestError{Err: err}
+		}
+		return nil, err
+	}
+	resp.Body = &stdBody{ReadCloser: resp.Body, cancel: cancelReq}
+	return resp, nil
 }
 
 func (w *Wire) leaseHTTPClient() *http.Client {
@@ -310,6 +498,9 @@ func staleErr(err error) bool {
 // pooled connection is retried once only if no request bytes could have left;
 // otherwise IsAmbiguousRequest lets callers suppress unsafe higher-level replay.
 func (w *Wire) Do(ctx context.Context, r Request) (*http.Response, error) {
+	if r.StandardHTTP {
+		return w.doStandard(ctx, r)
+	}
 	scheme, host, port, hostHeader, selector, err := splitTarget(r.URL)
 	if err != nil {
 		return nil, err
@@ -352,8 +543,18 @@ func (w *Wire) Do(ctx context.Context, r Request) (*http.Response, error) {
 	}
 }
 
-func (w *Wire) buildRequest(r Request, hostHeader, selector string) []byte {
+// inlineBodyThreshold is the maximum body size coalesced into the HTTP/1.1
+// header buffer. Larger payloads (e.g. multi-MB multimodal bodies) are written
+// directly from r.Body in a second Write to avoid doubling peak memory.
+const inlineBodyThreshold = 4096
+
+func (w *Wire) buildRequestHeaders(r Request, hostHeader, selector string, inlineBody bool) []byte {
 	var b bytes.Buffer
+	capHint := 512
+	if inlineBody {
+		capHint += len(r.Body)
+	}
+	b.Grow(capHint)
 	method := r.Method
 	if method == "" {
 		method = http.MethodPost
@@ -387,7 +588,9 @@ func (w *Wire) buildRequest(r Request, hostHeader, selector string) []byte {
 	} else {
 		b.WriteString("Connection: keep-alive\r\n\r\n")
 	}
-	b.Write(r.Body)
+	if inlineBody && len(r.Body) > 0 {
+		b.Write(r.Body)
+	}
 	return b.Bytes()
 }
 
@@ -404,14 +607,23 @@ func (w *Wire) exchange(ctx context.Context, c *wireConn, r Request, hostHeader,
 	if hdrTimeout > 0 {
 		_ = c.SetDeadline(time.Now().Add(hdrTimeout))
 	}
-	request := w.buildRequest(r, hostHeader, selector)
+	inlineBody := len(r.Body) <= inlineBodyThreshold
+	head := w.buildRequestHeaders(r, hostHeader, selector, inlineBody)
 	start := time.Now()
-	n, err := c.Write(request)
+	n, err := c.Write(head)
+	if err == nil && n != len(head) {
+		err = io.ErrShortWrite
+	}
+	if err == nil && !inlineBody && len(r.Body) > 0 {
+		bn, berr := c.Write(r.Body)
+		n += bn
+		if berr == nil && bn != len(r.Body) {
+			berr = io.ErrShortWrite
+		}
+		err = berr
+	}
 	if r.OnPhase != nil {
 		r.OnPhase("upload", time.Since(start))
-	}
-	if err == nil && n != len(request) {
-		err = io.ErrShortWrite
 	}
 	if err != nil {
 		stop()

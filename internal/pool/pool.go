@@ -550,6 +550,15 @@ func (p *Pool) Get(uid string) *Account { return p.snap.Load().byUID[uid] }
 // All returns the current snapshot slice (read-only).
 func (p *Pool) All() []*Account { return p.snap.Load().all }
 
+// RealmAccounts returns the read-only snapshot slice of accounts in realm r,
+// avoiding full-pool scans across unrelated channels.
+func (p *Pool) RealmAccounts(r string) []*Account {
+	if p == nil {
+		return nil
+	}
+	return p.snap.Load().byRealm[r]
+}
+
 func (p *Pool) cursor(realm string) *atomic.Uint64 {
 	if c, ok := p.cursors.Load(realm); ok {
 		return c.(*atomic.Uint64)

@@ -141,7 +141,9 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 	hdrs := h.chatHeaders(q, rec, product, out, "")
 	target := h.chatURL(acc, product)
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
-		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body})
+		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
+		StandardHTTP: realm.IsMistral(rec.Realm),
+	})
 	if err != nil {
 		return false, time.Time{}, truncate(err.Error(), 200)
 	}
@@ -244,7 +246,9 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 	hdrs := h.chatHeaders(q, rec, product, out, "")
 	target := h.chatURL(acc, product)
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
-		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body})
+		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
+		StandardHTTP: realm.IsMistral(rec.Realm),
+	})
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
 		switch {

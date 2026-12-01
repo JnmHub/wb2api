@@ -358,21 +358,21 @@ func (h *Handler) mistralRejectsModel(q *request, pinned *pool.Account) bool {
 		if pinned.Realm != realm.Mistral {
 			return false
 		}
-		return !mistral.AllowsModel(mistral.ModelsDiscovered(pinned.Record()), q.model)
+		return !mistral.RecordAllowsModel(pinned.Record(), q.model)
 	}
 	if h.Pool == nil {
 		return mistral.Preset(q.model) == nil
 	}
 	visible := false
-	for _, a := range h.Pool.All() {
-		if a == nil || !realm.IsMistral(a.Realm) {
+	for _, a := range h.Pool.RealmAccounts(realm.Mistral) {
+		if a == nil {
 			continue
 		}
 		if !accountAllowed(q.keyAccounts, a.UID) {
 			continue
 		}
 		visible = true
-		if mistral.AllowsModel(mistral.ModelsDiscovered(a.Record()), q.model) {
+		if mistral.RecordAllowsModel(a.Record(), q.model) {
 			return false
 		}
 	}

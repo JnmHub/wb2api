@@ -42,6 +42,7 @@ func codeartsRecord(t *testing.T, jwk codearts.DPoPKey) *accounts.Record {
 // account: the chain is OAuth2 + DPoP against snap-manager, and the AK/SK pair
 // has to move with the new STS token.
 func TestCodeArtsRefreshDispatch(t *testing.T) {
+	wantExp := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
 	var gotPath, gotForm, gotDPoP string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -49,9 +50,9 @@ func TestCodeArtsRefreshDispatch(t *testing.T) {
 		_ = r.ParseForm()
 		gotForm = r.PostForm.Encode()
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"user_id":"hw-1","refresh_token":"refresh-2","credentials":{
+		fmt.Fprintf(w, `{"user_id":"hw-1","refresh_token":"refresh-2","credentials":{
 			"access_key_id":"AK-NEW","secret_access_key":"SK-NEW","security_token":"STS-NEW",
-			"expiration":"2026-12-01T00:00:00Z"}}`)
+			"expiration":%q}}`, wantExp.Format(time.RFC3339))
 	}))
 	defer srv.Close()
 
@@ -94,7 +95,7 @@ func TestCodeArtsRefreshDispatch(t *testing.T) {
 	if rec.AccessToken != "STS-NEW" || rec.RefreshToken != "refresh-2" {
 		t.Fatalf("record after refresh = token %q refresh %q", rec.AccessToken, rec.RefreshToken)
 	}
-	if want := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Unix(); rec.ExpiresAt != want {
+	if want := wantExp.Unix(); rec.ExpiresAt != want {
 		t.Fatalf("expiry = %d, want %d", rec.ExpiresAt, want)
 	}
 	cred := codearts.CredentialOf(rec)
