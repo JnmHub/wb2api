@@ -36,11 +36,10 @@ type Request struct {
 	FreshConnection bool
 	// StandardHTTP routes the call through a dedicated per-(account, proxy)
 	// net/http.Transport connection pool with transparent gzip decompression
-	// instead of the custom uTLS Wire framing. By default it uses parallel
-	// HTTP/1.1 Keep-Alive connections (eliminating HTTP/2 head-of-line
-	// blocking, upload congestion, and PROTOCOL_ERROR under high concurrency);
-	// setting WB_MISTRAL_H2_CONNS=N (or WB_UPSTREAM_H2_CONNS=N) switches to N
-	// sharded HTTP/2 transports per account.
+	// instead of the custom uTLS Wire framing. By default it uses 4 sharded
+	// HTTP/2 transports per account (configurable live via UI settings or
+	// WB_MISTRAL_H2_CONNS / WB_UPSTREAM_H2_CONNS; 0 switches to a parallel
+	// HTTP/1.1 Keep-Alive pool).
 	StandardHTTP bool
 	// HeaderTimeout overrides the wire's response-header timeout (0 = default).
 	HeaderTimeout time.Duration
@@ -54,6 +53,25 @@ type stdShard struct {
 	inflight  atomic.Int32
 }
 
+type stdPool struct {
+	h2Shards int
+	shards   []*stdShard
+}
+
+// DefaultStandardH2Shards is the default per-account HTTP/2 shard count for
+// StandardHTTP when neither UI settings nor WB_MISTRAL_H2_CONNS overrides it.
+const DefaultStandardH2Shards = 4
+
+func clampStandardH2Shards(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > 64 {
+		return 64
+	}
+	return n
+}
+
 // Wire is a minimal HTTP/1.1 client that owns the exact bytes put on the
 // socket (header order and spelling) and keeps its own idle-connection pool.
 // One Wire serves exactly one (account, proxy) pair, so connections are never
@@ -64,18 +82,20 @@ type Wire struct {
 	Proxy *url.URL
 	// Roots overrides the trust store (tests); nil uses the system pool.
 	Roots *x509.CertPool
-	// StandardH2Shards optionally overrides the HTTP/2 shard count for
+	// StandardH2Shards optionally overrides the initial HTTP/2 shard count for
 	// StandardHTTP (0 = pure HTTP/1.1 parallel Keep-Alive pool; >0 = N sharded
 	// HTTP/2 transports). Negative means read WB_MISTRAL_H2_CONNS /
-	// WB_UPSTREAM_H2_CONNS (default 0).
+	// WB_UPSTREAM_H2_CONNS (default 4). Use SetStandardH2Shards to hot-swap at
+	// runtime without interrupting in-flight streams.
 	StandardH2Shards int
 
 	mu            sync.Mutex
 	idle          map[string][]*wireConn
 	leaseHTTPOnce sync.Once
 	leaseHTTP     *http.Client
-	stdHTTPOnce   sync.Once
-	stdShards     atomic.Pointer[[]*stdShard]
+	stdMu         sync.Mutex
+	stdTarget     atomic.Int32 // <0 = use StandardH2Shards/env; >=0 = live override
+	stdPool       atomic.Pointer[stdPool]
 	stdRR         atomic.Uint64
 }
 
@@ -88,7 +108,9 @@ type wireConn struct {
 
 // NewWire creates a Wire; proxy may be nil (direct).
 func NewWire(t Timeouts, proxy *url.URL) *Wire {
-	return &Wire{T: t, Proxy: proxy, StandardH2Shards: -1, idle: map[string][]*wireConn{}}
+	w := &Wire{T: t, Proxy: proxy, StandardH2Shards: -1, idle: map[string][]*wireConn{}}
+	w.stdTarget.Store(-1)
+	return w
 }
 
 // maxIdlePerHost matches high per-account concurrency ceilings (e.g. Mistral
@@ -187,8 +209,8 @@ func (w *Wire) CloseIdle() {
 		delete(w.idle, k)
 	}
 	w.mu.Unlock()
-	if shards := w.stdShards.Load(); shards != nil {
-		for _, sh := range *shards {
+	if p := w.stdPool.Load(); p != nil {
+		for _, sh := range p.shards {
 			if sh != nil && sh.transport != nil {
 				sh.transport.CloseIdleConnections()
 			}
@@ -196,21 +218,71 @@ func (w *Wire) CloseIdle() {
 	}
 }
 
+// SetStandardH2Shards hot-swaps the StandardHTTP pool mode at runtime without
+// restarting or interrupting in-flight streams (0 = parallel HTTP/1.1
+// Keep-Alive pool, 1..64 = N sharded HTTP/2 transports).
+func (w *Wire) SetStandardH2Shards(n int) {
+	if w == nil {
+		return
+	}
+	n = clampStandardH2Shards(n)
+	w.stdTarget.Store(int32(n))
+	cur := w.stdPool.Load()
+	if cur == nil || cur.h2Shards == n {
+		return
+	}
+	w.ensureStandardPool(n)
+}
+
 func standardH2ShardsFromEnv() int {
 	for _, key := range []string{"WB_MISTRAL_H2_CONNS", "WB_UPSTREAM_H2_CONNS"} {
 		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 			if n, err := strconv.Atoi(raw); err == nil {
-				if n <= 0 {
-					return 0
-				}
-				if n > 64 {
-					return 64
-				}
-				return n
+				return clampStandardH2Shards(n)
 			}
 		}
 	}
-	return 0
+	return DefaultStandardH2Shards
+}
+
+func (w *Wire) desiredStandardH2Shards() int {
+	if n := int(w.stdTarget.Load()); n >= 0 {
+		return n
+	}
+	if w.StandardH2Shards >= 0 {
+		return clampStandardH2Shards(w.StandardH2Shards)
+	}
+	return standardH2ShardsFromEnv()
+}
+
+func (w *Wire) ensureStandardPool(target int) *stdPool {
+	w.stdMu.Lock()
+	cur := w.stdPool.Load()
+	if cur != nil && cur.h2Shards == target {
+		w.stdMu.Unlock()
+		return cur
+	}
+	var list []*stdShard
+	if target > 0 {
+		list = make([]*stdShard, target)
+		for i := range list {
+			list[i] = w.newStandardShard(true)
+		}
+	} else {
+		list = []*stdShard{w.newStandardShard(false)}
+	}
+	next := &stdPool{h2Shards: target, shards: list}
+	w.stdPool.Store(next)
+	w.stdMu.Unlock()
+	// Close only idle sockets on the retired pool so active streams finish cleanly.
+	if cur != nil {
+		for _, sh := range cur.shards {
+			if sh != nil && sh.transport != nil {
+				sh.transport.CloseIdleConnections()
+			}
+		}
+	}
+	return next
 }
 
 func (w *Wire) newStandardShard(useHTTP2 bool) *stdShard {
@@ -262,26 +334,12 @@ func (w *Wire) newStandardShard(useHTTP2 bool) *stdShard {
 }
 
 func (w *Wire) pickStandardShard() *stdShard {
-	w.stdHTTPOnce.Do(func() {
-		h2Shards := w.StandardH2Shards
-		if h2Shards < 0 {
-			h2Shards = standardH2ShardsFromEnv()
-		}
-		if h2Shards > 64 {
-			h2Shards = 64
-		}
-		var list []*stdShard
-		if h2Shards > 0 {
-			list = make([]*stdShard, h2Shards)
-			for i := range list {
-				list[i] = w.newStandardShard(true)
-			}
-		} else {
-			list = []*stdShard{w.newStandardShard(false)}
-		}
-		w.stdShards.Store(&list)
-	})
-	shards := *w.stdShards.Load()
+	target := w.desiredStandardH2Shards()
+	p := w.stdPool.Load()
+	if p == nil || p.h2Shards != target {
+		p = w.ensureStandardPool(target)
+	}
+	shards := p.shards
 	if len(shards) == 1 {
 		return shards[0]
 	}

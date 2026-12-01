@@ -327,6 +327,9 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	cfg := h.Settings.UpstreamConfig()
 	ctx, cancel := context.WithCancel(q.r.Context())
 	beginAttempt(ctx)
+	if realm.IsMistral(acc.Realm) {
+		h.Up.SetStandardH2Shards(cfg.EffectiveMistralH2Shards())
+	}
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, upstream.Request{
 		Method: http.MethodPost, URL: h.chatURL(acc, product), Headers: hdrs, Body: out.body,
 		HeaderTimeout:   cfg.HeaderTimeout,

@@ -85,6 +85,7 @@ export function SettingsPage() {
             checked={s.mistral_auto_switch ?? !!s.switches.mistral_auto_switch_channel}
             onChange={(v) => save.mutate({ switches: { mistral_auto_switch_channel: v } })}
           />
+          <MistralH2Control s={s} />
         </div>
       </Card>
 
@@ -146,6 +147,58 @@ export function SettingsPage() {
       <AgentsSection />
       <UpdatesSection />
       <ProxySection s={s} />
+    </div>
+  )
+}
+
+function MistralH2Control({ s }: { s: SettingsView }) {
+  const save = useSaveSettings()
+  const enabled = s.upstream.mistral_h2_enabled ?? true
+  const serverConns = s.upstream.mistral_h2_conns ?? 4
+  const [conns, setConns] = useState<number>(serverConns)
+  useEffect(() => {
+    setConns(serverConns)
+  }, [serverConns])
+  const dirty = conns !== serverConns
+  return (
+    <div>
+      <Toggle
+        label="Mistral 启用 HTTP/2 分片连接（WB_MISTRAL_H2_CONNS）"
+        hint="默认开启，每个 Key 维护多条独立 HTTP/2 连接分片（默认 4 条，按最少在途流分发，兼顾复用与抗队头阻塞）；关闭后切换为纯 HTTP/1.1 并行 Keep-Alive 长连接池。修改立即生效，无需重启，不影响在途请求。"
+        checked={enabled}
+        onChange={(v) => save.mutate({ upstream: { mistral_h2_enabled: v } })}
+      />
+      <Space wrap size={10} style={{ marginTop: 8 }}>
+        <Tag color={enabled ? 'blue' : 'default'}>
+          {enabled ? `当前生效：HTTP/2 × ${serverConns} 分片 / Key` : '当前生效：HTTP/1.1 并行长连接池'}
+        </Tag>
+        {enabled && (
+          <>
+            <Typography.Text type="secondary">单 Key 分片数（1–64，默认 4）</Typography.Text>
+            <InputNumber
+              size="small"
+              min={1}
+              max={64}
+              step={1}
+              precision={0}
+              value={conns}
+              onChange={(v) => setConns(typeof v === 'number' ? Math.max(1, Math.min(64, Math.round(v))) : 4)}
+              style={{ width: 92 }}
+              aria-label="Mistral HTTP/2 单 Key 分片数"
+            />
+            <Button
+              size="small"
+              type="primary"
+              disabled={!dirty}
+              loading={save.isPending}
+              onClick={() => save.mutate({ upstream: { mistral_h2_conns: conns } })}
+            >
+              应用
+            </Button>
+          </>
+        )}
+      </Space>
+      {save.isError && <Typography.Text type="danger" style={{ display: 'block', marginTop: 6 }}>{String(save.error)}</Typography.Text>}
     </div>
   )
 }

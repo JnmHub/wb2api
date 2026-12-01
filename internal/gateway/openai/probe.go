@@ -140,6 +140,9 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 	}
 	hdrs := h.chatHeaders(q, rec, product, out, "")
 	target := h.chatURL(acc, product)
+	if realm.IsMistral(rec.Realm) && h.Settings != nil {
+		h.Up.SetStandardH2Shards(h.Settings.UpstreamConfig().EffectiveMistralH2Shards())
+	}
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
 		StandardHTTP: realm.IsMistral(rec.Realm),
@@ -245,6 +248,9 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 	}
 	hdrs := h.chatHeaders(q, rec, product, out, "")
 	target := h.chatURL(acc, product)
+	if realm.IsMistral(rec.Realm) && h.Settings != nil {
+		h.Up.SetStandardH2Shards(h.Settings.UpstreamConfig().EffectiveMistralH2Shards())
+	}
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
 		StandardHTTP: realm.IsMistral(rec.Realm),

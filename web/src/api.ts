@@ -541,6 +541,9 @@ export interface SettingsView {
     idle_timeout_seconds: number
     codearts_history_limit_mib: number
     raccoon_history_limit_mib: number
+    mistral_history_limit_mib?: number
+    mistral_h2_enabled?: boolean
+    mistral_h2_conns?: number
     device_token_set: boolean
     device_token_file: string
   }

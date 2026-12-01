@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,9 @@ const (
 	DefaultIdleTimeoutSeconds              = 300
 	DefaultRaccoonDeepSeekMinMaxTokens     = 32768
 	DefaultRaccoonDeepSeekDefaultLowEffort = true
+	DefaultMistralH2Enabled                = true
+	DefaultMistralH2Conns                  = 4
+	maxMistralH2Conns                      = 64
 	maxHistoryLimitMiB                     = 1024
 	maxRaccoonDeepSeekMinMaxTokens         = 128000
 )
@@ -28,19 +32,80 @@ type UpstreamConfig struct {
 	CodeArtsHistoryLimitMiB         float64
 	RaccoonHistoryLimitMiB          float64
 	MistralHistoryLimitMiB          float64
+	MistralH2Enabled                bool
+	MistralH2Conns                  int
 	RaccoonDeepSeekMinMaxTokens     int
 	RaccoonDeepSeekDefaultLowEffort bool
 	DeviceToken                     string
 	DeviceTokenFile                 string
 }
 
+// EffectiveMistralH2Shards returns the live HTTP/2 shard count per Mistral key
+// (0 = pure HTTP/1.1 parallel Keep-Alive pool; 1..64 = N sharded HTTP/2 pools).
+func (c UpstreamConfig) EffectiveMistralH2Shards() int {
+	if !c.MistralH2Enabled {
+		return 0
+	}
+	if c.MistralH2Conns < 1 {
+		return DefaultMistralH2Conns
+	}
+	if c.MistralH2Conns > maxMistralH2Conns {
+		return maxMistralH2Conns
+	}
+	return c.MistralH2Conns
+}
+
 const (
 	codeArtsHistoryLimitKey            = "codearts_history_limit_mib"
 	raccoonHistoryLimitKey             = "raccoon_history_limit_mib"
 	mistralHistoryLimitKey             = "mistral_history_limit_mib"
+	mistralH2EnabledKey                = "mistral_h2_enabled"
+	mistralH2ConnsKey                  = "mistral_h2_conns"
 	raccoonDeepSeekMinMaxTokensKey     = "raccoon_deepseek_min_max_tokens"
 	raccoonDeepSeekDefaultLowEffortKey = "raccoon_deepseek_default_low_effort"
 )
+
+func parseMistralH2Conns(v any) (int, bool) {
+	switch value := v.(type) {
+	case bool, string:
+		return 0, false
+	case int:
+		if value >= 1 && value <= maxMistralH2Conns {
+			return value, true
+		}
+		return 0, false
+	case int64:
+		if value >= 1 && value <= maxMistralH2Conns {
+			return int(value), true
+		}
+		return 0, false
+	default:
+		f, ok := numberFloat(v)
+		if !ok || f < 1 || f > maxMistralH2Conns || float64(int(f)) != f {
+			return 0, false
+		}
+		return int(f), true
+	}
+}
+
+func envMistralH2Defaults() (enabled bool, conns int) {
+	enabled = DefaultMistralH2Enabled
+	conns = DefaultMistralH2Conns
+	for _, key := range []string{"WB_MISTRAL_H2_CONNS", "WB_UPSTREAM_H2_CONNS"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				if n <= 0 {
+					return false, DefaultMistralH2Conns
+				}
+				if n > maxMistralH2Conns {
+					n = maxMistralH2Conns
+				}
+				return true, n
+			}
+		}
+	}
+	return enabled, conns
+}
 
 func parseRaccoonMinMaxTokens(v any) (int, bool) {
 	switch value := v.(type) {
@@ -122,12 +187,23 @@ func (s *Store) UpstreamConfig() UpstreamConfig {
 	if b, ok := g[raccoonDeepSeekDefaultLowEffortKey].(bool); ok {
 		raccoonDefaultLowEffort = b
 	}
+	mistralH2Enabled, mistralH2Conns := envMistralH2Defaults()
+	if b, ok := g[mistralH2EnabledKey].(bool); ok {
+		mistralH2Enabled = b
+	}
+	if raw, ok := g[mistralH2ConnsKey]; ok && raw != nil {
+		if n, valid := parseMistralH2Conns(raw); valid {
+			mistralH2Conns = n
+		}
+	}
 	return UpstreamConfig{
 		HeaderTimeout:                   time.Duration(positiveInt(g["header_timeout_seconds"], DefaultHeaderTimeoutSeconds)) * time.Second,
 		IdleTimeout:                     time.Duration(positiveInt(g["idle_timeout_seconds"], DefaultIdleTimeoutSeconds)) * time.Second,
 		CodeArtsHistoryLimitMiB:         codeArtsHistoryLimit,
 		RaccoonHistoryLimitMiB:          raccoonHistoryLimit,
 		MistralHistoryLimitMiB:          mistralHistoryLimit,
+		MistralH2Enabled:                mistralH2Enabled,
+		MistralH2Conns:                  mistralH2Conns,
 		RaccoonDeepSeekMinMaxTokens:     raccoonMinMaxTokens,
 		RaccoonDeepSeekDefaultLowEffort: raccoonDefaultLowEffort,
 		DeviceToken:                     trimmedString(g["device_token"]),

@@ -18,6 +18,7 @@ import (
 	"wb2api/internal/realm"
 	"wb2api/internal/realmswitch"
 	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
 	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
@@ -28,6 +29,7 @@ import (
 type Settings struct {
 	Store           *settings.Store
 	Pool            *pool.Pool
+	Up              *upstream.Manager
 	Realm           *realmswitch.Switch
 	Guards          *guards.Scanner
 	Catalog         *catalog.Service
@@ -151,6 +153,8 @@ func (s *Settings) snapshot() map[string]any {
 			"codearts_history_limit_mib":          up.CodeArtsHistoryLimitMiB,
 			"raccoon_history_limit_mib":           up.RaccoonHistoryLimitMiB,
 			"mistral_history_limit_mib":           up.MistralHistoryLimitMiB,
+			"mistral_h2_enabled":                  up.MistralH2Enabled,
+			"mistral_h2_conns":                    up.MistralH2Conns,
 			"raccoon_deepseek_min_max_tokens":     up.RaccoonDeepSeekMinMaxTokens,
 			"raccoon_deepseek_default_low_effort": up.RaccoonDeepSeekDefaultLowEffort,
 			"device_token_set":                    up.DeviceToken != "", "device_token_file": up.DeviceTokenFile,
@@ -577,6 +581,9 @@ func (s *Settings) applyRuntime() {
 	}
 	if s.Guards != nil {
 		s.Guards.Apply(true)
+	}
+	if s.Up != nil {
+		s.Up.SetStandardH2Shards(s.Store.UpstreamConfig().EffectiveMistralH2Shards())
 	}
 }
 

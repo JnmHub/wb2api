@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,13 +38,36 @@ func DefaultTimeouts() Timeouts {
 type Manager struct {
 	T Timeouts
 
+	stdH2Shards atomic.Int32 // <0 = unset (use env/default), 0 = HTTP/1.1 pool, >0 = N H2 shards
+
 	mu    sync.RWMutex
 	wires map[string]*Wire
 }
 
 // NewManager creates a Manager with the given timeouts.
 func NewManager(t Timeouts) *Manager {
-	return &Manager{T: t, wires: map[string]*Wire{}}
+	m := &Manager{T: t, wires: map[string]*Wire{}}
+	m.stdH2Shards.Store(-1)
+	return m
+}
+
+// SetStandardH2Shards updates the live HTTP/2 shard count for every StandardHTTP
+// Wire (0 = parallel HTTP/1.1 Keep-Alive pool, 1..64 = N sharded HTTP/2 pools)
+// without restarting or interrupting in-flight streams. No-op when unchanged.
+func (m *Manager) SetStandardH2Shards(n int) {
+	if m == nil {
+		return
+	}
+	n = clampStandardH2Shards(n)
+	if int(m.stdH2Shards.Load()) == n {
+		return
+	}
+	m.stdH2Shards.Store(int32(n))
+	m.mu.RLock()
+	for _, w := range m.wires {
+		w.SetStandardH2Shards(n)
+	}
+	m.mu.RUnlock()
 }
 
 // Wire returns the dedicated client for an account. proxy may be empty (direct)
@@ -71,6 +95,9 @@ func (m *Manager) Wire(uid, proxy string) *Wire {
 		}
 	}
 	w = NewWire(m.T, pu)
+	if n := int(m.stdH2Shards.Load()); n >= 0 {
+		w.StandardH2Shards = n
+	}
 	m.wires[key] = w
 	return w
 }

@@ -827,6 +827,9 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	tDo := time.Now()
 	beginAttempt(q.r.Context())
 	target := h.chatURL(acc, product)
+	if realm.IsMistral(rec.Realm) {
+		h.Up.SetStandardH2Shards(cfg.EffectiveMistralH2Shards())
+	}
 	wireReq := upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs,
 		Body: out.body, HeaderTimeout: cfg.HeaderTimeout,

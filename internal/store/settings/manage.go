@@ -372,10 +372,22 @@ func (s *Store) SetUpstream(patch map[string]any) (UpstreamConfig, error) {
 				return UpstreamConfig{}, fmt.Errorf("%s cannot be more than a day", k)
 			}
 			clean[k] = n
-		case codeArtsHistoryLimitKey, raccoonHistoryLimitKey:
+		case codeArtsHistoryLimitKey, raccoonHistoryLimitKey, mistralHistoryLimitKey:
 			n, ok := parseHistoryLimit(v)
 			if !ok {
 				return UpstreamConfig{}, fmt.Errorf("%s must be a number between 0 and %d", k, maxHistoryLimitMiB)
+			}
+			clean[k] = n
+		case mistralH2EnabledKey:
+			b, ok := v.(bool)
+			if !ok {
+				return UpstreamConfig{}, fmt.Errorf("%s must be a boolean", k)
+			}
+			clean[k] = b
+		case mistralH2ConnsKey:
+			n, ok := parseMistralH2Conns(v)
+			if !ok {
+				return UpstreamConfig{}, fmt.Errorf("%s must be a whole number between 1 and %d", k, maxMistralH2Conns)
 			}
 			clean[k] = n
 		case raccoonDeepSeekMinMaxTokensKey:

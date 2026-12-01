@@ -364,6 +364,7 @@ func main() {
 		mode = leak.Legacy
 	}
 	up := upstream.NewManager(upstream.DefaultTimeouts())
+	up.SetStandardH2Shards(st.UpstreamConfig().EffectiveMistralH2Shards())
 	refresher := &refresh.Refresher{Pool: p, Up: up, Log: log, Persist: persist}
 	if pgDB != nil {
 		refresher.SetCodeArtsPostgres(pgDB.Pool)
@@ -792,7 +793,7 @@ func main() {
 	})
 	(&api.Operations{Ops: opsClient, Pool: p, Store: st, Up: up, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
 		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
-	(&api.Settings{Store: st, Pool: p, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: *perAccount}).Register(mux, auth.Require)
+	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, DefaultInflight: *perAccount}).Register(mux, auth.Require)
 	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
 	upgradeCh := make(chan string, 1)
 	checker := &updates.Checker{
