@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -176,5 +177,48 @@ func TestNormalizePromptRuleKey(t *testing.T) {
 	r = normalizePromptRule(PromptRule{ID: "r2", Realm: "*", Mode: "append", Key: "  key-a "}, 2)
 	if r.Key != "key-a" {
 		t.Fatalf("key not trimmed: %q", r.Key)
+	}
+}
+
+func TestPromptRuleGranularCleanupRoundTrip(t *testing.T) {
+	store := Open(t.TempDir())
+	_, err := store.SetPrompt(map[string]any{
+		"rules": []any{
+			map[string]any{
+				"id":                "r-custom-strict",
+				"realm":             "mistral",
+				"key":               "k1",
+				"mode":              "custom",
+				"content":           "STRICT",
+				"enabled":           true,
+				"strip_agent_user":  true,
+				"keep_project_docs": false,
+				"tools_mode":        "strip",
+			},
+			map[string]any{
+				"id":      "r-custom-defaults",
+				"realm":   "mistral",
+				"key":     "k2",
+				"mode":    "custom",
+				"content": "DEFAULTS",
+				"enabled": true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetPrompt: %v", err)
+	}
+
+	reloaded := Open(filepath.Dir(store.Path()))
+	cfg := reloaded.PromptConfig()
+
+	strict := cfg.ResolveForKey("mistral", "m", "k1", nil)
+	if !strict.StripAgentUser || strict.KeepProjectDocs || strict.ToolsMode != "strip" {
+		t.Fatalf("strict resolution mismatch: %+v", strict)
+	}
+
+	def := cfg.ResolveForKey("mistral", "m", "k2", nil)
+	if !def.StripAgentUser || !def.KeepProjectDocs || def.ToolsMode != "keep" {
+		t.Fatalf("default resolution mismatch: %+v", def)
 	}
 }

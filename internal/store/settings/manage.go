@@ -498,7 +498,7 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 				if r.Mode != "append" && r.Mode != "custom" {
 					return s.PromptConfig(), fmt.Errorf("prompt rule mode must be append or custom")
 				}
-				out = append(out, map[string]any{
+				ruleDoc := map[string]any{
 					"id":      r.ID,
 					"name":    r.Name,
 					"realm":   r.Realm,
@@ -512,7 +512,17 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 					"preset":  r.Preset,
 					"content": r.Content,
 					"enabled": r.Enabled,
-				})
+				}
+				if r.StripAgentUser != nil {
+					ruleDoc["strip_agent_user"] = *r.StripAgentUser
+				}
+				if r.KeepProjectDocs != nil {
+					ruleDoc["keep_project_docs"] = *r.KeepProjectDocs
+				}
+				if r.ToolsMode != "" {
+					ruleDoc["tools_mode"] = r.ToolsMode
+				}
+				out = append(out, ruleDoc)
 			}
 			clean[k] = out
 		default:

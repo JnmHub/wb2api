@@ -421,3 +421,46 @@ func TestClassify422FastAPIDetail(t *testing.T) {
 		t.Fatalf("union_tag_invalid class = %v, want ClassRejected", v2.Class)
 	}
 }
+
+func TestSanitizeFlatResponsesToolsAndDropsWebSearch(t *testing.T) {
+	payload, err := jsonx.UnmarshalObj([]byte(`{
+		"model": "deepseek-v4-1-flash-1017",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [
+			{
+				"type": "function",
+				"name": "exec_command",
+				"description": "Runs a command.",
+				"strict": false,
+				"parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+			},
+			{
+				"type": "web_search",
+				"external_web_access": true
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := payload.Clone()
+	sanitizeRequest(out)
+	tools, ok := out.Arr("tools")
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools len = %d (ok=%v), want 1 (flat function wrapped, web_search dropped)", len(tools), ok)
+	}
+	t0 := tools[0].(*jsonx.Obj)
+	if t0.Get("type") != "function" {
+		t.Fatalf("tools[0].type = %v, want function", t0.Get("type"))
+	}
+	fn, ok := t0.Obj("function")
+	if !ok {
+		t.Fatalf("tools[0].function missing: %v", t0)
+	}
+	if fn.Get("name") != "exec_command" || fn.Get("description") != "Runs a command." {
+		t.Fatalf("tools[0].function = %v", fn)
+	}
+	if fn.Has("strict") {
+		t.Fatal("strict must not leak into mistral function tool")
+	}
+}

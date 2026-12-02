@@ -955,7 +955,7 @@ function UpstreamSection({ s }: { s: SettingsView }) {
       <Divider style={{ margin: '18px 0 12px' }}>系统提示词规则（支持多条、直接在线编写）</Divider>
       <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }} wrap>
         <Typography.Text type="secondary">
-          可针对单个渠道或单渠道下的单个模型（支持 <code>*</code> 通配，留空 = 该渠道全部模型）配置多条追加/替换规则；单模型规则优先于渠道通用规则。
+          可针对单个渠道或单渠道下的单个模型（支持 <code>*</code> 通配，留空 = 该渠道全部模型）配置多条追加/替换规则；单模型规则优先于渠道通用规则。选择「替换」时可按规则细粒度控制是否清理 user 中的 Agent 注入、是否保留 AGENTS.md/CLAUDE.md，以及 tools 处理方式。
         </Typography.Text>
         <Button
           size="small"
@@ -1004,13 +1004,13 @@ function UpstreamSection({ s }: { s: SettingsView }) {
                         updateRule(i, { preset: undefined })
                         return
                       }
-                      // Picking a preset fills the name, switches to append so the
-                      // client's own tool contract survives, and clears the inline
+                      // Picking a preset fills the name, preserves an explicitly
+                      // chosen mode (defaulting to append), and clears the inline
                       // body so the gateway keeps supplying the canonical text.
                       updateRule(i, {
                         preset: preset.id,
                         name: r.name || preset.name,
-                        mode: 'append',
+                        mode: r.mode || 'append',
                         content: '',
                       })
                     }}
@@ -1078,6 +1078,50 @@ function UpstreamSection({ s }: { s: SettingsView }) {
                 />
               }
             >
+              {r.mode === 'custom' && (
+                <Space
+                  wrap
+                  size={[14, 8]}
+                  style={{
+                    width: '100%',
+                    marginBottom: 8,
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    background: 'var(--ant-color-fill-alter, rgba(0, 0, 0, 0.02))',
+                    border: '1px solid var(--ant-color-border-secondary, rgba(0, 0, 0, 0.06))',
+                  }}
+                >
+                  <Checkbox
+                    checked={r.strip_agent_user ?? true}
+                    onChange={(e) => updateRule(i, { strip_agent_user: e.target.checked })}
+                  >
+                    清理 user 中的 Agent 注入
+                  </Checkbox>
+                  <Checkbox
+                    checked={r.keep_project_docs ?? true}
+                    disabled={!(r.strip_agent_user ?? true)}
+                    onChange={(e) => updateRule(i, { keep_project_docs: e.target.checked })}
+                  >
+                    保留 AGENTS.md / CLAUDE.md
+                  </Checkbox>
+                  <Space size={6}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      tools 处理：
+                    </Typography.Text>
+                    <Select
+                      size="small"
+                      style={{ width: 175 }}
+                      value={r.tools_mode || 'keep'}
+                      onChange={(v) => updateRule(i, { tools_mode: v as 'keep' | 'compact' | 'strip' })}
+                      options={[
+                        { value: 'keep', label: '保留完整 tools（推荐）' },
+                        { value: 'compact', label: '精简 tools 描述' },
+                        { value: 'strip', label: '移除全部 tools（纯对话）' },
+                      ]}
+                    />
+                  </Space>
+                </Space>
+              )}
               <Input.TextArea
                 rows={5}
                 value={r.content || jbBody(r.preset)}

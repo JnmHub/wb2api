@@ -145,7 +145,11 @@ func sanitizeRequest(out *jsonx.Obj) {
 	}
 	if tools, ok := out.Arr("tools"); ok {
 		if cleaned, changed := sanitizeTools(tools); changed {
-			out.Set("tools", cleaned)
+			if len(cleaned) == 0 {
+				out.Delete("tools")
+			} else {
+				out.Set("tools", cleaned)
+			}
 		}
 	}
 }
@@ -433,15 +437,25 @@ func sanitizeToolCall(raw any) (any, bool) {
 func sanitizeTools(tools []any) ([]any, bool) {
 	var out []any
 	for i, raw := range tools {
-		cleaned, changed := sanitizeTool(raw)
+		cleaned, changed, keep := sanitizeTool(raw)
+		if !keep {
+			if out == nil {
+				out = make([]any, 0, len(tools))
+				out = append(out, tools[:i]...)
+			}
+			continue
+		}
 		if !changed {
+			if out != nil {
+				out = append(out, raw)
+			}
 			continue
 		}
 		if out == nil {
-			out = make([]any, len(tools))
-			copy(out, tools)
+			out = make([]any, 0, len(tools))
+			out = append(out, tools[:i]...)
 		}
-		out[i] = cleaned
+		out = append(out, cleaned)
 	}
 	if out == nil {
 		return tools, false
@@ -449,15 +463,59 @@ func sanitizeTools(tools []any) ([]any, bool) {
 	return out, true
 }
 
-func sanitizeTool(raw any) (any, bool) {
-	cleaned, changed := filterObjectKeys(raw, allowedToolDefKeys)
+func sanitizeTool(raw any) (any, bool, bool) {
+	// Responses API clients (such as Codex CLI) pass flat function tools
+	// {type:"function", name, description, parameters} rather than Chat's
+	// nested {type:"function", function:{...}}, and may also pass built-in
+	// Responses-only tools like {type:"web_search"} which Mistral Chat
+	// Completions rejects with HTTP 422.
+	wrapped, wasFlat := wrapFlatFunctionTool(raw)
+	if _, hasFn := objLookup(wrapped, "function"); !hasFn {
+		return nil, true, false
+	}
+	cleaned, changed := filterObjectKeys(wrapped, allowedToolDefKeys)
 	if fn, ok := objLookup(cleaned, "function"); ok {
 		if cleanedFn, fnChanged := filterObjectKeys(fn, allowedToolDefFunctionKeys); fnChanged {
 			cleaned = setObjFieldCopy(cleaned, "function", cleanedFn)
 			changed = true
 		}
 	}
-	return cleaned, changed
+	return cleaned, changed || wasFlat, true
+}
+
+func wrapFlatFunctionTool(raw any) (any, bool) {
+	if _, hasFn := objLookup(raw, "function"); hasFn {
+		return raw, false
+	}
+	nameRaw, hasName := objLookup(raw, "name")
+	name, _ := nameRaw.(string)
+	if !hasName || strings.TrimSpace(name) == "" {
+		return raw, false
+	}
+	if tRaw, hasType := objLookup(raw, "type"); hasType {
+		if tStr, ok := tRaw.(string); ok && tStr != "" && !strings.EqualFold(tStr, "function") {
+			return raw, false
+		}
+	}
+	fn := jsonx.NewObj()
+	fn.Set("name", name)
+	if desc, ok := objLookup(raw, "description"); ok && desc != nil {
+		fn.Set("description", desc)
+	}
+	if params, ok := objLookup(raw, "parameters"); ok && params != nil {
+		fn.Set("parameters", params)
+	} else if schema, ok := objLookup(raw, "input_schema"); ok && schema != nil {
+		fn.Set("parameters", schema)
+	} else {
+		p := jsonx.NewObj()
+		p.Set("type", "object")
+		p.Set("properties", jsonx.NewObj())
+		fn.Set("parameters", p)
+	}
+	out := jsonx.NewObj()
+	out.Set("type", "function")
+	out.Set("function", fn)
+	return out, true
 }
 
 func filterObjectKeys(raw any, allowed map[string]bool) (any, bool) {

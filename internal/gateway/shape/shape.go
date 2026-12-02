@@ -28,6 +28,9 @@ type Options struct {
 	// gateway prompt for custom/append (empty = leave messages alone).
 	PromptMode string
 	PromptText string
+	// AgentClean overrides the default Agent cleanup policy for custom mode.
+	// Nil defaults to DefaultAgentCleanOptions().
+	AgentClean *AgentCleanOptions
 	// Degraded switches passthrough/append to the minimal neutral prompt.
 	Degraded bool
 	// SystemPrompt overrides DefaultSystemPrompt.
@@ -47,6 +50,13 @@ func (o *Options) logf(format string, args ...any) {
 	if o.Logf != nil {
 		o.Logf(format, args...)
 	}
+}
+
+func (o *Options) agentClean() AgentCleanOptions {
+	if o != nil && o.AgentClean != nil {
+		return *o.AgentClean
+	}
+	return DefaultAgentCleanOptions()
 }
 
 func (o *Options) sanitizeMode() string {
@@ -170,6 +180,9 @@ func Build(payload *jsonx.Obj, opt Options) *jsonx.Obj {
 	}
 	normalizeToolChoice(body)
 	normalizeTools(body)
+	if strings.EqualFold(strings.TrimSpace(opt.PromptMode), "custom") && strings.TrimSpace(opt.PromptText) != "" {
+		applyAgentToolsPolicy(body, opt.agentClean())
+	}
 	normalizeStop(body)
 	if !body.Has("max_tokens") && opt.Catalog != nil {
 		if n := opt.Catalog.MaxOutputTokens(model); n > 0 {
@@ -304,7 +317,7 @@ func applyPromptMode(msgs []any, opt *Options) []any {
 			return msgs
 		}
 		if mode == "custom" {
-			return rewritePrompt(msgs, opt.PromptText)
+			return stripAgentUserMessages(rewritePrompt(msgs, opt.PromptText), opt.agentClean())
 		}
 		if opt.Degraded {
 			return rewritePrompt(msgs, degradedPrompt)

@@ -469,8 +469,14 @@ func (h *Handler) reshape(q *request) {
 	if q.debug != nil {
 		q.debug.setPromptTrace(res, sanitize)
 	}
+	clean := shape.AgentCleanOptions{
+		StripAgentUser:  res.StripAgentUser,
+		KeepProjectDocs: res.KeepProjectDocs,
+		ToolsMode:       res.ToolsMode,
+	}
 	q.shaped = shape.Build(q.payload, shape.Options{
 		PromptMode: res.Mode, PromptText: res.Text,
+		AgentClean:       &clean,
 		Sanitize:         sanitize,
 		Degraded:         h.degrade().Active(time.Now()),
 		PreserveContract: preserveContract(),
@@ -506,7 +512,11 @@ func (h *Handler) channelPayload(q *request, realmName string) *jsonx.Obj {
 	if q.debug != nil {
 		q.debug.setPromptTrace(res, sanitize)
 	}
-	return shape.ApplyChannelPrompt(q.payload, res.Mode, res.Text, sanitize)
+	return shape.ApplyChannelPrompt(q.payload, res.Mode, res.Text, sanitize, shape.AgentCleanOptions{
+		StripAgentUser:  res.StripAgentUser,
+		KeepProjectDocs: res.KeepProjectDocs,
+		ToolsMode:       res.ToolsMode,
+	})
 }
 
 func preserveContract() bool {

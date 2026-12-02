@@ -231,6 +231,47 @@ type PromptRule struct {
 	// Empty means the rule carries its own body.
 	Preset  string `json:"preset,omitempty"`
 	Enabled bool   `json:"enabled"`
+
+	// Fine-grained Agent cleanup controls (only applied when Mode == "custom").
+	// Nil booleans default to true so existing custom rules safely strip Agent
+	// boilerplate while preserving user-authored AGENTS.md / CLAUDE.md files.
+	StripAgentUser  *bool  `json:"strip_agent_user,omitempty"`
+	KeepProjectDocs *bool  `json:"keep_project_docs,omitempty"`
+	// ToolsMode controls how tools[] definitions are handled in custom mode:
+	// "keep" (default), "compact" (shorten bloated Agent descriptions), or
+	// "strip" (drop tools/tool_choice completely).
+	ToolsMode string `json:"tools_mode,omitempty"`
+}
+
+// EffectiveStripAgentUser reports whether custom mode should clean
+// Agent-injected blocks from role="user" messages (defaults to true).
+func (r PromptRule) EffectiveStripAgentUser() bool {
+	if r.StripAgentUser == nil {
+		return true
+	}
+	return *r.StripAgentUser
+}
+
+// EffectiveKeepProjectDocs reports whether user-authored AGENTS.md / CLAUDE.md
+// blocks should be preserved when stripping Agent user blocks (defaults to true).
+func (r PromptRule) EffectiveKeepProjectDocs() bool {
+	if r.KeepProjectDocs == nil {
+		return true
+	}
+	return *r.KeepProjectDocs
+}
+
+// EffectiveToolsMode returns the normalized tools handling mode for custom
+// rules: "keep" (default), "compact", or "strip".
+func (r PromptRule) EffectiveToolsMode() string {
+	switch strings.ToLower(strings.TrimSpace(r.ToolsMode)) {
+	case "compact":
+		return "compact"
+	case "strip":
+		return "strip"
+	default:
+		return "keep"
+	}
 }
 
 // effectiveContent is the body a rule actually contributes. A resolved preset
@@ -353,6 +394,12 @@ func normalizePromptRule(r PromptRule, idx int) PromptRule {
 	default:
 		r.Mode = ""
 	}
+	switch strings.ToLower(strings.TrimSpace(r.ToolsMode)) {
+	case "compact", "strip", "keep":
+		r.ToolsMode = strings.ToLower(strings.TrimSpace(r.ToolsMode))
+	default:
+		r.ToolsMode = ""
+	}
 	return r
 }
 
@@ -400,6 +447,10 @@ type PromptResolution struct {
 	// runs after the prompt is installed and would rewrite the injected body
 	// back to its own neutral prompt.
 	Replaced bool
+	// Fine-grained Agent cleanup flags for custom mode.
+	StripAgentUser  bool
+	KeepProjectDocs bool
+	ToolsMode       string // keep | compact | strip
 }
 
 // Resolve resolves the effective prompt for a given (realm, model).
@@ -479,7 +530,16 @@ func (c PromptConfig) ResolveForKey(realmName, model, keyID string, fallbackFile
 					parts = append(parts, h.body)
 				}
 			}
-			return PromptResolution{Mode: "custom", Text: strings.Join(parts, "\n\n"), FromRule: true, Replaced: true}
+			win := hits[bestCustom].rule
+			return PromptResolution{
+				Mode:            "custom",
+				Text:            strings.Join(parts, "\n\n"),
+				FromRule:        true,
+				Replaced:        true,
+				StripAgentUser:  win.EffectiveStripAgentUser(),
+				KeepProjectDocs: win.EffectiveKeepProjectDocs(),
+				ToolsMode:       win.EffectiveToolsMode(),
+			}
 		}
 		// Only append rules matched: combine from broader to more specific.
 		parts := make([]string, 0, len(hits))
@@ -497,11 +557,18 @@ func (c PromptConfig) ResolveForKey(realmName, model, keyID string, fallbackFile
 	// Legacy global prompt fallback applies to WorkBuddy (and global inline content when set).
 	if realm.Family(rn) == "workbuddy" {
 		if c.Mode == "custom" || c.Mode == "append" {
+			isCustom := c.Mode == "custom"
 			if strings.TrimSpace(c.Content) != "" {
-				return PromptResolution{Mode: c.Mode, Text: c.Content, Replaced: c.Mode == "custom"}
+				return PromptResolution{
+					Mode: c.Mode, Text: c.Content, Replaced: isCustom,
+					StripAgentUser: isCustom, KeepProjectDocs: true, ToolsMode: "keep",
+				}
 			}
 			if fallbackFile != nil {
-				return PromptResolution{Mode: c.Mode, Text: fallbackFile(c), Replaced: c.Mode == "custom"}
+				return PromptResolution{
+					Mode: c.Mode, Text: fallbackFile(c), Replaced: isCustom,
+					StripAgentUser: isCustom, KeepProjectDocs: true, ToolsMode: "keep",
+				}
 			}
 		}
 		return PromptResolution{Mode: c.Mode}

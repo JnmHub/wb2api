@@ -311,10 +311,16 @@ func sanitizeMessages(msgs []any, opt *Options) []any {
 // ApplyChannelPrompt applies optional per-channel system-prompt sanitization
 // and inline prompt rules (append / custom) to an OpenAI chat payload without
 // introducing WorkBuddy-specific field rewrites. When promptMode is passthrough
-// and sanitizeMode is off, payload is returned unchanged.
-func ApplyChannelPrompt(payload *jsonx.Obj, promptMode, promptText, sanitizeMode string) *jsonx.Obj {
+// and sanitizeMode is off, payload is returned unchanged. Optional clean
+// overrides the custom-mode Agent cleanup policy (defaulting to
+// DefaultAgentCleanOptions()).
+func ApplyChannelPrompt(payload *jsonx.Obj, promptMode, promptText, sanitizeMode string, clean ...AgentCleanOptions) *jsonx.Obj {
 	if payload == nil {
 		return nil
+	}
+	cleanOpt := DefaultAgentCleanOptions()
+	if len(clean) > 0 {
+		cleanOpt = clean[0]
 	}
 	pm := strings.ToLower(strings.TrimSpace(promptMode))
 	if pm != "custom" && pm != "append" {
@@ -369,7 +375,8 @@ func ApplyChannelPrompt(payload *jsonx.Obj, promptMode, promptText, sanitizeMode
 				}
 				filtered = append(filtered, m)
 			}
-			msgs = filtered
+			msgs = stripAgentUserMessages(filtered, cleanOpt)
+			applyAgentToolsPolicy(out, cleanOpt)
 		case "append":
 			appended := false
 			for _, m := range msgs {

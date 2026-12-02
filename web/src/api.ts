@@ -524,6 +524,10 @@ export interface PromptRule {
   /** Built-in preset id. The gateway resolves the body, so a release can update the wording. */
   preset?: string
   enabled: boolean
+  /** Custom-mode fine-grained Agent cleanup controls. */
+  strip_agent_user?: boolean
+  keep_project_docs?: boolean
+  tools_mode?: 'keep' | 'compact' | 'strip'
 }
 
 /** One built-in system-prompt body the panel offers as a dropdown entry. */
