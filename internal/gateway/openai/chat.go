@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"wb2api/internal/codeartsync"
+	"wb2api/internal/debuglog"
 	"wb2api/internal/gateway/leak"
 	"wb2api/internal/gateway/shape"
 	"wb2api/internal/guards"
@@ -158,6 +159,9 @@ type Handler struct {
 	Windows *quota.Windows
 	// Limits estimates the remaining 24h quota per (account, model); nil = off.
 	Limits *usageest.Estimator
+	// DebugLog captures full request/upstream-response traces for API keys with
+	// debug mode enabled; nil = off.
+	DebugLog *debuglog.Store
 
 	keyCache   atomic.Pointer[keyCache]
 	runtimeRev atomic.Uint64
@@ -396,6 +400,7 @@ type request struct {
 	refreshed         map[string]bool
 	degradedRetried   bool
 	restrictedRot     int
+	debug             *debugCapture
 }
 
 type encoded struct {
@@ -442,6 +447,9 @@ func (h *Handler) reshape(q *request) {
 	if res.Replaced && strings.TrimSpace(res.Text) != "" {
 		sanitize = shape.SanitizeOff
 	}
+	if q.debug != nil {
+		q.debug.setPromptTrace(res, sanitize)
+	}
 	q.shaped = shape.Build(q.payload, shape.Options{
 		PromptMode: res.Mode, PromptText: res.Text,
 		Sanitize:         sanitize,
@@ -475,6 +483,9 @@ func (h *Handler) channelPayload(q *request, realmName string) *jsonx.Obj {
 	sanitize := cfg.SanitizeFor(realmName)
 	if res.Replaced && strings.TrimSpace(res.Text) != "" {
 		sanitize = shape.SanitizeOff
+	}
+	if q.debug != nil {
+		q.debug.setPromptTrace(res, sanitize)
 	}
 	return shape.ApplyChannelPrompt(q.payload, res.Mode, res.Text, sanitize)
 }
@@ -578,7 +589,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error")
 		return
 	}
-	h.run(w, r, start, key, payload, runOpts{})
+	h.run(w, r, start, key, payload, runOpts{rawBody: body})
 }
 
 // sinkFunc renders a successful upstream stream to the client.
@@ -593,6 +604,7 @@ type runOpts struct {
 	sessionKey  string
 	sink        sinkFunc
 	anthropic   bool // report errors in the Anthropic envelope
+	rawBody     []byte
 }
 
 func (h *Handler) emit(ev UsageEvent) {

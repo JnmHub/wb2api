@@ -95,6 +95,9 @@ func (q *request) demote(h *Handler, acc *pool.Account) {
 
 // httpErr reports an error in the style of the endpoint being served.
 func (q *request) httpErr(status int, msg, typ string) {
+	if q.debug != nil {
+		q.debug.setFinalError(status, msg)
+	}
 	if q.requestID != "" {
 		q.w.Header().Set("X-Request-Id", q.requestID)
 	}
@@ -107,6 +110,13 @@ func (q *request) httpErr(status int, msg, typ string) {
 
 // rateErr answers 429 with Retry-After in the endpoint's style.
 func (q *request) rateErr(wait int, message, detail string) {
+	if q.debug != nil {
+		msg := message
+		if msg == "" {
+			msg = detail
+		}
+		q.debug.setFinalError(http.StatusTooManyRequests, msg)
+	}
 	if q.anth {
 		writeAnthropicRateLimited(q.w, wait, message, detail)
 		return
@@ -129,6 +139,10 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 	}
 	r = r.WithContext(ctx)
 	q := &request{r: r, w: w, start: start, payload: payload, refreshed: map[string]bool{}, anth: opts.anthropic}
+	if key != nil && key.Debug && h.DebugLog != nil {
+		q.debug = newDebugCapture(r, key, opts.rawBody, start)
+		defer q.finishDebug(h.DebugLog)
+	}
 	defer h.recordAdmissionWait(q)
 	q.at.tried = map[string]struct{}{}
 	q.at.charged = map[string]bool{}
@@ -846,11 +860,13 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 			noteCodeArtsPhase(q.r.Context(), phase, elapsed)
 		}
 	}
+	dbgAttempt := q.debug.beginAttempt(acc, rec, product, target, hdrs, out)
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, wireReq)
 	if traceTimings {
 		h.logger().Info("trace", "pre_ms", tDo.Sub(q.start).Milliseconds(), "upstream_headers_ms", time.Since(tDo).Milliseconds())
 	}
 	if err != nil {
+		dbgAttempt.setTransportError(err)
 		if q.r.Context().Err() != nil {
 			return result{kind: done}
 		}
@@ -871,7 +887,13 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 
 	if resp.StatusCode != http.StatusOK {
 		eb := readUpstreamErrorBody(body, cancel, 2*time.Second)
+		dbgAttempt.setErrorResponse(resp.StatusCode, resp.Header, eb)
 		return h.classify(q, acc, resp.StatusCode, eb, egressKey(target, acc.Proxy()), rec)
+	}
+	var dbgTap *debugResponseTap
+	if dbgAttempt != nil {
+		dbgTap, body = dbgAttempt.tapResponse(resp.StatusCode, resp.Header, body)
+		defer dbgTap.finish()
 	}
 	idle := cfg.IdleTimeout
 	if isCodeArts {
@@ -964,8 +986,9 @@ func (h *Handler) persistRecord(rec *accounts.Record) {
 // channels: a CodeArts request signs the payload hash, so its body is never
 // compressed and the hash is computed over exactly what is sent.
 type outbound struct {
-	body []byte
-	gz   bool
+	body  []byte
+	plain []byte // uncompressed JSON when body is gzipped (for debug capture)
+	gz    bool
 	// names restores the tool names shortened for the Huawei channel.
 	names               *codearts.ToolNameMap
 	maxTokens           int64
@@ -1116,7 +1139,7 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		return outbound{body: body, names: names, maxTokens: maxTokens, removedPromptTokens: removedPromptTokens}
 	}
 	enc, gz := q.bodyFor(product)
-	return outbound{body: enc.wire(gz), gz: gz}
+	return outbound{body: enc.wire(gz), plain: enc.plain, gz: gz}
 }
 
 // chatHeaders builds the outbound headers of one attempt for the account's

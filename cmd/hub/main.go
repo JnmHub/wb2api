@@ -36,6 +36,7 @@ import (
 	"wb2api/internal/atrest"
 	"wb2api/internal/catalog"
 	"wb2api/internal/codeartsync"
+	"wb2api/internal/debuglog"
 	"wb2api/internal/events"
 	"wb2api/internal/gateway/leak"
 	"wb2api/internal/gateway/openai"
@@ -886,6 +887,9 @@ func main() {
 		}
 	})
 	(&api.Logs{Ring: logRing}).Register(mux, auth.Require)
+	debugLogs := debuglog.New(debuglog.DefaultCapacity)
+	h.DebugLog = debugLogs
+	(&api.DebugLogs{Store: debugLogs, Settings: st}).Register(mux, auth.Require)
 	ui, err := webui.New(webui.Dist())
 	if err != nil {
 		log.Error("cannot load the embedded dashboard", "err", err)

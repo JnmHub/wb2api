@@ -46,6 +46,7 @@ type KeyInput struct {
 	ConcurrencyLimit *int
 	TPSLimit         *float64
 	Enabled          *bool
+	Debug            *bool
 }
 
 func (in KeyInput) validate() error {
@@ -129,6 +130,9 @@ func applyKeyInput(m map[string]any, in KeyInput) {
 	if in.Enabled != nil {
 		m["enabled"] = *in.Enabled
 	}
+	if in.Debug != nil {
+		m["debug"] = *in.Debug
+	}
 	setStoredKeySecret(m, secret)
 }
 
@@ -160,7 +164,7 @@ func (s *Store) CreateKey(in KeyInput) (APIKey, error) {
 		}
 		id = randHex(6)
 		m := map[string]any{"id": id, "name": "未命名", "key": "", "realm": "", "models": []any{}, "accounts": []any{},
-			"concurrency_limit": 0, "enabled": true, "created_at": stamp(), "deleted_at": ""}
+			"concurrency_limit": 0, "enabled": true, "debug": false, "created_at": stamp(), "deleted_at": ""}
 		applyKeyInput(m, in)
 		d["api_keys"] = append(list, m)
 		delete(d, "api_key")

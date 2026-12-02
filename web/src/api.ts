@@ -451,6 +451,7 @@ export interface KeyView {
   concurrency_limit: number
   tps_limit: number
   enabled: boolean
+  debug?: boolean
   created_at: string
   deleted_at: string
   deleted: boolean
@@ -620,6 +621,90 @@ export interface LogList {
   entries: LogEntry[]
   last: number
   tags: string[]
+}
+
+export interface DebugPromptTrace {
+  mode?: string
+  from_rule?: boolean
+  replaced?: boolean
+  sanitize?: string
+  text_length?: number
+}
+
+export interface DebugAttempt {
+  index: number
+  account_uid?: string
+  account_nick?: string
+  realm?: string
+  product?: string
+  url?: string
+  request_headers?: Record<string, string>
+  request_body?: string
+  request_bytes?: number
+  request_truncated?: boolean
+  status?: number
+  response_headers?: Record<string, string>
+  response_body?: string
+  response_bytes?: number
+  response_truncated?: boolean
+  transport_error?: string
+  duration_ms: number
+}
+
+export interface DebugLogEntry {
+  id: number
+  request_id?: string
+  at: number
+  time: string
+  key_id: string
+  key_name: string
+  endpoint: string
+  method: string
+  path: string
+  realm?: string
+  client_model?: string
+  model?: string
+  stream: boolean
+  status?: number
+  elapsed_ms: number
+  error?: string
+  prompt?: DebugPromptTrace
+  client_headers?: Record<string, string>
+  client_body?: string
+  client_bytes?: number
+  client_body_truncated?: boolean
+  attempts?: DebugAttempt[]
+}
+
+export interface DebugLogSummary {
+  id: number
+  request_id?: string
+  at: number
+  time: string
+  key_id: string
+  key_name: string
+  endpoint: string
+  realm?: string
+  client_model?: string
+  model?: string
+  stream: boolean
+  status?: number
+  elapsed_ms: number
+  error?: string
+  account_nick?: string
+  attempts_count: number
+  prompt_mode?: string
+  prompt_from_rule?: boolean
+  prompt_sanitize?: string
+  client_bytes?: number
+  response_bytes?: number
+}
+
+export interface DebugLogList {
+  entries: DebugLogSummary[]
+  total: number
+  max_entries: number
+  debug_keys: { id: string; name: string; realm?: string; enabled: boolean }[]
 }
 
 export interface ActivityRow {

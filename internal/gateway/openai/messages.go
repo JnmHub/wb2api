@@ -136,7 +136,7 @@ func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream, anthropic: true,
-		sessionKey: extractSessionKey(r, chat), sink: sink})
+		sessionKey: extractSessionKey(r, chat), sink: sink, rawBody: body})
 }
 
 func jsonObj(k string, n int) *jsonx.Obj {

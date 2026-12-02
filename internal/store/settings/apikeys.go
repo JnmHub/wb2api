@@ -24,6 +24,7 @@ type APIKey struct {
 	ConcurrencyLimit int
 	TPSLimit         float64 // -1 = off, 0 = follow global, >0 = per-key cap
 	Enabled           bool
+	Debug             bool // capture full request/upstream response in debug log ring
 	CreatedAt         string
 	DeletedAt         string
 	// BoundRealmMissing carries the original realm name when a key was bound to
@@ -193,12 +194,13 @@ func (s *Store) APIKeys(includeDeleted bool) []APIKey {
 			} else if b, ok := m["enabled"].(bool); ok && !b {
 				enabled = false
 			}
+			debugMode, _ := m["debug"].(bool)
 			e := APIKey{
 				ID: truthyStr(m["id"]), Name: name, Key: key, Realm: realmName,
 				Models: cleanModelPatterns(m["models"]), Accounts: cleanAccountPatterns(m["accounts"]),
 				MistralScope:     mistralScopeOfKey(m),
 				ConcurrencyLimit: conc,
-				TPSLimit:          keyTPSLimit(m), Enabled: enabled,
+				TPSLimit:          keyTPSLimit(m), Enabled: enabled, Debug: debugMode,
 				CreatedAt:         truthyStr(m["created_at"]), DeletedAt: deleted,
 				BoundRealmMissing: missingRealm,
 			}

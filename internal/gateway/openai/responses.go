@@ -103,7 +103,7 @@ func (rh *Responses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream,
-		sessionKey: extractSessionKey(r, payload), sink: sink})
+		sessionKey: extractSessionKey(r, payload), sink: sink, rawBody: body})
 }
 
 func usageJSON(u *jsonx.Obj) []byte {

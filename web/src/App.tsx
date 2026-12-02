@@ -12,6 +12,7 @@ const ModelsPage = lazy(() => import('./models/ModelsPage').then((m) => ({ defau
 const RequestsPage = lazy(() => import('./requests/RequestsPage').then((m) => ({ default: m.RequestsPage })))
 const SettingsPage = lazy(() => import('./settings/SettingsPage').then((m) => ({ default: m.SettingsPage })))
 const LogsPage = lazy(() => import('./logs/LogsPage').then((m) => ({ default: m.LogsPage })))
+const DebugLogsPage = lazy(() => import('./debug/DebugLogsPage').then((m) => ({ default: m.DebugLogsPage })))
 const TasksPage = lazy(() => import('./tasks/TasksPage').then((m) => ({ default: m.TasksPage })))
 
 const loggedOut: SessionInfo = { authenticated: false, using_default_password: false }
@@ -177,7 +178,7 @@ function ChangePassword({ forced, onDone }: { forced?: boolean; onDone?: () => v
   )
 }
 
-const TABS: Tab[] = ['accounts', 'usage', 'models', 'requests', 'settings', 'logs', 'tasks']
+const TABS: Tab[] = ['accounts', 'usage', 'models', 'requests', 'settings', 'logs', 'debug', 'tasks']
 
 function tabFromHash(): Tab {
   const h = location.hash.replace(/^#\/?/, '') as Tab
@@ -215,6 +216,7 @@ function Shell() {
         {tab === 'requests' && <RequestsPage />}
         {tab === 'settings' && <SettingsPage />}
         {tab === 'logs' && <LogsPage />}
+        {tab === 'debug' && <DebugLogsPage />}
         {tab === 'tasks' && <TasksPage />}
       </Suspense>
     </AppShell>

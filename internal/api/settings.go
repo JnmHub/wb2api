@@ -86,7 +86,7 @@ func keyView(k settings.APIKey) map[string]any {
 		"accounts":          k.Accounts,
 		"mistral_scope":     k.MistralScope,
 		"concurrency_limit": k.ConcurrencyLimit, "tps_limit": k.TPSLimit,
-		"enabled": k.Enabled, "created_at": k.CreatedAt,
+		"enabled": k.Enabled, "debug": k.Debug, "created_at": k.CreatedAt,
 		"deleted_at": k.DeletedAt, "deleted": k.DeletedAt != "",
 	}
 }
@@ -828,13 +828,14 @@ type keyBody struct {
 	ConcurrencyLimit *int      `json:"concurrency_limit"`
 	TPSLimit         *float64  `json:"tps_limit"`
 	Enabled          *bool     `json:"enabled"`
+	Debug            *bool     `json:"debug"`
 	// MistralScope pins a key to one mistral budget ("vibe" | "studio").
 	MistralScope *string `json:"mistral_scope"`
 }
 
 func (b keyBody) input() settings.KeyInput {
 	return settings.KeyInput{Name: b.Name, Key: b.Key, Realm: b.Realm, Models: b.Models, Accounts: b.Accounts,
-		ConcurrencyLimit: b.ConcurrencyLimit, TPSLimit: b.TPSLimit, Enabled: b.Enabled,
+		ConcurrencyLimit: b.ConcurrencyLimit, TPSLimit: b.TPSLimit, Enabled: b.Enabled, Debug: b.Debug,
 		MistralScope: b.MistralScope}
 }
 

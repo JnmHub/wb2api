@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { Breadcrumb, Button, Drawer, Layout, Menu, Tooltip } from 'antd'
-import { Activity, Boxes, FileClock, Gauge, ListChecks, Menu as MenuIcon, Moon, ScrollText, Settings, Sun, Users } from 'lucide-react'
+import { Activity, Boxes, Bug, FileClock, Gauge, ListChecks, Menu as MenuIcon, Moon, ScrollText, Settings, Sun, Users } from 'lucide-react'
 import { useThemeMode } from './theme'
 
-export type Tab = 'accounts' | 'usage' | 'models' | 'requests' | 'settings' | 'logs' | 'tasks'
+export type Tab = 'accounts' | 'usage' | 'models' | 'requests' | 'settings' | 'logs' | 'debug' | 'tasks'
 
 const NAV = [
   {
@@ -22,6 +22,7 @@ const NAV = [
     items: [
       { key: 'requests', label: '请求', icon: <FileClock size={16} /> },
       { key: 'logs', label: '日志', icon: <ScrollText size={16} /> },
+      { key: 'debug', label: '调试', icon: <Bug size={16} /> },
     ],
   },
   {

@@ -21,6 +21,10 @@ export function KeysSection({ s }: { s: SettingsView }) {
     mutationFn: (k: KeyView) => patch(`/api/v2/keys/${k.id}`, { enabled: !k.enabled }),
     onSuccess: refresh,
   })
+  const toggleDebug = useMutation({
+    mutationFn: (k: KeyView) => patch(`/api/v2/keys/${k.id}`, { debug: !k.debug }),
+    onSuccess: refresh,
+  })
   const remove = useMutation({
     mutationFn: (k: KeyView) => del(`/api/v2/keys/${k.id}`),
     onSuccess: refresh,
@@ -84,6 +88,22 @@ export function KeysSection({ s }: { s: SettingsView }) {
       width: 80,
       responsive: ['lg'],
       render: (v: number) => (v > 0 ? v : <Typography.Text type="secondary">不限</Typography.Text>),
+    },
+    {
+      title: '调试',
+      dataIndex: 'debug',
+      width: 90,
+      render: (_, k) => (
+        <Space size={6}>
+          <Switch
+            size="small"
+            checked={!!k.debug}
+            onChange={() => toggleDebug.mutate(k)}
+            aria-label={`${k.name} 调试模式`}
+          />
+          {k.debug && <Tag color="purple" style={{ margin: 0 }}>调试</Tag>}
+        </Space>
+      ),
     },
     {
       title: '启用',
@@ -180,6 +200,7 @@ function KeyEditor(props: { initial: KeyView | null; customChannels?: SettingsVi
   const [accounts, setAccounts] = useState((k?.accounts ?? []).join('\n'))
   const [tps, setTps] = useState<number>(k?.tps_limit ?? 0)
   const [conc, setConc] = useState<number>(k?.concurrency_limit ?? 0)
+  const [debugMode, setDebugMode] = useState<boolean>(!!k?.debug)
   const [secret, setSecret] = useState('')
   const m = useMutation({
     mutationFn: async () => {
@@ -191,6 +212,7 @@ function KeyEditor(props: { initial: KeyView | null; customChannels?: SettingsVi
         tps_limit: tps,
         concurrency_limit: conc,
         mistral_scope: scope,
+        debug: debugMode,
       }
       if (!k) {
         if (secret.trim()) body.key = secret.trim()
@@ -262,6 +284,12 @@ function KeyEditor(props: { initial: KeyView | null; customChannels?: SettingsVi
         <div>
           <Typography.Text type="secondary">限定可用账号（每行一个 UID 或短 ID；留空 = 不限，会取消该 Key 的会话粘性）</Typography.Text>
           <Input.TextArea className="mono" rows={3} value={accounts} onChange={(e) => setAccounts(e.target.value)} placeholder={'u00000001…'} />
+        </div>
+        <div>
+          <Space>
+            <Switch checked={debugMode} onChange={setDebugMode} />
+            <Typography.Text>开启调试模式（记录该 Key 的完整请求与上游响应，可在左侧「调试」页面查看）</Typography.Text>
+          </Space>
         </div>
         {m.isError && <Typography.Text type="danger">{String(m.error)}</Typography.Text>}
       </Space>
