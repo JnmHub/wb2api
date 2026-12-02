@@ -147,3 +147,35 @@ func TestUpstreamAndPromptValidation(t *testing.T) {
 		t.Fatal("credits ttl")
 	}
 }
+
+// A rule that references a preset stores only the id, so the write path must
+// keep it. Dropping it there turns the rule into an enabled-but-empty rule:
+// the panel still shows the preset selected, the gateway sends nothing.
+func TestSetPromptPersistsPresetAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s := Open(dir)
+	preset := ListPromptPresets()[0]
+	if _, err := s.SetPrompt(map[string]any{"rules": []any{map[string]any{
+		"id": "rule-jb1", "name": "jb", "realm": "*", "model": "",
+		"mode": "append", "preset": preset.ID, "content": "", "enabled": true,
+	}}}); err != nil {
+		t.Fatalf("SetPrompt: %v", err)
+	}
+	saved := s.PromptConfig().Rules
+	if len(saved) != 1 || saved[0].Preset != preset.ID {
+		t.Fatalf("preset lost on write: %+v", saved)
+	}
+	// Reopen reads settings.json from disk, which is what a restart does.
+	reopened := Open(dir)
+	rules := reopened.PromptConfig().Rules
+	if len(rules) != 1 || rules[0].Preset != preset.ID {
+		t.Fatalf("preset lost on reopen: %+v", rules)
+	}
+	res := reopened.PromptConfig().Resolve("*", "deepseek-chat", nil)
+	if res.Text == "" {
+		t.Fatal("reopened rule resolved to an empty body")
+	}
+	if !strings.Contains(res.Text, strings.TrimSpace(preset.Content)[:20]) {
+		t.Fatalf("resolved body is not the preset: %.120s", res.Text)
+	}
+}

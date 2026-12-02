@@ -108,7 +108,7 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 	}
 
 	q := &request{r: (&http.Request{}).WithContext(ctx), payload: payload, model: model, realm: rec.Realm,
-		refreshed: map[string]bool{}, turnID: identity.NewTurnRequestID(), vscodeConv: identity.NewMessageID()}
+		refreshed: map[string]bool{}, isProbe: true, turnID: identity.NewTurnRequestID(), vscodeConv: identity.NewMessageID()}
 	q.shaped = shape.Build(payload, shape.Options{Catalog: h.Catalog})
 	q.enc = map[string]*encoded{}
 	cctx, cancel := context.WithTimeout(ctx, quota.ProbeTimeout)
@@ -212,7 +212,7 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 	payload.Set("stream", false)
 
 	q := &request{r: (&http.Request{}).WithContext(ctx), start: start, payload: payload, model: model, realm: rec.Realm,
-		refreshed: map[string]bool{}, turnID: identity.NewTurnRequestID(), vscodeConv: identity.NewMessageID()}
+		refreshed: map[string]bool{}, isProbe: true, turnID: identity.NewTurnRequestID(), vscodeConv: identity.NewMessageID()}
 	q.shaped = shape.Build(payload, shape.Options{Catalog: h.Catalog})
 	q.enc = map[string]*encoded{}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)

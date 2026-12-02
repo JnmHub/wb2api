@@ -500,6 +500,12 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 					"realm":   r.Realm,
 					"model":   r.Model,
 					"mode":    r.Mode,
+					// key scoping must survive the write, otherwise the rule
+					// silently widens to every tenant on the next restart.
+					"key":     r.Key,
+					// preset must survive the write: the body lives in the gateway,
+					// so a dropped id silently turns the rule into an empty one.
+					"preset":  r.Preset,
 					"content": r.Content,
 					"enabled": r.Enabled,
 				})

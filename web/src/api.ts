@@ -516,9 +516,22 @@ export interface PromptRule {
   name?: string
   realm: string
   model?: string
+  /** API key id. Empty = every key; a value limits the rule to that key only. */
+  key?: string
   mode: 'append' | 'custom'
   content: string
+  /** Built-in preset id. The gateway resolves the body, so a release can update the wording. */
+  preset?: string
   enabled: boolean
+}
+
+/** One built-in system-prompt body the panel offers as a dropdown entry. */
+export interface PromptPreset {
+  id: string
+  name: string
+  group: string
+  description: string
+  content: string
 }
 
 export interface ChannelInflightView {
@@ -571,6 +584,8 @@ export interface SettingsView {
     sanitize: 'off' | 'identity' | 'full'
     sanitize_by_realm?: Record<string, 'off' | 'identity' | 'full'>
     rules?: PromptRule[]
+    /** Built-in bodies the panel offers as a dropdown; the gateway owns the text. */
+    presets?: PromptPreset[]
   }
   credits_refresh_hours: number
   window_probe: boolean

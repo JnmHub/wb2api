@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, Button, Card, Checkbox, Col, Divider, Input, InputNumber, Popconfirm, Progress, Row, Select, Space, Switch, Tag, Typography } from 'antd'
 import { Download, Plus, RefreshCw, RotateCw, Trash2 } from 'lucide-react'
-import { ApiError, get, patch, post, type PromptRule, type SettingsView, type UpdateStatus } from '../api'
+import { ApiError, get, patch, post, type PromptPreset, type PromptRule, type SettingsView, type UpdateStatus } from '../api'
 import { buildRealmOptions, getRealmLabel, isBuiltInRealm } from '../format'
 import { Toggle } from '../components/Modal'
 import { AgentsSection } from './AgentsSection'
@@ -791,6 +791,10 @@ function UpstreamSection({ s }: { s: SettingsView }) {
   const [sanitize, setSanitize] = useState(s.prompt.sanitize ?? 'identity')
   const [sanitizeByRealm, setSanitizeByRealm] = useState<Record<string, string>>(s.prompt.sanitize_by_realm ?? {})
   const [rules, setRules] = useState<PromptRule[]>(s.prompt.rules ?? [])
+  // Built-in bodies live on the gateway; the panel only stores the id, so a
+  // release can improve the wording without the operator re-pasting it.
+  const jbPresets: PromptPreset[] = s.prompt.presets ?? []
+  const jbBody = (id?: string) => jbPresets.find((p) => p.id === id)?.content ?? ''
   const [credits, setCredits] = useState(String(s.credits_refresh_hours))
 
   const allChannels = buildRealmOptions(s.custom_channels)
@@ -988,6 +992,33 @@ function UpstreamSection({ s }: { s: SettingsView }) {
               title={
                 <Space wrap size={8}>
                   <Switch size="small" checked={r.enabled} onChange={(v) => updateRule(i, { enabled: v })} />
+                  <Select
+                    size="small"
+                    style={{ width: 200 }}
+                    allowClear
+                    placeholder="破甲预设（下拉选择）"
+                    value={r.preset || undefined}
+                    onChange={(v?: string) => {
+                      const preset = jbPresets.find((p) => p.id === v)
+                      if (!preset) {
+                        updateRule(i, { preset: undefined })
+                        return
+                      }
+                      // Picking a preset fills the name, switches to append so the
+                      // client's own tool contract survives, and clears the inline
+                      // body so the gateway keeps supplying the canonical text.
+                      updateRule(i, {
+                        preset: preset.id,
+                        name: r.name || preset.name,
+                        mode: 'append',
+                        content: '',
+                      })
+                    }}
+                    options={jbPresets.map((p) => ({
+                      value: p.id,
+                      label: p.group ? `${p.group} · ${p.name}` : p.name,
+                    }))}
+                  />
                   <Input
                     size="small"
                     style={{ width: 160 }}
@@ -1020,6 +1051,18 @@ function UpstreamSection({ s }: { s: SettingsView }) {
                       { value: 'custom', label: '替换' },
                     ]}
                   />
+                  <Select
+                    size="small"
+                    style={{ width: 190 }}
+                    allowClear
+                    placeholder="全部 API Key"
+                    value={r.key || undefined}
+                    onChange={(v?: string) => updateRule(i, { key: v || '' })}
+                    options={s.keys.map((k) => ({
+                      value: k.id,
+                      label: (k.name || k.id) + (k.enabled ? '' : '（已停用）'),
+                    }))}
+                  />
                 </Space>
               }
               extra={
@@ -1034,11 +1077,16 @@ function UpstreamSection({ s }: { s: SettingsView }) {
               }
             >
               <Input.TextArea
-                rows={3}
-                value={r.content}
+                rows={5}
+                value={r.content || jbBody(r.preset)}
                 onChange={(e) => updateRule(i, { content: e.target.value })}
-                placeholder="在这里直接编写系统提示词正文…"
+                placeholder="在这里直接编写系统提示词正文，或从上方下拉选择一个破甲预设…"
               />
+              {r.preset && !r.content ? (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  正文由网关内置提供，升级后自动跟随；手动编辑后会锁定为你写的内容。
+                </Typography.Text>
+              ) : null}
             </Card>
           ))}
         </Space>

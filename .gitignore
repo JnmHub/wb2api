@@ -14,3 +14,8 @@ node_modules/
 /internal/webui/dist/*
 !/internal/webui/dist/.keep
 /web/node_modules/
+
+# runtime data: credentials, usage db, local logs
+/accounts/
+/usage/
+/analysis/

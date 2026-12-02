@@ -211,16 +211,41 @@ func (s *Store) UpstreamConfig() UpstreamConfig {
 	}
 }
 
-// PromptRule is one inline system-prompt rule targeting a channel or a
-// (channel, model) pair.
+// PromptRule is one inline system-prompt rule. A rule may scope itself to a
+// channel, to a (channel, model) pair, and/or to one API key.
 type PromptRule struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	Realm   string `json:"realm"`           // channel id, or "" / "*" for global
-	Model   string `json:"model,omitempty"` // empty = all models; supports glob patterns
-	Mode    string `json:"mode"`            // append | custom
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	Realm string `json:"realm"`  // channel id, or "" / "*" for global
+	Model string `json:"model,omitempty"` // empty = all models; supports glob patterns
+	// Key is an API key id (not the secret). Empty means every key, which is
+	// the default the panel offers. A non-empty value makes the rule apply only
+	// when the request authenticated with that key, so one gateway can carry a
+	// different prompt per tenant.
+	Key     string `json:"key,omitempty"`
+	Mode    string `json:"mode"` // append | custom
 	Content string `json:"content"`
+	// Preset references a built-in body from prompt_presets.go by id. When it
+	// resolves, the preset body wins over Content unless the operator edited
+	// the body by hand (Content then differs from the preset and Content wins).
+	// Empty means the rule carries its own body.
+	Preset  string `json:"preset,omitempty"`
 	Enabled bool   `json:"enabled"`
+}
+
+// effectiveContent is the body a rule actually contributes. A resolved preset
+// makes the rule self-updating across releases; a hand-edited body keeps the
+// operator's wording.
+func (r PromptRule) effectiveContent() string {
+	inline := strings.TrimSpace(r.Content)
+	preset, ok := LookupPromptPreset(r.Preset)
+	if !ok {
+		return inline
+	}
+	if inline == "" || inline == strings.TrimSpace(preset.Content) {
+		return strings.TrimSpace(preset.Content)
+	}
+	return inline
 }
 
 // PromptConfig is the gateway system-prompt configuration.
@@ -309,6 +334,19 @@ func normalizePromptRule(r PromptRule, idx int) PromptRule {
 		r.Realm = "*"
 	}
 	r.Model = strings.TrimSpace(r.Model)
+	// Empty means "every key". "*" is accepted as a readable synonym so a hand
+	// edited file can say what the panel shows.
+	r.Key = strings.TrimSpace(r.Key)
+	if r.Key == "*" {
+		r.Key = ""
+	}
+	// A preset id that does not resolve is cleared rather than kept: leaving a
+	// dangling id would make the rule silently contribute nothing once its
+	// inline body was emptied.
+	r.Preset = strings.ToLower(strings.TrimSpace(r.Preset))
+	if _, ok := LookupPromptPreset(r.Preset); !ok {
+		r.Preset = ""
+	}
 	switch strings.ToLower(strings.TrimSpace(r.Mode)) {
 	case "custom", "append":
 		r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
@@ -349,21 +387,58 @@ func matchPromptModel(pattern, model string) bool {
 	return err == nil && ok
 }
 
-// ResolvePromptFor resolves the effective (mode, text) for a given (realm, model).
+// PromptResolution is the effective system-prompt decision for one
+// (channel, model) pair.
+type PromptResolution struct {
+	Mode string // passthrough | append | custom
+	Text string
+	// FromRule reports that an inline rule produced Text, as opposed to the
+	// legacy global fallback.
+	FromRule bool
+	// Replaced reports that Text replaces the client's system prompt wholesale
+	// (custom mode). Callers must stop sanitizing in that case: the sanitizer
+	// runs after the prompt is installed and would rewrite the injected body
+	// back to its own neutral prompt.
+	Replaced bool
+}
+
+// Resolve resolves the effective prompt for a given (realm, model).
 // Inline rules are checked first (most specific custom rule wins; matching
-// append rules are concatenated in order). If no inline rule matches, WorkBuddy
-// channels fall back to legacy global Mode/Content/File while non-WorkBuddy
-// channels remain passthrough.
-func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile func(PromptConfig) string) (string, string) {
+// append rules are concatenated in order). A rule that references a built-in
+// preset contributes the preset body, so release-updated wording reaches the
+// upstream without the operator re-editing settings.json.
+// If no inline rule matches, WorkBuddy channels fall back to legacy global
+// Mode/Content/File while non-WorkBuddy channels remain passthrough.
+// Resolve keeps the key-agnostic signature: it resolves as if the request
+// carried no API key, which matches every rule that does not scope itself.
+func (c PromptConfig) Resolve(realmName, model string, fallbackFile func(PromptConfig) string) PromptResolution {
+	return c.ResolveForKey(realmName, model, "", fallbackFile)
+}
+
+// ResolveForKey resolves the effective prompt for a (realm, model, api key).
+// A rule with a non-empty Key participates only when keyID matches, so a key
+// bound rule never leaks into another tenant's request. Key scoping ranks above
+// channel and model: a rule naming a key is the most specific thing an operator
+// can write.
+func (c PromptConfig) ResolveForKey(realmName, model, keyID string, fallbackFile func(PromptConfig) string) PromptResolution {
 	rn := strings.ToLower(strings.TrimSpace(realmName))
+	key := strings.TrimSpace(keyID)
 	type matched struct {
 		rule PromptRule
-		rank int // 0=global+all, 1=global+model, 2=realm+all, 3=realm+model
+		body string
+		// rank bits: 4 = key scoped, 2 = channel scoped, 1 = model scoped.
+		// 0 = global, 7 = key+channel+model.
+		rank int
 		idx  int
 	}
 	var hits []matched
 	for i, r := range c.Rules {
-		if !r.Enabled || strings.TrimSpace(r.Content) == "" {
+		body := r.effectiveContent()
+		if !r.Enabled || body == "" {
+			continue
+		}
+		ruleKey := strings.TrimSpace(r.Key)
+		if ruleKey != "" && (key == "" || ruleKey != key) {
 			continue
 		}
 		isGlobal := r.Realm == "" || r.Realm == "*"
@@ -375,13 +450,16 @@ func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile fun
 			continue
 		}
 		rank := 0
+		if ruleKey != "" {
+			rank += 4
+		}
 		if !isGlobal {
 			rank += 2
 		}
 		if hasModel {
 			rank++
 		}
-		hits = append(hits, matched{rule: r, rank: rank, idx: i})
+		hits = append(hits, matched{rule: r, body: body, rank: rank, idx: i})
 	}
 	if len(hits) > 0 {
 		// Find highest-specificity custom rule, if any.
@@ -395,40 +473,46 @@ func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile fun
 		}
 		if bestCustom >= 0 {
 			baseRank := hits[bestCustom].rank
-			parts := []string{hits[bestCustom].rule.Content}
+			parts := []string{hits[bestCustom].body}
 			for _, h := range hits {
 				if h.rule.Mode == "append" && h.rank >= baseRank {
-					parts = append(parts, h.rule.Content)
+					parts = append(parts, h.body)
 				}
 			}
-			return "custom", strings.Join(parts, "\n\n")
+			return PromptResolution{Mode: "custom", Text: strings.Join(parts, "\n\n"), FromRule: true, Replaced: true}
 		}
 		// Only append rules matched: combine from broader to more specific.
 		parts := make([]string, 0, len(hits))
-		for targetRank := 0; targetRank <= 3; targetRank++ {
+		for targetRank := 0; targetRank <= 7; targetRank++ {
 			for _, h := range hits {
 				if h.rank == targetRank && h.rule.Mode == "append" {
-					parts = append(parts, h.rule.Content)
+					parts = append(parts, h.body)
 				}
 			}
 		}
 		if len(parts) > 0 {
-			return "append", strings.Join(parts, "\n\n")
+			return PromptResolution{Mode: "append", Text: strings.Join(parts, "\n\n"), FromRule: true}
 		}
 	}
 	// Legacy global prompt fallback applies to WorkBuddy (and global inline content when set).
 	if realm.Family(rn) == "workbuddy" {
 		if c.Mode == "custom" || c.Mode == "append" {
 			if strings.TrimSpace(c.Content) != "" {
-				return c.Mode, c.Content
+				return PromptResolution{Mode: c.Mode, Text: c.Content, Replaced: c.Mode == "custom"}
 			}
 			if fallbackFile != nil {
-				return c.Mode, fallbackFile(c)
+				return PromptResolution{Mode: c.Mode, Text: fallbackFile(c), Replaced: c.Mode == "custom"}
 			}
 		}
-		return c.Mode, ""
+		return PromptResolution{Mode: c.Mode}
 	}
-	return "passthrough", ""
+	return PromptResolution{Mode: "passthrough"}
+}
+
+// ResolvePromptFor keeps the original (mode, text) shape for existing callers.
+func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile func(PromptConfig) string) (string, string) {
+	res := c.ResolveForKey(realmName, model, "", fallbackFile)
+	return res.Mode, res.Text
 }
 
 type deviceTokenCache struct {

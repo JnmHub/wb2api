@@ -364,7 +364,12 @@ type request struct {
 	mistralOut map[string]outbound
 	stream              bool
 	keyID               string
-	realm               string
+	// isProbe marks a panel account test. A probe is a connectivity check with
+	// a one word message: it must not pay for the operator's prompt injection,
+	// and a multi-kilobyte preset must never decide whether an account is
+	// healthy.
+	isProbe bool
+	realm   string
 	sessionKey          string
 	unscopedSessionKey  string
 	affinityObservation pool.AffinityObservation
@@ -423,11 +428,22 @@ func (h *Handler) promptText(cfg settings.PromptConfig) string {
 }
 
 func (h *Handler) reshape(q *request) {
+	// Same rule as channelPayload: a probe is never a conversation.
+	if q.isProbe {
+		q.shaped = shape.Build(q.payload, shape.Options{Catalog: h.Catalog})
+		return
+	}
 	cfg := h.Settings.PromptConfig()
-	mode, text := cfg.ResolvePromptFor(q.realm, q.model, h.promptText)
+	res := cfg.ResolveForKey(q.realm, q.model, q.keyID, h.promptText)
+	// A replacement rule owns the entire system prompt. shape.Build installs the
+	// prompt first and sanitizes second, so leaving sanitization on would
+	// neutralise the very body the rule just injected.
 	sanitize := cfg.SanitizeFor(q.realm)
+	if res.Replaced && strings.TrimSpace(res.Text) != "" {
+		sanitize = shape.SanitizeOff
+	}
 	q.shaped = shape.Build(q.payload, shape.Options{
-		PromptMode: mode, PromptText: text,
+		PromptMode: res.Mode, PromptText: res.Text,
 		Sanitize:         sanitize,
 		Degraded:         h.degrade().Active(time.Now()),
 		PreserveContract: preserveContract(),
@@ -440,7 +456,7 @@ func (h *Handler) reshape(q *request) {
 }
 
 // channelPayload applies per-channel system-prompt sanitization and inline
-// prompt rules (channel / channel+model) for non-WorkBuddy channels.
+// prompt rules (channel / channel+model / api key) for non-WorkBuddy channels.
 func (h *Handler) channelPayload(q *request, realmName string) *jsonx.Obj {
 	if q == nil || q.payload == nil || h == nil || h.Settings == nil {
 		if q == nil {
@@ -448,10 +464,19 @@ func (h *Handler) channelPayload(q *request, realmName string) *jsonx.Obj {
 		}
 		return q.payload
 	}
+	// An account probe is a connectivity check, not a conversation. Forward it
+	// exactly as built: no operator prompt, no sanitization. Otherwise testing a
+	// Mistral account would ship the whole injected preset just to read "ok".
+	if q.isProbe {
+		return q.payload
+	}
 	cfg := h.Settings.PromptConfig()
-	mode, text := cfg.ResolvePromptFor(realmName, q.model, h.promptText)
+	res := cfg.ResolveForKey(realmName, q.model, q.keyID, h.promptText)
 	sanitize := cfg.SanitizeFor(realmName)
-	return shape.ApplyChannelPrompt(q.payload, mode, text, sanitize)
+	if res.Replaced && strings.TrimSpace(res.Text) != "" {
+		sanitize = shape.SanitizeOff
+	}
+	return shape.ApplyChannelPrompt(q.payload, res.Mode, res.Text, sanitize)
 }
 
 func preserveContract() bool {
@@ -510,8 +535,21 @@ func (e *encoded) wire(gz bool) []byte {
 
 // ServeHTTP handles POST /v1/chat/completions.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Clients and reverse proxies probe the endpoint before the first real POST
+	// (CORS preflight, a "test connection" button, a HEAD reachability check).
+	// Answering those with 405 makes a healthy gateway look broken.
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Anthropic-Version")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
+		w.Header().Set("Allow", "POST, OPTIONS")
+		writeError(w, http.StatusMethodNotAllowed,
+			"method "+r.Method+" is not allowed on "+r.URL.Path+": this endpoint only accepts POST",
+			"invalid_request_error")
 		return
 	}
 	start := time.Now()

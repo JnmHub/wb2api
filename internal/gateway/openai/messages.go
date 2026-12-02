@@ -67,8 +67,19 @@ func (m *Messages) enabled() bool {
 
 func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := m.Chat
+	// Same probe tolerance as Chat Completions: a preflight or reachability
+	// check must not read as "endpoint broken".
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Anthropic-Version")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost {
-		writeAnthropicError(w, http.StatusMethodNotAllowed, "method not allowed")
+		w.Header().Set("Allow", "POST, OPTIONS")
+		writeAnthropicError(w, http.StatusMethodNotAllowed,
+			"method "+r.Method+" is not allowed on "+r.URL.Path+": this endpoint only accepts POST")
 		return
 	}
 	start := time.Now()

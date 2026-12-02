@@ -2,9 +2,12 @@
 // out the compressed bytes directly instead of compressing per request.
 import { readdirSync, statSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, extname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gzipSync, brotliCompressSync, constants } from 'node:zlib'
 
-const dist = new URL('../../internal/webui/dist/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+// fileURLToPath decodes percent-escapes; URL.pathname keeps them, which
+// breaks on any checkout whose path contains non-ASCII characters.
+const dist = fileURLToPath(new URL('../../internal/webui/dist/', import.meta.url))
 const compressible = new Set(['.js', '.css', '.html', '.svg', '.json', '.txt', '.map'])
 let total = 0, gz = 0, br = 0
 function walk(dir) {

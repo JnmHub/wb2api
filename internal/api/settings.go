@@ -186,6 +186,10 @@ func (s *Settings) snapshot() map[string]any {
 			"sanitize":          promptCfg.Sanitize,
 			"sanitize_by_realm": sanitizeByRealm,
 			"rules":             promptRules,
+			// Built-in bodies a rule can select by id. Serving them here keeps
+			// the panel a pure dropdown: no preset text is ever pasted into
+			// settings.json unless the operator edits it.
+			"presets": settings.ListPromptPresets(),
 		},
 		"credits_refresh_hours":   s.Store.CreditsRefreshHours(),
 		"proxy_slots":             slots,
