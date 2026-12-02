@@ -1058,10 +1058,12 @@ function UpstreamSection({ s }: { s: SettingsView }) {
                     placeholder="全部 API Key"
                     value={r.key || undefined}
                     onChange={(v?: string) => updateRule(i, { key: v || '' })}
-                    options={s.keys.map((k) => ({
-                      value: k.id,
-                      label: (k.name || k.id) + (k.enabled ? '' : '（已停用）'),
-                    }))}
+                    options={s.keys
+                      .filter((k) => !k.deleted || k.id === r.key)
+                      .map((k) => ({
+                        value: k.id,
+                        label: (k.name || k.id) + (k.deleted ? '（已删除）' : k.enabled ? '' : '（已停用）'),
+                      }))}
                   />
                 </Space>
               }
