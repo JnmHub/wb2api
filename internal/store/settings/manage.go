@@ -158,7 +158,7 @@ func (s *Store) CreateKey(in KeyInput) (APIKey, error) {
 		}
 		list := rawKeys(d)
 		for _, raw := range list {
-			if m, ok := raw.(map[string]any); ok && storedKeySecret(m) == strings.TrimSpace(*in.Key) && fmt.Sprint(m["deleted_at"]) == "" {
+			if m, ok := raw.(map[string]any); ok && storedKeySecret(m) == strings.TrimSpace(*in.Key) && strings.TrimSpace(truthyStr(m["deleted_at"])) == "" {
 				return errors.New("that key already exists")
 			}
 		}
@@ -192,7 +192,7 @@ func (s *Store) UpdateKey(id string, in KeyInput) error {
 		if m == nil {
 			return fmt.Errorf("unknown key %q", id)
 		}
-		if fmt.Sprint(m["deleted_at"]) != "" {
+		if strings.TrimSpace(truthyStr(m["deleted_at"])) != "" {
 			return errors.New("a deleted key cannot be changed")
 		}
 		if in.Key != nil && strings.TrimSpace(*in.Key) != "" {

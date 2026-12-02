@@ -124,4 +124,22 @@ func TestDebugModeCapturesOnlyDebugKey(t *testing.T) {
 	if !strings.Contains(att.ResponseBody, "hello debug") {
 		t.Fatalf("upstream response body missing streamed content, got: %s", att.ResponseBody)
 	}
+
+	// 3. Even when auth_disabled=true, a presented valid debug key (including
+	// lowercase "bearer ") must still be identified so debug logs & key-scoped
+	// prompt rules continue to apply.
+	if err := st.SetSwitch("auth_disabled", true); err != nil {
+		t.Fatalf("SetSwitch auth_disabled: %v", err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(reqBody))
+	req3.Header.Set("Authorization", "bearer "+dbgSecret)
+	req3.Header.Set("Content-Type", "application/json")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("auth_disabled debug key status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	if _, total := dbgStore.List(debuglog.Query{KeyID: dbgKey.ID}); total != 2 {
+		t.Fatalf("expected 2 debug entries after auth_disabled request with valid key, got %d", total)
+	}
 }

@@ -141,6 +141,11 @@ export function KeysSection({ s }: { s: SettingsView }) {
           还没有 Key：网关此刻不校验调用方，任何能访问端口的客户端都能使用你的账号。建议先建一个。
         </Typography.Paragraph>
       )}
+      {(toggle.isError || toggleDebug.isError || remove.isError) && (
+        <Typography.Paragraph type="danger" style={{ padding: '8px 16px 0', margin: 0 }}>
+          操作失败：{String(toggle.error ?? toggleDebug.error ?? remove.error)}
+        </Typography.Paragraph>
+      )}
       <Table<KeyView> rowKey="id" size="small" columns={columns} dataSource={live} pagination={false} />
       {gone.length > 0 && (
         <Collapse

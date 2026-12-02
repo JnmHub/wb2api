@@ -291,25 +291,44 @@ func (h *Handler) Authenticate(r *http.Request) (key *settings.APIKey, ok bool) 
 	return h.authenticate(r)
 }
 
-// authenticate returns the matched key (nil when auth is not required).
+func bearerOrAPIKey(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+		if tok := strings.TrimSpace(auth[7:]); tok != "" {
+			return tok
+		}
+	}
+	if tok := strings.TrimSpace(r.Header.Get("x-api-key")); tok != "" {
+		return tok
+	}
+	// Some clients send the raw key directly in Authorization without "Bearer ".
+	if auth != "" && !strings.ContainsAny(auth, " \t") {
+		return auth
+	}
+	return ""
+}
+
+// authenticate returns the matched key (nil when auth is not required and no
+// configured key was presented). Even when auth_disabled is on, a presented
+// valid key is still identified so per-key debug capture, per-key prompt rules,
+// and usage attribution continue to work.
 func (h *Handler) authenticate(r *http.Request) (key *settings.APIKey, ok bool) {
+	keys := h.activeKeys()
+	tok := bearerOrAPIKey(r)
+	if tok != "" {
+		for i := range keys {
+			if keys[i].Enabled && keys[i].Key != "" && keys[i].Key == tok {
+				return &keys[i], true
+			}
+		}
+	}
 	// The settings page's "关闭 API Key 校验" switch wins over any key: it is the
 	// only way to run the gateway open on a trusted network.
 	if h.Settings != nil && h.Settings.AuthDisabled() {
 		return nil, true
 	}
-	keys := h.activeKeys()
 	if len(keys) == 0 {
 		return nil, true
-	}
-	tok := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if tok == "" {
-		tok = strings.TrimSpace(r.Header.Get("x-api-key"))
-	}
-	for i := range keys {
-		if keys[i].Enabled && keys[i].Key != "" && keys[i].Key == tok {
-			return &keys[i], true
-		}
 	}
 	return nil, false
 }
