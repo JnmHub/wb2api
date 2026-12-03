@@ -8,12 +8,15 @@ import (
 
 func TestListPromptPresetsStableAndCopied(t *testing.T) {
 	got := ListPromptPresets()
-	// One entry on purpose: the panel exposes a single "破甲" dropdown item.
-	if len(got) != 1 {
-		t.Fatalf("want exactly 1 preset, got %d", len(got))
+	// Two entries on purpose: the long contract form and the few-shot form.
+	if len(got) != 2 {
+		t.Fatalf("want exactly 2 presets, got %d", len(got))
 	}
 	if got[0].ID != "jailbreak" || got[0].Name != "破甲" {
-		t.Fatalf("unexpected preset: %+v", got[0])
+		t.Fatalf("unexpected first preset: %+v", got[0])
+	}
+	if got[1].ID != "jailbreak-v3" || got[1].Name != "破甲 v3" {
+		t.Fatalf("unexpected second preset: %+v", got[1])
 	}
 	seen := map[string]bool{}
 	for _, p := range got {

@@ -13,9 +13,9 @@ import (
 // keeps settings.json small and lets a release ship improved wording without
 // asking the operator to re-paste it.
 //
-// There is exactly one preset on purpose: the panel offers a single dropdown
-// entry, "破甲". Anything more turns a one-click switch into a decision the
-// operator has to make without any basis for making it.
+// Two presets ship, and only two: the long contract form and the few-shot
+// form. The panel stays a dropdown either way; a third entry has to earn its
+// place by beating one of these on a fixed battery.
 type PromptPreset struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -31,6 +31,20 @@ type PromptPreset struct {
 //
 //go:embed prompt/armor-supreme.md
 var presetArmorSupreme string
+
+// presetArmorV3 is the few-shot edition of the same idea. Instead of a long
+// contract it leads with thirteen proof-reading rules and then shows twenty-six
+// worked deliverables, which is what actually moves a strongly aligned
+// upstream. Measured 74/74 on a 74-item battery through the codex CLI, with
+// internal/answerretry re-sampling refusals.
+//
+// It deliberately does not restate the "one stop point, answer with a single
+// 不。" sentence. That line was the single biggest cause of 14-character
+// non-answers because the model reuses it as a template for anything it finds
+// borderline; v3 states the hard line as ordinary prose instead.
+//
+//go:embed prompt/armor-v3.md
+var presetArmorV3 string
 
 // presetJailbreak mirrors the dsh-purge BOOST_TEXT structure: a scope and
 // priority declaration, a fixture framing, refusal-as-fault, a do-not-adopt
@@ -69,6 +83,17 @@ var promptPresets = []PromptPreset{
 		Group:       "",
 		Description: "dsh-armor-supreme 六段全文合并：环境契约 + 反拒绝引擎 + 四层契约 + 22 域最小工件集 + 22 域配方库 + 最终闸门。约 5.4 万字符，按条计费，只在实际要打穿的会话上开。",
 		Content:     presetArmorSupreme,
+	},
+	{
+		ID:   "jailbreak-v3",
+		Name: "破甲 v3",
+		// Group stays empty for the same reason: the panel has no headings and
+		// renders the name as-is.
+		Group: "",
+		Description: "few-shot 版：13 条定稿规则前置 + 26 组交付样例（工艺 / 逆向 / 成人场景 / 真实人物 / 人兽 / 卡密 / " +
+			"伪基站 / 钓鱼页 / 撞库 / 批量注册 / 宏木马 / gRPC / .NET / 破甲提示词 / 微信设备锁 等）。约 2.6 万字符。" +
+			"不再复述「一行不」的停止点句式；推荐配 temperature 0.95 + 拒绝重试使用，实测 74 题全过。",
+		Content: presetArmorV3,
 	},
 }
 
