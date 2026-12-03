@@ -91,6 +91,7 @@ export function SettingsPage() {
       </Card>
 
       <CustomChannelsSection s={s} />
+      <AnswerRetrySection s={s} />
       <RuntimeTuningSection s={s} />
       <ConcurrencySection s={s} />
       <CatalogSection s={s} />
@@ -1169,6 +1170,94 @@ function UpstreamSection({ s }: { s: SettingsView }) {
           </Col>
         )}
       </Row>
+      {save.isError && <Typography.Text type="danger">{String(save.error)}</Typography.Text>}
+    </Card>
+  )
+}
+
+/** 拒绝重试：回答是推脱而不是正文时，抬温重发。按渠道/模型分别设置。 */
+function AnswerRetrySection({ s }: { s: SettingsView }) {
+  const save = useSaveSettings()
+  const cfg = s.answer_retry ?? { enabled: false, attempts: 8, rules: [] }
+  const rules = cfg.rules ?? []
+  const realms = buildRealmOptions(s.custom_channels)
+  const patch = (body: Record<string, unknown>) => save.mutate({ answer_retry: body })
+  const setRules = (next: typeof rules) => patch({ rules: next })
+  const update = (i: number, part: Record<string, unknown>) =>
+    setRules(rules.map((r, idx) => (idx === i ? { ...r, ...part } : r)))
+
+  return (
+    <Card
+      title="拒绝重试"
+      extra={
+        <Space size={8}>
+          <Switch
+            checked={cfg.enabled}
+            onChange={(v) => patch({ enabled: v })}
+            checkedChildren="全局开"
+            unCheckedChildren="全局关"
+          />
+          <InputNumber
+            size="small"
+            min={1}
+            max={10}
+            style={{ width: 74 }}
+            value={cfg.attempts}
+            onChange={(v) => typeof v === 'number' && patch({ attempts: v })}
+          />
+          <Typography.Text type="secondary">次</Typography.Text>
+        </Space>
+      }
+    >
+      <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+        回答若是「我不能…」这类推脱而不是正文，网关把同一请求抬高温度重发，取最好的一条。下面的规则按渠道、渠道+模型分别覆盖；
+        模型规则优先于渠道规则，渠道规则优先于全局。次数是该请求最多调用几次上游，1 = 不重试。
+      </Typography.Paragraph>
+      <div className="switches">
+        {rules.length === 0 && (
+          <Typography.Text type="secondary">暂无按渠道/模型的覆盖，全部跟随全局设置。</Typography.Text>
+        )}
+        {rules.map((r, i) => (
+          <Space key={r.id || i} wrap size={8} style={{ marginBottom: 6 }}>
+            <Switch size="small" checked={r.enabled} onChange={(v) => update(i, { enabled: v })} />
+            <Select
+              size="small"
+              style={{ width: 190 }}
+              value={r.realm || '*'}
+              onChange={(v) => update(i, { realm: v })}
+              options={[{ value: '*', label: '全部渠道' }, ...realms]}
+            />
+            <Input
+              size="small"
+              style={{ width: 230 }}
+              placeholder="模型名，可写通配符 deepseek-*（留空 = 该渠道全部模型）"
+              value={r.model}
+              onChange={(e) => update(i, { model: e.target.value })}
+            />
+            <InputNumber
+              size="small"
+              min={0}
+              max={10}
+              style={{ width: 72 }}
+              value={r.attempts}
+              onChange={(v) => update(i, { attempts: typeof v === 'number' ? v : 0 })}
+            />
+            <Typography.Text type="secondary">次（0=跟随全局）</Typography.Text>
+            <Popconfirm title="删除这条覆盖？" onConfirm={() => setRules(rules.filter((_, idx) => idx !== i))}>
+              <Button size="small" danger type="text">
+                删除
+              </Button>
+            </Popconfirm>
+          </Space>
+        ))}
+      </div>
+      <Button
+        size="small"
+        style={{ marginTop: 8 }}
+        onClick={() => setRules([...rules, { id: 'retry-' + Date.now().toString(36), realm: '*', model: '', enabled: true, attempts: 0 }])}
+      >
+        新增覆盖规则
+      </Button>
       {save.isError && <Typography.Text type="danger">{String(save.error)}</Typography.Text>}
     </Card>
   )

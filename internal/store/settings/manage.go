@@ -499,14 +499,14 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 					return s.PromptConfig(), fmt.Errorf("prompt rule mode must be append or custom")
 				}
 				ruleDoc := map[string]any{
-					"id":      r.ID,
-					"name":    r.Name,
-					"realm":   r.Realm,
-					"model":   r.Model,
-					"mode":    r.Mode,
+					"id":    r.ID,
+					"name":  r.Name,
+					"realm": r.Realm,
+					"model": r.Model,
+					"mode":  r.Mode,
 					// key scoping must survive the write, otherwise the rule
 					// silently widens to every tenant on the next restart.
-					"key":     r.Key,
+					"key": r.Key,
 					// preset must survive the write: the body lives in the gateway,
 					// so a dropped id silently turns the rule into an empty one.
 					"preset":  r.Preset,

@@ -32,6 +32,7 @@ import (
 
 	"wb2api/internal/activity"
 	"wb2api/internal/agents"
+	"wb2api/internal/answerretry"
 	"wb2api/internal/api"
 	"wb2api/internal/atrest"
 	"wb2api/internal/catalog"
@@ -919,8 +920,19 @@ func main() {
 	}
 	requests, cancelRequests := context.WithCancel(context.Background())
 	drain := newRequestDrain()
+	// answer_retry: an answer that is an apology instead of a deliverable is
+	// re-asked at a higher temperature. Scope is per channel and per model (the
+	// panel edits it); the channel comes from the presented API key and the
+	// model from the request body. Off unless configured.
+	routed := answerretry.Wrap(openai.PinnedRoutes(p, mux), answerretry.Options{
+		Resolve: func(realm, model string) (bool, int) {
+			return st.AnswerRetryConfig().Resolve(realm, model)
+		},
+		RealmOfKey:      st.RealmOfAPIKey,
+		BaseTemperature: 0.95,
+	})
 	srv := &http.Server{
-		Addr: addr, Handler: drain.wrap(openai.PinnedRoutes(p, mux)),
+		Addr: addr, Handler: drain.wrap(routed),
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,

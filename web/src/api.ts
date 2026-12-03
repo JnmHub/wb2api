@@ -539,6 +539,23 @@ export interface PromptPreset {
   content: string
 }
 
+/** One scoped override for refusal retry. Empty realm/model means "any". */
+export interface AnswerRetryRule {
+  id: string
+  realm: string
+  model: string
+  enabled: boolean
+  /** 0 = inherit the global attempt count. */
+  attempts: number
+}
+
+/** Refusal retry: an apology answer is re-asked instead of being returned. */
+export interface AnswerRetryConfig {
+  enabled: boolean
+  attempts: number
+  rules: AnswerRetryRule[]
+}
+
 export interface ChannelInflightView {
   overrides: Record<string, number>
   effective: Record<string, number>
@@ -592,6 +609,8 @@ export interface SettingsView {
     /** Built-in bodies the panel offers as a dropdown; the gateway owns the text. */
     presets?: PromptPreset[]
   }
+  /** Refusal retry defaults and per channel/model overrides. */
+  answer_retry?: AnswerRetryConfig
   credits_refresh_hours: number
   window_probe: boolean
   quota_scan_models: string[]

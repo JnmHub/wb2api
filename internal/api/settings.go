@@ -206,6 +206,10 @@ func (s *Settings) snapshot() map[string]any {
 		"model_aliases":           s.Store.ModelAliases(),
 		"models_only_available":   s.Store.ModelsOnlyAvailable(),
 		"model_fallbacks":         s.Store.ModelFallbacks(),
+		// answer_retry: re-ask a request whose answer came back as a short
+		// apology instead of a deliverable (internal/answerretry). Scoped by
+		// channel and model like the prompt rules.
+		"answer_retry": s.Store.AnswerRetryConfig(),
 	}
 	// The pool is the live authority for the mistral budget fallback: report
 	// what it will actually do, not only what the file says.
@@ -644,6 +648,8 @@ type settingsPatch struct {
 	ModelsOnlyAvailable  *bool                  `json:"models_only_available"`
 	ModelFallbacks       *map[string][]string   `json:"model_fallbacks"`
 	ChannelInflight      map[string]*int        `json:"channel_inflight"`
+	// AnswerRetry carries the refusal-retry defaults and scoped overrides.
+	AnswerRetry map[string]any `json:"answer_retry"`
 }
 
 type limitChange struct {
@@ -803,6 +809,12 @@ func (s *Settings) patch(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.ModelFallbacks != nil {
 		if err := s.Store.SetModelFallbacks(*p.ModelFallbacks); err != nil {
+			fail(err)
+			return
+		}
+	}
+	if p.AnswerRetry != nil {
+		if _, _, err := s.Store.SetAnswerRetryConfig(p.AnswerRetry); err != nil {
 			fail(err)
 			return
 		}
