@@ -522,6 +522,12 @@ func (s *Store) SetPrompt(patch map[string]any) (PromptConfig, error) {
 				if r.ToolsMode != "" {
 					ruleDoc["tools_mode"] = r.ToolsMode
 				}
+				if r.RefusalRetry {
+					ruleDoc["refusal_retry"] = true
+				}
+				if r.RefusalRetryAttempts > 0 {
+					ruleDoc["refusal_retry_attempts"] = r.RefusalRetryAttempts
+				}
 				out = append(out, ruleDoc)
 			}
 			clean[k] = out

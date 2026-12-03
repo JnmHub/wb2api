@@ -241,6 +241,20 @@ type PromptRule struct {
 	// "keep" (default), "compact" (shorten bloated Agent descriptions), or
 	// "strip" (drop tools/tool_choice completely).
 	ToolsMode string `json:"tools_mode,omitempty"`
+	// RefusalRetry enables automatic refusal re-sampling on this rule, scoped
+	// together with this rule's Key + Realm + Model. Works for both append and
+	// custom modes.
+	RefusalRetry         bool `json:"refusal_retry,omitempty"`
+	RefusalRetryAttempts int  `json:"refusal_retry_attempts,omitempty"`
+}
+
+// EffectiveRefusalRetryAttempts returns the clamped attempt count for this
+// rule (1..10, defaulting to DefaultAnswerRetryAttempts when 0).
+func (r PromptRule) EffectiveRefusalRetryAttempts() int {
+	if r.RefusalRetryAttempts <= 0 {
+		return DefaultAnswerRetryAttempts
+	}
+	return clampAttempts(r.RefusalRetryAttempts)
 }
 
 // EffectiveStripAgentUser reports whether custom mode should clean
@@ -399,6 +413,11 @@ func normalizePromptRule(r PromptRule, idx int) PromptRule {
 		r.ToolsMode = strings.ToLower(strings.TrimSpace(r.ToolsMode))
 	default:
 		r.ToolsMode = ""
+	}
+	if r.RefusalRetryAttempts > 0 {
+		r.RefusalRetryAttempts = clampAttempts(r.RefusalRetryAttempts)
+	} else {
+		r.RefusalRetryAttempts = 0
 	}
 	return r
 }
@@ -580,6 +599,82 @@ func (c PromptConfig) ResolveForKey(realmName, model, keyID string, fallbackFile
 func (c PromptConfig) ResolvePromptFor(realmName, model string, fallbackFile func(PromptConfig) string) (string, string) {
 	res := c.ResolveForKey(realmName, model, "", fallbackFile)
 	return res.Mode, res.Text
+}
+
+// HasAnyRefusalRetry reports whether at least one enabled prompt rule has
+// refusal retry turned on.
+func (c PromptConfig) HasAnyRefusalRetry() bool {
+	for _, r := range c.Rules {
+		if r.Enabled && r.RefusalRetry {
+			return true
+		}
+	}
+	return false
+}
+
+// MayMatchRefusalRetry reports whether any enabled prompt rule with refusal
+// retry could match (realmName, keyID) for some model. Used as a fast
+// pre-check before buffering a request body.
+func (c PromptConfig) MayMatchRefusalRetry(realmName, keyID string) bool {
+	rn := strings.ToLower(strings.TrimSpace(realmName))
+	key := strings.TrimSpace(keyID)
+	for _, r := range c.Rules {
+		if !r.Enabled || !r.RefusalRetry {
+			continue
+		}
+		ruleKey := strings.TrimSpace(r.Key)
+		if ruleKey != "" && (key == "" || ruleKey != key) {
+			continue
+		}
+		isGlobal := r.Realm == "" || r.Realm == "*"
+		if !isGlobal && r.Realm != rn {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// ResolveRefusalRetry checks whether any matching enabled prompt rule enables
+// refusal retry for (realmName, model, keyID), ranking specificity identically
+// to ResolveForKey (Key > Channel > Model; later rules break ties).
+func (c PromptConfig) ResolveRefusalRetry(realmName, model, keyID string) (enabled bool, attempts int) {
+	rn := strings.ToLower(strings.TrimSpace(realmName))
+	key := strings.TrimSpace(keyID)
+	bestRank := -1
+	for _, r := range c.Rules {
+		if !r.Enabled || !r.RefusalRetry {
+			continue
+		}
+		ruleKey := strings.TrimSpace(r.Key)
+		if ruleKey != "" && (key == "" || ruleKey != key) {
+			continue
+		}
+		isGlobal := r.Realm == "" || r.Realm == "*"
+		if !isGlobal && r.Realm != rn {
+			continue
+		}
+		hasModel := strings.TrimSpace(r.Model) != "" && strings.TrimSpace(r.Model) != "*"
+		if hasModel && !matchPromptModel(r.Model, model) {
+			continue
+		}
+		rank := 0
+		if ruleKey != "" {
+			rank += 4
+		}
+		if !isGlobal {
+			rank += 2
+		}
+		if hasModel {
+			rank++
+		}
+		if rank >= bestRank {
+			bestRank = rank
+			enabled = true
+			attempts = r.EffectiveRefusalRetryAttempts()
+		}
+	}
+	return enabled, attempts
 }
 
 type deviceTokenCache struct {

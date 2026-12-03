@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Col, Divider, InputNumber, Popconfirm, Row, Space, Switch, Tag, Typography } from 'antd'
 import type { RuntimeConfig, SettingsView } from '../api'
-import { useSaveSettings } from './SettingsPage'
+import { useSaveSettings } from './hooks'
 
 const FALLBACK_RUNTIME: RuntimeConfig = {
   sched_top_k: 1,

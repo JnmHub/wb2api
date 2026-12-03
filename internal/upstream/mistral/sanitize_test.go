@@ -464,3 +464,107 @@ func TestSanitizeFlatResponsesToolsAndDropsWebSearch(t *testing.T) {
 		t.Fatal("strict must not leak into mistral function tool")
 	}
 }
+
+func TestSanitizeMistral422CompatFixes(t *testing.T) {
+	// 1. Temperature > 1.5 clamped to 1.5; < 0 clamped to 0.
+	pHigh, err := jsonx.UnmarshalObj([]byte(`{"model":"deepseek-v4-1-flash-1017","temperature":2.0,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outHigh := pHigh.Clone()
+	sanitizeRequest(outHigh)
+	if got := outHigh.Get("temperature"); got != 1.5 {
+		t.Fatalf("temperature > 1.5 = %#v, want 1.5", got)
+	}
+
+	pLow, _ := jsonx.UnmarshalObj([]byte(`{"model":"deepseek-v4-1-flash-1017","temperature":-0.3,"messages":[{"role":"user","content":"hi"}]}`))
+	outLow := pLow.Clone()
+	sanitizeRequest(outLow)
+	if got := outLow.Get("temperature"); got != 0.0 {
+		t.Fatalf("temperature < 0 = %#v, want 0.0", got)
+	}
+
+	// 2. messages[] content normalization: null, missing, object, number, bool.
+	pMsgs, err := jsonx.UnmarshalObj([]byte(`{
+		"model": "deepseek-v4-1-flash-1017",
+		"messages": [
+			{"role": "tool", "tool_call_id": "c1", "content": null},
+			{"role": "tool", "tool_call_id": "c2"},
+			{"role": "tool", "tool_call_id": "c3", "content": {"ok": true, "n": 42}},
+			{"role": "tool", "tool_call_id": "c4", "content": 123},
+			{"role": "tool", "tool_call_id": "c5", "content": false},
+			{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outMsgs := pMsgs.Clone()
+	sanitizeRequest(outMsgs)
+	msgs, _ := outMsgs.Arr("messages")
+	wantContents := []string{"", "", `{"ok":true,"n":42}`, "123", "false", ""}
+	for i, want := range wantContents {
+		m := msgs[i].(*jsonx.Obj)
+		got, ok := m.Str("content")
+		if !ok || got != want {
+			t.Fatalf("messages[%d].content = %#v (ok=%v), want %q", i, m.Get("content"), ok, want)
+		}
+	}
+
+	// 3. response_format.json_schema whitelist: keep name/description/schema/strict, strip stray "type" & extras.
+	pRF, err := jsonx.UnmarshalObj([]byte(`{
+		"model": "deepseek-v4-1-flash-1017",
+		"messages": [{"role": "user", "content": "hi"}],
+		"response_format": {
+			"type": "json_schema",
+			"x_extra": 1,
+			"json_schema": {
+				"type": "object",
+				"name": "answer",
+				"description": "structured output",
+				"schema": {"type": "object", "properties": {"a": {"type": "string"}}},
+				"strict": true,
+				"additional_bogus": "drop"
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outRF := pRF.Clone()
+	sanitizeRequest(outRF)
+	rf, _ := outRF.Obj("response_format")
+	if rf.Has("x_extra") {
+		t.Fatal("response_format.x_extra must be stripped")
+	}
+	js, _ := rf.Obj("json_schema")
+	if js.Has("type") || js.Has("additional_bogus") {
+		t.Fatalf("response_format.json_schema leaked disallowed keys: %v", js.Keys())
+	}
+	for _, k := range []string{"name", "description", "schema", "strict"} {
+		if !js.Has(k) {
+			t.Fatalf("response_format.json_schema lost allowed key %q", k)
+		}
+	}
+
+	// 4. Non-function tools filtered and orphan tool_choice deleted when no tools survive.
+	pTools, err := jsonx.UnmarshalObj([]byte(`{
+		"model": "deepseek-v4-1-flash-1017",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [
+			{"type": "code_interpreter"},
+			{"type": "web_search", "external_web_access": true},
+			{"type": "custom_weird", "function": {"name": "bad"}}
+		],
+		"tool_choice": "auto",
+		"parallel_tool_calls": true
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outTools := pTools.Clone()
+	sanitizeRequest(outTools)
+	if outTools.Has("tools") || outTools.Has("tool_choice") || outTools.Has("parallel_tool_calls") {
+		t.Fatalf("all non-function tools dropped -> tools/tool_choice/parallel_tool_calls must be removed")
+	}
+}

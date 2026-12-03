@@ -144,20 +144,30 @@ describe('SettingsPage', () => {
   }
 
   it('renders every settings section from the snapshot', async () => {
+    window.sessionStorage.clear()
     route({ '/api/v2/settings': () => json(settings) })
     renderPage(<SettingsPage />)
-    expect(await screen.findByText('API Key')).toBeInTheDocument()
-    expect(screen.getByText('模型清单')).toBeInTheDocument()
-    expect(screen.getByText('限额与调度偏好')).toBeInTheDocument()
-    expect(screen.getByText('关闭 API Key 校验')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('socks5://127.0.0.1:1080')).toBeInTheDocument()
+    expect(await screen.findByText('关闭 API Key 校验')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: /API Key/ }))
+    expect(await screen.findByText('ci')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: '模型与路由' }))
+    expect(await screen.findByText('模型清单')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: '性能与限额' }))
+    expect(await screen.findByText('限额与调度偏好')).toBeInTheDocument()
     expect(screen.getByDisplayValue('7')).toBeInTheDocument() // intl override of expiring_window_days
+
+    fireEvent.click(screen.getByRole('tab', { name: '自动化与系统' }))
+    expect(await screen.findByDisplayValue('socks5://127.0.0.1:1080')).toBeInTheDocument()
   })
 
   it.each([
     ['CodeArts 历史裁剪阈值', 'codearts_history_limit_mib', '小浣熊历史裁剪阈值', 'raccoon_history_limit_mib'],
     ['小浣熊历史裁剪阈值', 'raccoon_history_limit_mib', 'CodeArts 历史裁剪阈值', 'codearts_history_limit_mib'],
   ])('saves the fractional value for %s independently', async (label, key, otherLabel, otherKey) => {
+    window.sessionStorage.clear()
     const upstream = { ...settings.upstream, [otherKey]: 2 }
     const fetchSettings = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method !== 'PATCH') return json({ ...settings, upstream })
@@ -166,6 +176,7 @@ describe('SettingsPage', () => {
     })
     globalThis.fetch = fetchSettings
     renderPage(<SettingsPage />)
+    fireEvent.click(await screen.findByRole('tab', { name: '性能与限额' }))
 
     const limit = await screen.findByRole('spinbutton', { name: label })
     const otherLimit = screen.getByRole('spinbutton', { name: otherLabel })

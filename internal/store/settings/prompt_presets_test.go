@@ -225,3 +225,50 @@ func TestPromptRuleGranularCleanupRoundTrip(t *testing.T) {
 		t.Fatalf("default resolution mismatch: %+v", def)
 	}
 }
+
+func TestPromptRuleRefusalRetryRoundTripAndScoping(t *testing.T) {
+	store := Open(t.TempDir())
+	if store.HasAnyRefusalRetry() {
+		t.Fatal("fresh store must report HasAnyRefusalRetry=false")
+	}
+	_, err := store.SetPrompt(map[string]any{
+		"rules": []any{
+			map[string]any{
+				"id":                     "r-pojia",
+				"realm":                  "mistral",
+				"model":                  "deepseek-*",
+				"key":                    "key-pojia",
+				"mode":                   "custom",
+				"preset":                 "jailbreak-v3",
+				"content":                "",
+				"enabled":                true,
+				"refusal_retry":          true,
+				"refusal_retry_attempts": 6,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetPrompt: %v", err)
+	}
+	reloaded := Open(filepath.Dir(store.Path()))
+	if !reloaded.HasAnyRefusalRetry() {
+		t.Fatal("reloaded store must report HasAnyRefusalRetry=true")
+	}
+	// Fast pre-check before reading body:
+	if reloaded.MayMatchRefusalRetry("mistral", "key-other") {
+		t.Fatal("key-other must NOT match key-pojia rule")
+	}
+	if !reloaded.MayMatchRefusalRetry("mistral", "key-pojia") {
+		t.Fatal("key-pojia on mistral must match")
+	}
+	// Full resolution with model glob:
+	if on, n := reloaded.ResolveRefusalRetry("mistral", "deepseek-v4-1-flash", "key-pojia"); !on || n != 6 {
+		t.Fatalf("matching rule = (%v, %d), want (true, 6)", on, n)
+	}
+	if on, _ := reloaded.ResolveRefusalRetry("mistral", "mistral-large", "key-pojia"); on {
+		t.Fatal("non-matching model must not enable refusal retry")
+	}
+	if on, _ := reloaded.ResolveRefusalRetry("mistral", "deepseek-v4-1-flash", "key-other"); on {
+		t.Fatal("non-matching key must not enable refusal retry")
+	}
+}

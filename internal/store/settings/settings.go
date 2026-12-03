@@ -38,16 +38,21 @@ const (
 type Doc map[string]any
 
 type snapshot struct {
-	rev             uint64
-	modTime         time.Time
-	size            int64
-	exists          bool
-	doc             Doc
-	customChannels  []CustomChannel
-	customByID      map[string]CustomChannel
-	channelInflight map[string]int
-	promptCfg       PromptConfig
-	runtimeOv       RuntimeOverrides
+	rev                uint64
+	modTime            time.Time
+	size               int64
+	exists             bool
+	doc                Doc
+	customChannels     []CustomChannel
+	customByID         map[string]CustomChannel
+	channelInflight    map[string]int
+	promptCfg          PromptConfig
+	answerRetryCfg     AnswerRetryConfig
+	hasAnyRefusalRetry bool
+	activeKeys         []APIKey
+	keysBySecret       map[string]APIKey
+	modelAliases       map[string]string
+	runtimeOv          RuntimeOverrides
 }
 
 func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Doc) *snapshot {
@@ -59,17 +64,32 @@ func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Do
 	for _, c := range chs {
 		byID[c.ID] = c
 	}
+	promptCfg := parsePromptConfig(doc)
+	retryCfg := parseAnswerRetryConfig(doc)
+	activeKeys := parseAPIKeys(doc, byID, false)
+	keysBySecret := make(map[string]APIKey, len(activeKeys))
+	for _, k := range activeKeys {
+		if k.Key != "" {
+			keysBySecret[k.Key] = k
+		}
+	}
+	hasRetry := promptCfg.HasAnyRefusalRetry() || retryCfg.HasAnyEnabled()
 	return &snapshot{
-		rev:             s.revSeq.Add(1),
-		modTime:         modTime,
-		size:            size,
-		exists:          exists,
-		doc:             doc,
-		customChannels:  chs,
-		customByID:      byID,
-		channelInflight: parseChannelInflight(doc),
-		promptCfg:       parsePromptConfig(doc),
-		runtimeOv:       parseRuntimeOverrides(doc),
+		rev:                s.revSeq.Add(1),
+		modTime:            modTime,
+		size:               size,
+		exists:             exists,
+		doc:                doc,
+		customChannels:     chs,
+		customByID:         byID,
+		channelInflight:    parseChannelInflight(doc),
+		promptCfg:          promptCfg,
+		answerRetryCfg:     retryCfg,
+		hasAnyRefusalRetry: hasRetry,
+		activeKeys:         activeKeys,
+		keysBySecret:       keysBySecret,
+		modelAliases:       parseModelAliases(doc),
+		runtimeOv:          parseRuntimeOverrides(doc),
 	}
 }
 

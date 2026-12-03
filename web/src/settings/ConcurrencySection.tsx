@@ -3,7 +3,7 @@ import { Button, Card, InputNumber, Space, Table, Tag, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import type { SettingsView } from '../api'
 import { buildRealmOptions } from '../format'
-import { useSaveSettings } from './SettingsPage'
+import { useSaveSettings } from './hooks'
 
 interface Row {
   key: string

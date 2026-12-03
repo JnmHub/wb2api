@@ -86,9 +86,12 @@ const baseSettings = {
 }
 
 describe('New SettingsPage features', () => {
-  it('renders custom channels, concurrency table, per-channel sanitize, inline prompt rules, and proxy assign controls', async () => {
+  it('lazy-loads tabs on demand and renders custom channels, concurrency table, per-channel sanitize, inline prompt rules with refusal retry, and proxy assign controls', async () => {
+    window.sessionStorage.clear()
+    const fetchedUrls: string[] = []
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
+      fetchedUrls.push(url)
       if (url.includes('/api/v2/settings')) return json(baseSettings)
       if (url.includes('/api/v2/agents')) return json({ clients: [], loopback: true, base_url: 'http://127.0.0.1:8080' })
       if (url.includes('/api/v2/updates')) return json({ current_version: 'dev', enabled: false })
@@ -96,15 +99,28 @@ describe('New SettingsPage features', () => {
     }) as unknown as typeof fetch
 
     renderPage(<SettingsPage />)
+    // Default tab: 出口与开关 — loads custom channels immediately, does NOT eagerly fetch /updates or /agents.
     expect(await screen.findByText('自定义渠道（OpenAI 兼容 URL + Key）')).toBeInTheDocument()
     expect(screen.getByText('Zako Relay')).toBeInTheDocument()
     expect(screen.getByText('Sub2API')).toBeInTheDocument()
-    expect(screen.getByText('单账号并发限制')).toBeInTheDocument()
-    expect(screen.getAllByText('100').length).toBeGreaterThanOrEqual(2)
+    expect(fetchedUrls.some((u) => u.includes('/api/v2/updates'))).toBe(false)
+    expect(fetchedUrls.some((u) => u.includes('/api/v2/agents'))).toBe(false)
+
+    // Switch to 提示词与规则 tab: prompt rules (with inline refusal retry) & per-channel sanitize.
+    fireEvent.click(screen.getByRole('tab', { name: /提示词与规则/ }))
+    expect(await screen.findByText('系统提示词规则（支持多条、直接在线编写）')).toBeInTheDocument()
     expect(screen.getByText('系统提示词净化（按渠道独立配置）')).toBeInTheDocument()
-    expect(screen.getByText('系统提示词规则（支持多条、直接在线编写）')).toBeInTheDocument()
     expect(screen.getByDisplayValue('Always be concise.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /分配代理/ })).toBeDisabled()
+    expect(screen.getByRole('checkbox', { name: '拒绝重试' })).toBeInTheDocument()
+
+    // Switch to 性能与限额 tab: concurrency table.
+    fireEvent.click(screen.getByRole('tab', { name: '性能与限额' }))
+    expect(await screen.findByText('单账号并发限制')).toBeInTheDocument()
+    expect(screen.getAllByText('100').length).toBeGreaterThanOrEqual(2)
+
+    // Switch to 自动化与系统 tab: proxy assign controls + lazy /updates & /agents.
+    fireEvent.click(screen.getByRole('tab', { name: '自动化与系统' }))
+    expect(await screen.findByRole('button', { name: /分配代理/ })).toBeDisabled()
     expect(screen.getByRole('button', { name: /按渠道取消代理/ })).toBeEnabled()
 
     // Select one proxy slot and verify assign button activates.
@@ -258,7 +274,9 @@ describe('Mistral dual progress bars and one-click update UI', () => {
       return json({}, 404)
     }) as unknown as typeof fetch
 
+    window.sessionStorage.clear()
     renderPage(<SettingsPage />)
+    fireEvent.click(await screen.findByRole('tab', { name: '自动化与系统' }))
     expect(await screen.findByText('Docker 容器')).toBeInTheDocument()
     const updateBtn = await screen.findByRole('button', { name: /一键更新 v2\.14\.0/ })
     fireEvent.click(updateBtn)

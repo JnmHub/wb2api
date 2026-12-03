@@ -186,10 +186,11 @@ func (s *Settings) snapshot() map[string]any {
 			"sanitize":          promptCfg.Sanitize,
 			"sanitize_by_realm": sanitizeByRealm,
 			"rules":             promptRules,
-			// Built-in bodies a rule can select by id. Serving them here keeps
-			// the panel a pure dropdown: no preset text is ever pasted into
-			// settings.json unless the operator edits it.
-			"presets": settings.ListPromptPresets(),
+			// Lightweight preset metadata (id/name/group/description) only so
+			// GET/PATCH /api/v2/settings stays ~3 KB instead of re-sending
+			// ~155 KB of built-in markdown bodies on every load/save. Full
+			// bodies are lazy-loaded via GET /api/v2/settings/prompt-presets.
+			"presets": promptPresetSummaries(),
 		},
 		"credits_refresh_hours":   s.Store.CreditsRefreshHours(),
 		"proxy_slots":             slots,
@@ -953,11 +954,27 @@ func (s *Settings) refreshCatalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, res)
 }
 
+func promptPresetSummaries() []settings.PromptPreset {
+	full := settings.ListPromptPresets()
+	out := make([]settings.PromptPreset, len(full))
+	for i, p := range full {
+		p.Content = ""
+		out[i] = p
+	}
+	return out
+}
+
+func (s *Settings) promptPresets(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	writeJSON(w, http.StatusOK, map[string]any{"presets": settings.ListPromptPresets()})
+}
+
 // Register adds the routes; wrap applies panel authentication.
 func (s *Settings) Register(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
 	h := func(f http.HandlerFunc) http.Handler { return wrap(f) }
 	mux.Handle("GET /api/v2/settings", h(s.get))
 	mux.Handle("PATCH /api/v2/settings", h(s.patch))
+	mux.Handle("GET /api/v2/settings/prompt-presets", h(s.promptPresets))
 	mux.Handle("POST /api/v2/keys", h(s.createKey))
 	mux.Handle("PATCH /api/v2/keys/{id}", h(s.updateKey))
 	mux.Handle("DELETE /api/v2/keys/{id}", h(s.deleteKey))

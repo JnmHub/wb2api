@@ -528,6 +528,9 @@ export interface PromptRule {
   strip_agent_user?: boolean
   keep_project_docs?: boolean
   tools_mode?: 'keep' | 'compact' | 'strip'
+  /** Per-rule refusal retry (scoped together with this rule's Key + Channel + Model). */
+  refusal_retry?: boolean
+  refusal_retry_attempts?: number
 }
 
 /** One built-in system-prompt body the panel offers as a dropdown entry. */

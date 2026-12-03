@@ -1,6 +1,8 @@
 package mistral
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 
 	"wb2api/internal/jsonx"
@@ -112,7 +114,19 @@ var (
 		"description": true,
 		"parameters":  true,
 	}
+	allowedResponseFormatKeys = map[string]bool{
+		"type":        true,
+		"json_schema": true,
+	}
+	allowedJSONSchemaKeys = map[string]bool{
+		"name":        true,
+		"description": true,
+		"schema":      true,
+		"strict":      true,
+	}
 )
+
+const mistralMaxTemperature = 1.5
 
 // sanitizeRequest applies strict Mistral whitelists to top-level keys,
 // messages[] (per role), content blocks, tool_calls[], and tools[] on a copy
@@ -138,6 +152,12 @@ func sanitizeRequest(out *jsonx.Obj) {
 			out.Delete("service_tier")
 		}
 	}
+	if out.Has("temperature") {
+		sanitizeTemperature(out)
+	}
+	if out.Has("response_format") {
+		sanitizeResponseFormat(out)
+	}
 	if messages, ok := out.Arr("messages"); ok {
 		if cleaned, changed := sanitizeMessages(messages); changed {
 			out.Set("messages", cleaned)
@@ -147,10 +167,109 @@ func sanitizeRequest(out *jsonx.Obj) {
 		if cleaned, changed := sanitizeTools(tools); changed {
 			if len(cleaned) == 0 {
 				out.Delete("tools")
+				out.Delete("tool_choice")
+				out.Delete("parallel_tool_calls")
 			} else {
 				out.Set("tools", cleaned)
 			}
 		}
+	}
+}
+
+// sanitizeTemperature clamps temperature to Mistral's [0, 1.5] range so
+// OpenAI clients sending temperature=1.8 or 2.0 do not trigger HTTP 422.
+func sanitizeTemperature(out *jsonx.Obj) {
+	raw, ok := out.Lookup("temperature")
+	if !ok {
+		return
+	}
+	if raw == nil {
+		out.Delete("temperature")
+		return
+	}
+	v, ok := toFloat64(raw)
+	if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+		out.Delete("temperature")
+		return
+	}
+	if v > mistralMaxTemperature {
+		out.Set("temperature", mistralMaxTemperature)
+	} else if v < 0 {
+		out.Set("temperature", 0.0)
+	}
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+// sanitizeResponseFormat whitelists response_format keys and strips disallowed
+// extra fields (such as a stray "type") from response_format.json_schema so
+// Mistral does not reject it with extra_forbidden 422.
+func sanitizeResponseFormat(out *jsonx.Obj) {
+	rf, ok := out.Lookup("response_format")
+	if !ok || rf == nil {
+		return
+	}
+	cleaned, changed := filterObjectKeys(rf, allowedResponseFormatKeys)
+	if js, ok := objLookup(cleaned, "json_schema"); ok && js != nil {
+		if cleanedJS, jsChanged := filterObjectKeys(js, allowedJSONSchemaKeys); jsChanged {
+			cleaned = setObjFieldCopy(cleaned, "json_schema", cleanedJS)
+			changed = true
+		}
+	}
+	if changed {
+		out.Set("response_format", cleaned)
+	}
+}
+
+// normalizeMessageContent ensures message.content satisfies Mistral's schema:
+//   - nil/missing content on tool/user/system (or explicit null on any role)
+//     becomes "".
+//   - string passes through untouched; []any runs sanitizeContentParts.
+//   - any other JSON type (object/number/bool) is JSON-marshaled to string.
+func normalizeMessageContent(val any, hasContent bool, role string, hasToolCalls bool) (any, bool) {
+	r := strings.ToLower(strings.TrimSpace(role))
+	if !hasContent || val == nil {
+		if hasContent && val == nil {
+			return "", true
+		}
+		if r == "tool" || r == "user" || r == "system" || (r == "assistant" && !hasToolCalls) {
+			return "", true
+		}
+		return val, false
+	}
+	switch c := val.(type) {
+	case string:
+		return c, false
+	case []any:
+		return sanitizeContentParts(c)
+	default:
+		if b, err := jsonx.Marshal(c); err == nil {
+			return string(b), true
+		}
+		if b, err := json.Marshal(c); err == nil {
+			return string(b), true
+		}
+		return "", true
 	}
 }
 
@@ -221,10 +340,10 @@ func sanitizeMessage(raw any) (any, bool) {
 				ensure().Delete(k)
 			}
 		}
-		if parts, ok := m.Arr("content"); ok {
-			if cleaned, changed := sanitizeContentParts(parts); changed {
-				ensure().Set("content", cleaned)
-			}
+		contentVal, hasContent := m.Lookup("content")
+		_, hasCalls := m.Lookup("tool_calls")
+		if cleanedContent, changed := normalizeMessageContent(contentVal, hasContent, normRole, hasCalls); changed {
+			ensure().Set("content", cleanedContent)
 		}
 		if allowed["tool_calls"] {
 			if calls, ok := m.Arr("tool_calls"); ok {
@@ -266,10 +385,10 @@ func sanitizeMessage(raw any) (any, bool) {
 				delete(ensure(), k)
 			}
 		}
-		if parts, ok := m["content"].([]any); ok {
-			if cleaned, changed := sanitizeContentParts(parts); changed {
-				ensure()["content"] = cleaned
-			}
+		contentVal, hasContent := m["content"]
+		_, hasCalls := m["tool_calls"]
+		if cleanedContent, changed := normalizeMessageContent(contentVal, hasContent, normRole, hasCalls); changed {
+			ensure()["content"] = cleanedContent
 		}
 		if allowed["tool_calls"] {
 			if calls, ok := m["tool_calls"].([]any); ok {
@@ -467,13 +586,25 @@ func sanitizeTool(raw any) (any, bool, bool) {
 	// Responses API clients (such as Codex CLI) pass flat function tools
 	// {type:"function", name, description, parameters} rather than Chat's
 	// nested {type:"function", function:{...}}, and may also pass built-in
-	// Responses-only tools like {type:"web_search"} which Mistral Chat
-	// Completions rejects with HTTP 422.
+	// non-function tools like {type:"web_search"}, {type:"code_interpreter"},
+	// or {type:"file_search"} which Mistral rejects with literal_error 422.
 	wrapped, wasFlat := wrapFlatFunctionTool(raw)
 	if _, hasFn := objLookup(wrapped, "function"); !hasFn {
 		return nil, true, false
 	}
+	// Reject non-"function" tool types (avoid literal_error 422); normalize
+	// missing/mixed-case type to "function".
+	if tRaw, hasType := objLookup(wrapped, "type"); hasType {
+		tStr, isStr := tRaw.(string)
+		if !isStr || (tStr != "" && !strings.EqualFold(tStr, "function")) {
+			return nil, true, false
+		}
+	}
 	cleaned, changed := filterObjectKeys(wrapped, allowedToolDefKeys)
+	if tRaw, _ := objLookup(cleaned, "type"); tRaw != "function" {
+		cleaned = setObjFieldCopy(cleaned, "type", "function")
+		changed = true
+	}
 	if fn, ok := objLookup(cleaned, "function"); ok {
 		if cleanedFn, fnChanged := filterObjectKeys(fn, allowedToolDefFunctionKeys); fnChanged {
 			cleaned = setObjFieldCopy(cleaned, "function", cleanedFn)

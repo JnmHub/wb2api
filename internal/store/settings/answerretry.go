@@ -34,10 +34,17 @@ type AnswerRetryConfig struct {
 // It is the total number of upstream calls, not the number of retries.
 const DefaultAnswerRetryAttempts = 8
 
-// AnswerRetryConfig reads the stored configuration with defaults applied.
+// AnswerRetryConfig reads the cached configuration with defaults applied (O(1) lock-free).
 func (s *Store) AnswerRetryConfig() AnswerRetryConfig {
+	if s == nil {
+		return AnswerRetryConfig{Attempts: DefaultAnswerRetryAttempts}
+	}
+	return s.refresh().answerRetryCfg
+}
+
+func parseAnswerRetryConfig(d Doc) AnswerRetryConfig {
 	cfg := AnswerRetryConfig{Attempts: DefaultAnswerRetryAttempts}
-	raw, ok := s.View()["answer_retry_config"].(map[string]any)
+	raw, ok := d["answer_retry_config"].(map[string]any)
 	if !ok {
 		return cfg
 	}
@@ -69,6 +76,86 @@ func (s *Store) AnswerRetryConfig() AnswerRetryConfig {
 		}
 	}
 	return cfg
+}
+
+// HasAnyEnabled reports whether legacy answer_retry_config can match any request.
+func (c AnswerRetryConfig) HasAnyEnabled() bool {
+	if c.Enabled {
+		return true
+	}
+	for _, r := range c.Rules {
+		if r.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// MayMatchRealm reports whether legacy answer_retry_config could match a request
+// on realm for at least one model.
+func (c AnswerRetryConfig) MayMatchRealm(realm string) bool {
+	if c.Enabled {
+		return true
+	}
+	for _, r := range c.Rules {
+		if !r.Enabled {
+			continue
+		}
+		if r.Realm == "" || strings.EqualFold(r.Realm, realm) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyRefusalRetry reports (O(1) lock-free) whether ANY prompt rule or legacy
+// answer_retry_config enables refusal retry. When false, the HTTP middleware
+// bypasses body buffering completely.
+func (s *Store) HasAnyRefusalRetry() bool {
+	if s == nil {
+		return false
+	}
+	return s.refresh().hasAnyRefusalRetry
+}
+
+// MayMatchRefusalRetry checks (lock-free, before reading r.Body) whether a
+// request from (realm, keyID) could trigger refusal retry for some model.
+func (s *Store) MayMatchRefusalRetry(realm, keyID string) bool {
+	if s == nil {
+		return false
+	}
+	snap := s.refresh()
+	if !snap.hasAnyRefusalRetry {
+		return false
+	}
+	return snap.promptCfg.MayMatchRefusalRetry(realm, keyID) || snap.answerRetryCfg.MayMatchRealm(realm)
+}
+
+// ResolveRefusalRetry resolves refusal retry for (realm, model, keyID):
+// per-rule refusal_retry on matching PromptRules (Key > Channel > Model) takes
+// precedence; otherwise legacy answer_retry_config is consulted.
+func (s *Store) ResolveRefusalRetry(realm, model, keyID string) (bool, int) {
+	if s == nil {
+		return false, 0
+	}
+	snap := s.refresh()
+	if !snap.hasAnyRefusalRetry {
+		return false, 0
+	}
+	// Resolve client model alias (e.g. claude-sonnet-4-6 -> deepseek-v4-1-flash-1017)
+	// so model-scoped refusal retry rules match consistently with prompt rules.
+	if len(snap.modelAliases) > 0 {
+		if real, ok := snap.modelAliases[strings.ToLower(strings.TrimSpace(model))]; ok {
+			model = real
+		}
+	}
+	if ok, attempts := snap.promptCfg.ResolveRefusalRetry(realm, model, keyID); ok {
+		return true, attempts
+	}
+	if !snap.answerRetryCfg.HasAnyEnabled() {
+		return false, 0
+	}
+	return snap.answerRetryCfg.Resolve(realm, model)
 }
 
 // SetAnswerRetryConfig merges a partial patch into the stored configuration.
@@ -191,17 +278,11 @@ func (c AnswerRetryConfig) Resolve(realm, model string) (bool, int) {
 	return enabled, attempts
 }
 
-// RealmOfAPIKey maps a presented secret back to its channel. Empty when the key
-// is unknown (auth disabled, or a guess).
+// RealmOfAPIKey maps a presented secret back to its channel in O(1). Empty
+// when the key is unknown (auth disabled, or a guess).
 func (s *Store) RealmOfAPIKey(secret string) string {
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return ""
-	}
-	for _, k := range s.APIKeys(false) {
-		if k.Key == secret {
-			return k.Realm
-		}
+	if k, ok := s.LookupAPIKey(secret); ok {
+		return k.Realm
 	}
 	return ""
 }

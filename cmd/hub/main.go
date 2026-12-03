@@ -921,14 +921,22 @@ func main() {
 	requests, cancelRequests := context.WithCancel(context.Background())
 	drain := newRequestDrain()
 	// answer_retry: an answer that is an apology instead of a deliverable is
-	// re-asked at a higher temperature. Scope is per channel and per model (the
-	// panel edits it); the channel comes from the presented API key and the
-	// model from the request body. Off unless configured.
-	routed := answerretry.Wrap(openai.PinnedRoutes(p, mux), answerretry.Options{
-		Resolve: func(realm, model string) (bool, int) {
-			return st.AnswerRetryConfig().Resolve(realm, model)
+	// re-asked at a higher temperature. Configured directly on each prompt rule
+	// (scoped by API key + channel + model) with legacy answer_retry_config
+	// fallback. When nothing matches the caller's (realm, key), r.Body is never
+	// buffered so normal traffic pays zero overhead.
+	routed := answerretry.Wrap(api.GzipJSON(openai.PinnedRoutes(p, mux)), answerretry.Options{
+		HasAnyEnabled: st.HasAnyRefusalRetry,
+		MayMatch:      st.MayMatchRefusalRetry,
+		ResolveForKey: st.ResolveRefusalRetry,
+		LookupKey: func(secret string) (string, string, bool) {
+			if k, ok := st.LookupAPIKey(secret); ok {
+				return k.ID, k.Realm, true
+			}
+			return "", "", false
 		},
-		RealmOfKey:      st.RealmOfAPIKey,
+		DefaultRealm:    realmSw.Get,
+		MaxBodyBytes:    int64(*maxBodyMB) << 20,
 		BaseTemperature: 0.95,
 	})
 	srv := &http.Server{

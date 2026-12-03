@@ -155,7 +155,31 @@ func truthyStr(v any) string {
 // includeDeleted is set. A legacy single `api_key` surfaces as one unbound
 // entry, exactly like the legacy loader.
 func (s *Store) APIKeys(includeDeleted bool) []APIKey {
-	d := s.View()
+	snap := s.refresh()
+	if !includeDeleted {
+		out := make([]APIKey, len(snap.activeKeys))
+		copy(out, snap.activeKeys)
+		return out
+	}
+	return parseAPIKeys(snap.doc, snap.customByID, true)
+}
+
+// LookupAPIKey maps a presented secret to its active APIKey in O(1) using the
+// lock-free settings snapshot. Returns (zero, false) for unknown or disabled keys.
+func (s *Store) LookupAPIKey(secret string) (APIKey, bool) {
+	secret = strings.TrimSpace(secret)
+	if secret == "" || s == nil {
+		return APIKey{}, false
+	}
+	snap := s.refresh()
+	k, ok := snap.keysBySecret[secret]
+	if !ok || !k.Enabled {
+		return APIKey{}, false
+	}
+	return k, true
+}
+
+func parseAPIKeys(d Doc, customByID map[string]CustomChannel, includeDeleted bool) []APIKey {
 	stored, isList := d["api_keys"].([]any)
 	if isList {
 		out := []APIKey{}
@@ -174,8 +198,10 @@ func (s *Store) APIKeys(includeDeleted bool) []APIKey {
 			realmName := storedKeyRealm(m)
 			missingRealm := ""
 			if realmName != "" && !realm.Valid(realmName) {
-				missingRealm = realmName
-				realmName = ""
+				if _, ok := customByID[realmName]; !ok {
+					missingRealm = realmName
+					realmName = ""
+				}
 			}
 			conc := intOf(m["concurrency_limit"])
 			if conc == 0 {
