@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"wb2api/internal/ops"
@@ -12,11 +11,12 @@ import (
 )
 
 const (
-	creditsTick          = 30 * time.Minute
-	customBalanceTick    = 10 * time.Minute
-	customBalanceStartup = 1 * time.Minute
-	customBalancePerPass = 10
-	creditsFailedParks   = 6 * time.Hour
+	creditsTick         = 30 * time.Minute
+	batchBalanceTick    = 10 * time.Minute
+	batchBalanceStartup = 1 * time.Minute
+	batchBalancePerPass = 10
+	balanceRecoveryGap  = 30 * time.Minute
+	creditsFailedParks  = 6 * time.Hour
 )
 
 type codeArtsBalance interface {
@@ -28,49 +28,38 @@ type codeArtsBalance interface {
 // install fills in its accounts before any timed-out one is revisited).
 func (s *Scheduler) stalest(ttl time.Duration, now time.Time) *pool.Account {
 	var best *pool.Account
-	bestAge := -1.0
+	var earliest time.Time
 	for _, a := range s.Pool.All() {
 		rec := a.Record()
 		if !a.Enabled() || rec.AccessToken == "" {
 			continue
 		}
-		switch {
-		case realm.IsRaccoon(a.Realm):
-			if s.Raccoon == nil || rec.RaccoonNeedsLogin() {
-				continue
-			}
-		case realm.IsCodeArts(a.Realm):
-			if _, ok := s.Channel.(codeArtsBalance); !ok || rec.CodeArtsNeedsLogin() {
-				continue
-			}
-		case realm.Family(a.Realm) == "workbuddy":
-			// WorkBuddy intl/cn accounts use the billing balance endpoint.
-		default:
-			// Mistral and custom channels are excluded from WorkBuddy's
-			// single-account-per-30m risk-control slot; custom channels run on
-			// their own independent RefreshCustomBalances loop below.
+		if a.Realm != realm.CN && a.Realm != realm.Intl {
 			continue
 		}
-		s.mu.Lock()
-		parked := s.parked[a.UID].After(now)
-		s.mu.Unlock()
-		if parked {
-			continue
-		}
-		age := math.Inf(1)
-		if t, ok := rec.Credits["updated_at"]; ok {
-			if f, ok := num(t); ok {
-				age = float64(now.UnixNano())/1e9 - f
-			}
-		}
-		if age < ttl.Seconds() {
-			continue
-		}
-		if best == nil || age > bestAge {
-			best, bestAge = a, age
+		due := s.balanceDueAt(a, ttl, now)
+		if !due.After(now) && (best == nil || due.Before(earliest)) {
+			best, earliest = a, due
 		}
 	}
 	return best
+}
+
+// A read-only balance check can recover a blocked account even if it has no
+// local grant record. Failed reads keep their backoff and queue position.
+func (s *Scheduler) balanceDueAt(a *pool.Account, ttl time.Duration, now time.Time) time.Time {
+	if remain, known := a.CreditRemain(); (known && remain <= 0) || a.BalanceCooledUntil().After(now) {
+		ttl = min(ttl, balanceRecoveryGap)
+	}
+	s.mu.Lock()
+	due := s.parked[a.UID]
+	s.mu.Unlock()
+	if updated, ok := num(a.Record().Credits["updated_at"]); ok {
+		if next := time.Unix(0, int64(updated*1e9)).Add(ttl); next.After(due) {
+			due = next
+		}
+	}
+	return due
 }
 
 func num(v any) (float64, bool) {
@@ -150,7 +139,21 @@ func (s *Scheduler) logsAppendLocked(msg string) {
 // accounts (oldest/never-fetched first) using the same credits_refresh_hours
 // TTL, without competing with WorkBuddy's conservative 1-per-30m slot.
 func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) int {
-	if s.CustomBalance == nil || maxAccounts <= 0 {
+	if s.CustomBalance == nil {
+		return 0
+	}
+	return s.refreshBalanceBatch(ctx, maxAccounts, realm.IsCustom, creditsFailedParks)
+}
+
+func (s *Scheduler) refreshCodeArtsBalances(ctx context.Context, maxAccounts int) int {
+	if _, ok := s.Channel.(codeArtsBalance); !ok {
+		return 0
+	}
+	return s.refreshBalanceBatch(ctx, maxAccounts, realm.IsCodeArts, balanceRecoveryGap)
+}
+
+func (s *Scheduler) refreshBalanceBatch(ctx context.Context, maxAccounts int, matches func(string) bool, failureDelay time.Duration) int {
+	if maxAccounts <= 0 {
 		return 0
 	}
 	ttl := time.Duration(s.Settings.CreditsRefreshHours() * float64(time.Hour))
@@ -160,33 +163,29 @@ func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) 
 	now := s.now()
 	type cand struct {
 		acc *pool.Account
-		age float64
+		due time.Time
 	}
 	var overdue []cand
 	for _, a := range s.Pool.All() {
-		if a == nil || !realm.IsCustom(a.Realm) {
+		if a == nil || !matches(a.Realm) || !a.Enabled() {
 			continue
 		}
 		rec := a.Record()
-		if !a.Enabled() || rec.AccessToken == "" {
-			continue
-		}
-		s.mu.Lock()
-		parked := s.parked[a.UID].After(now)
-		s.mu.Unlock()
-		if parked {
-			continue
-		}
-		age := math.Inf(1)
-		if t, ok := rec.Credits["updated_at"]; ok {
-			if f, ok := num(t); ok {
-				age = float64(now.UnixNano())/1e9 - f
+		if realm.IsCodeArts(a.Realm) {
+			if !s.codeArtsTaskAllowed(a, now) || rec.CodeArtsNeedsLogin() {
+				continue
 			}
-		}
-		if age < ttl.Seconds() {
+			if !rec.CodeArtsAccessUsable(now) && (rec.RefreshToken == "" || rec.CodeArtsAuthState().RetryAt.After(now)) {
+				continue
+			}
+		} else if rec.AccessToken == "" || (realm.IsRaccoon(a.Realm) && rec.RaccoonNeedsLogin()) {
 			continue
 		}
-		overdue = append(overdue, cand{acc: a, age: age})
+		due := s.balanceDueAt(a, ttl, now)
+		if now.Before(due) {
+			continue
+		}
+		overdue = append(overdue, cand{acc: a, due: due})
 	}
 	if len(overdue) == 0 {
 		return 0
@@ -195,7 +194,7 @@ func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) 
 	for i := 0; i < len(overdue) && i < maxAccounts; i++ {
 		best := i
 		for j := i + 1; j < len(overdue); j++ {
-			if overdue[j].age > overdue[best].age {
+			if overdue[j].due.Before(overdue[best].due) {
 				best = j
 			}
 		}
@@ -206,7 +205,7 @@ func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) 
 	}
 	refreshed := 0
 	for i, c := range overdue {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !s.isLeader() {
 			break
 		}
 		if i > 0 {
@@ -216,16 +215,20 @@ func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) 
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
-		err := s.CustomBalance(ctx, c.acc)
+		if !c.acc.Enabled() || s.Pool.Get(c.acc.UID) != c.acc {
+			continue
+		}
+		res := s.fetchCredits(ctx, c.acc)
 		s.mu.Lock()
 		if s.parked == nil {
 			s.parked = map[string]time.Time{}
 		}
-		if err != nil {
-			s.parked[c.acc.UID] = now.Add(creditsFailedParks)
-			s.credits.LastErr = err.Error()
-			s.logsAppendLocked("刷新自定义渠道 " + short(c.acc.UID) + " 余额失败，暂缓六小时: " + err.Error())
+		if !res.OK {
+			s.parked[c.acc.UID] = s.now().Add(failureDelay)
+			s.credits.LastErr = res.Error
+			s.logsAppendLocked("刷新 " + c.acc.Realm + " " + short(c.acc.UID) + " 余额失败: " + res.Error)
 		} else {
+			delete(s.parked, c.acc.UID)
 			s.credits.LastRun, s.credits.LastUID, s.credits.LastErr = now.Format("2006-01-02 15:04:05"), c.acc.UID, ""
 			refreshed++
 		}
@@ -234,32 +237,32 @@ func (s *Scheduler) RefreshCustomBalances(ctx context.Context, maxAccounts int) 
 	return refreshed
 }
 
-// RunCredits is the background balance refresher loop. Built-in channels run on
-// a conservative 30-minute single-account cadence; custom channels run on an
-// independent 10-minute batch cadence (plus an initial sweep 1 minute after boot).
+// RunCredits keeps the slow WorkBuddy slot and the separate batch budgets.
 func (s *Scheduler) RunCredits(ctx context.Context) {
 	t := time.NewTicker(creditsTick)
 	defer t.Stop()
-	ct := time.NewTicker(customBalanceTick)
+	ct := time.NewTicker(batchBalanceTick)
 	defer ct.Stop()
-	startup := time.NewTimer(customBalanceStartup)
+	startup := time.NewTimer(batchBalanceStartup)
 	defer startup.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-startup.C:
-			if s.isLeader() {
-				s.RefreshCustomBalances(ctx, customBalancePerPass)
-			}
 		case <-ct.C:
-			if s.isLeader() {
-				s.RefreshCustomBalances(ctx, customBalancePerPass)
-			}
 		case <-t.C:
 			if s.isLeader() {
 				s.RefreshCreditsOnce(ctx)
 			}
+			continue
+		}
+		if s.isLeader() {
+			s.refreshCodeArtsBalances(ctx, batchBalancePerPass)
+			if s.Raccoon != nil {
+				s.refreshBalanceBatch(ctx, batchBalancePerPass, realm.IsRaccoon, balanceRecoveryGap)
+			}
+			s.RefreshCustomBalances(ctx, batchBalancePerPass)
 		}
 	}
 }

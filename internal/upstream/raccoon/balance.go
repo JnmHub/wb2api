@@ -69,6 +69,8 @@ func (c *Client) Balance(ctx context.Context, cred Credential) (*Usage, error) {
 		out.Available = v
 	} else if v, ok := intValue(points["available_points"]); ok {
 		out.Available = v
+	} else {
+		return nil, fmt.Errorf("小浣熊积分余额响应缺少可用积分")
 	}
 	for _, w := range walletLabels {
 		if v, ok := intValue(points[w.key]); ok {

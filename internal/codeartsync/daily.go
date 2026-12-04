@@ -103,7 +103,9 @@ func (l dailyLedger) balanceDue(rec *accounts.Record, now time.Time) bool {
 		return false
 	}
 	remaining, err := strconv.ParseFloat(fmt.Sprint(rec.Credits["remain"]), 64)
-	return err == nil && remaining <= 0
+	// A failed first statistics read can leave the balance missing entirely.
+	// Retry the read just as for a stale zero; the claim is already complete.
+	return err != nil || remaining <= 0
 }
 
 func (s *Service) CanCheckin(acc *pool.Account) bool {

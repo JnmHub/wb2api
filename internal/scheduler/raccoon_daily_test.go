@@ -100,7 +100,10 @@ func TestScheduledRaccoonBalanceUsesRaccoonUpstream(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case raccoon.BalancePath:
-			calls.Add(1)
+			if calls.Add(1) > 1 {
+				fmt.Fprint(w, `{"code":0,"data":{}}`)
+				return
+			}
 			fmt.Fprint(w, `{"code":0,"data":{"available_points":355}}`)
 		case raccoon.EntitlementPath:
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
@@ -118,11 +121,20 @@ func TestScheduledRaccoonBalanceUsesRaccoonUpstream(t *testing.T) {
 	}
 	s := &Scheduler{Pool: p, Settings: st, Ops: &ops.Client{BaseOverride: server.URL},
 		Raccoon: &raccoonsync.Service{Pool: p, Client: &raccoon.Client{HTTP: server.Client(), Origin: server.URL}}}
-	if uid := s.RefreshCreditsOnce(context.Background()); uid != "rc-balance" || calls.Load() != 1 {
-		t.Fatalf("balance worker did not use the Raccoon service: uid=%q calls=%d", uid, calls.Load())
+	acc := p.Get("rc-balance")
+	acc.MarkCreditsExhausted(now.Add(-time.Hour))
+	acc.NoteBalanceCooledUntil("no points", now.Add(time.Hour), now)
+	if n := s.refreshBalanceBatch(context.Background(), 1, realm.IsRaccoon, balanceRecoveryGap); n != 1 || calls.Load() != 1 || !acc.Ready("m", now) {
+		t.Fatalf("balance worker did not recover Raccoon account: refreshed=%d calls=%d", n, calls.Load())
 	}
-	if uid := s.RefreshCreditsOnce(context.Background()); uid != "" || calls.Load() != 1 {
-		t.Fatalf("fresh Raccoon balance consumed another slot: uid=%q calls=%d", uid, calls.Load())
+	if n := s.refreshBalanceBatch(context.Background(), 1, realm.IsRaccoon, balanceRecoveryGap); n != 0 || calls.Load() != 1 {
+		t.Fatalf("fresh Raccoon balance consumed another slot: refreshed=%d calls=%d", n, calls.Load())
+	}
+	if _, err := s.Raccoon.Credits(context.Background(), acc); err == nil {
+		t.Fatal("incomplete wallet response was accepted")
+	}
+	if left, known := acc.CreditRemain(); !known || left != 355 {
+		t.Fatal("incomplete wallet response overwrote the recovered balance")
 	}
 }
 

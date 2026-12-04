@@ -440,17 +440,9 @@ func (p *Pool) SyncRecords(recs []*accounts.Record) {
 		} else {
 			a.updMu.Lock()
 			prev := a.Record()
-			// ConsumeCredit keeps a local estimate in the record. An unchanged
-			// authoritative credits snapshot must not replenish that estimate at
-			// every poll; a genuine refresh (including updated_at) replaces it.
-			if sameSharedCredits(prev.SharedBaseline, rec.SharedBaseline) {
-				next := *rec
-				next.Credits = prev.Credits
-				rec = &next
-			}
 			// Apply only persisted changes; polling must not reset locally learned
 			// token health, restriction holds or quota observations.
-			a.rec.Store(rec)
+			a.publishSharedBalance(prev, rec)
 			a.enabled.Store(rec.IsEnabled())
 			a.expiresAt.Store(rec.ExpiresAt)
 			a.weight.Store(int32(rec.Weight))

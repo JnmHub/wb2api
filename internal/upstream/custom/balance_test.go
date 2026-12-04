@@ -80,6 +80,19 @@ func TestFetchBalanceSub2APIModes(t *testing.T) {
 }
 
 func TestFetchBalanceNewAPITokenAndBillingFallback(t *testing.T) {
+	t.Run("missing_balance_and_tiny_topup", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"object":"token_usage"}}`))
+		}))
+		defer srv.Close()
+		if _, err := probeNewAPIToken(context.Background(), srv.Client(), srv.URL, "test", nil); err == nil {
+			t.Fatal("missing token balance interpreted as zero")
+		}
+		rec := ApplyBalance(&accounts.Record{}, Balance{Remain: 0.000002}, time.Now())
+		if rec.Credits["remain"] != 0.000002 {
+			t.Fatal("small positive balance rounded to zero")
+		}
+	})
 	t.Run("api_usage_token_finite", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/usage/token" {

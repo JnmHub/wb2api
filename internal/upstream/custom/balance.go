@@ -126,7 +126,9 @@ func probeAutoBalance(ctx context.Context, client *http.Client, root, key string
 	probes := []probeFn{
 		{"sub2api", func() (Balance, error) { return probeSub2API(ctx, client, root, key, extraHeaders) }},
 		{"newapi", func() (Balance, error) { return probeNewAPIToken(ctx, client, root, key, extraHeaders) }},
-		{"openai-billing", func() (Balance, error) { return probeOpenAIBilling(ctx, client, root, key, extraHeaders, "openai-billing") }},
+		{"openai-billing", func() (Balance, error) {
+			return probeOpenAIBilling(ctx, client, root, key, extraHeaders, "openai-billing")
+		}},
 		{"credit-grants", func() (Balance, error) { return probeCreditGrants(ctx, client, root, key, extraHeaders) }},
 		{"credits", func() (Balance, error) { return probeOpenRouterCredits(ctx, client, root, key, extraHeaders) }},
 		{"balance", func() (Balance, error) { return probeGenericBalance(ctx, client, root, key, extraHeaders) }},
@@ -228,7 +230,7 @@ func probeSub2API(ctx context.Context, client *http.Client, root, key string, ex
 		if !hasRem {
 			rem, hasRem = anyFloat(doc["remaining"])
 		}
-		if hasRem || hasLim {
+		if hasRem || (hasLim && hasUsed) {
 			if !hasRem && hasLim {
 				rem = math.Max(0, lim-used)
 			}
@@ -248,24 +250,25 @@ func probeSub2API(ctx context.Context, client *http.Client, root, key string, ex
 
 	// 2. Subscription mode: {"subscription":{"monthly_limit_usd":..,"monthly_usage_usd":.., ...}, "remaining":..}
 	if sub, ok := doc["subscription"].(map[string]any); ok {
+		var hasUsed bool
 		if exp := parseFlexibleUnix(sub["expires_at"]); exp > 0 && b.ExpiresAt == 0 {
 			b.ExpiresAt = exp
 		}
 		if lim, ok := anyFloat(sub["monthly_limit_usd"]); ok && lim > 0 {
 			b.Total = lim
-			b.Used, _ = anyFloat(sub["monthly_usage_usd"])
+			b.Used, hasUsed = anyFloat(sub["monthly_usage_usd"])
 		} else if lim, ok := anyFloat(sub["weekly_limit_usd"]); ok && lim > 0 {
 			b.Total = lim
-			b.Used, _ = anyFloat(sub["weekly_usage_usd"])
+			b.Used, hasUsed = anyFloat(sub["weekly_usage_usd"])
 		} else if lim, ok := anyFloat(sub["daily_limit_usd"]); ok && lim > 0 {
 			b.Total = lim
-			b.Used, _ = anyFloat(sub["daily_usage_usd"])
+			b.Used, hasUsed = anyFloat(sub["daily_usage_usd"])
 		}
 		if rem, ok := anyFloat(doc["remaining"]); ok {
 			b.Remain = math.Max(0, rem)
 			return b, nil
 		}
-		if b.Total > 0 {
+		if b.Total > 0 && hasUsed {
 			b.Remain = math.Max(0, b.Total-b.Used)
 			return b, nil
 		}
@@ -328,8 +331,8 @@ func probeNewAPIToken(ctx context.Context, client *http.Client, root, key string
 		UnlimitedQuota bool    `json:"unlimited_quota"`
 		ExpiresAt      int64   `json:"expires_at"`
 		UserQuota      *struct {
-			TotalAvailable float64 `json:"total_available"`
-			TotalUsed      float64 `json:"total_used"`
+			TotalAvailable *float64 `json:"total_available"`
+			TotalUsed      float64  `json:"total_used"`
 		} `json:"user_quota"`
 	}
 	if err := json.Unmarshal(env.Data, &data); err != nil {
@@ -353,7 +356,10 @@ func probeNewAPIToken(ctx context.Context, client *http.Client, root, key string
 	}
 	if data.UnlimitedQuota {
 		if data.UserQuota != nil {
-			b.Remain = math.Max(0, data.UserQuota.TotalAvailable/newAPIQuotaPerUnit)
+			if data.UserQuota.TotalAvailable == nil {
+				return Balance{}, errors.New("user_quota missing total_available")
+			}
+			b.Remain = math.Max(0, *data.UserQuota.TotalAvailable/newAPIQuotaPerUnit)
 			b.Used = math.Max(0, data.UserQuota.TotalUsed/newAPIQuotaPerUnit)
 			b.Total = b.Remain + b.Used
 			if b.Plan == "" {
@@ -368,6 +374,12 @@ func probeNewAPIToken(ctx context.Context, client *http.Client, root, key string
 		return b, nil
 	}
 
+	if rawMap["total_available"] == nil {
+		if rawMap["total_granted"] == nil || rawMap["total_used"] == nil {
+			return Balance{}, errors.New("token_usage missing available quota")
+		}
+		data.TotalAvailable = data.TotalGranted - data.TotalUsed
+	}
 	b.Remain = math.Max(0, data.TotalAvailable/newAPIQuotaPerUnit)
 	b.Used = math.Max(0, data.TotalUsed/newAPIQuotaPerUnit)
 	if data.TotalGranted > 0 {
@@ -414,7 +426,7 @@ func probeOpenAIBilling(ctx context.Context, client *http.Client, root, key stri
 		}
 		var rawMap map[string]any
 		_ = json.Unmarshal(body, &rawMap)
-		if sub.Object != "billing_subscription" && rawMap["hard_limit_usd"] == nil && rawMap["system_hard_limit_usd"] == nil && rawMap["soft_limit_usd"] == nil {
+		if rawMap["hard_limit_usd"] == nil && rawMap["system_hard_limit_usd"] == nil && rawMap["soft_limit_usd"] == nil {
 			lastErr = errors.New("not a billing_subscription payload")
 			continue
 		}
@@ -443,16 +455,15 @@ func probeOpenAIBilling(ctx context.Context, client *http.Client, root, key stri
 		now := time.Now().UTC()
 		q := fmt.Sprintf("?start_date=%s&end_date=%s", now.AddDate(0, 0, -99).Format("2006-01-02"), now.AddDate(0, 0, 1).Format("2006-01-02"))
 		uStatus, uBody, uErr := doBalanceGET(ctx, client, root+prefix+"/usage"+q, key, extraHeaders, false)
-		usedUSD := 0.0
-		if uErr == nil && uStatus >= 200 && uStatus < 300 {
-			var usage struct {
-				TotalUsage float64 `json:"total_usage"`
-			}
-			if json.Unmarshal(uBody, &usage) == nil && usage.TotalUsage > 0 {
-				// OpenAI / New-API billing/usage reports cents (amount * 100).
-				usedUSD = usage.TotalUsage / 100.0
-			}
+		var usage struct {
+			TotalUsage *float64 `json:"total_usage"`
 		}
+		if uErr != nil || uStatus < 200 || uStatus >= 300 || json.Unmarshal(uBody, &usage) != nil || usage.TotalUsage == nil {
+			lastErr = errors.New("billing usage unavailable")
+			continue
+		}
+		// OpenAI / New-API billing/usage reports cents (amount * 100).
+		usedUSD := math.Max(0, *usage.TotalUsage/100)
 		b.Total = math.Max(0, limit)
 		b.Used = math.Max(0, usedUSD)
 		b.Remain = math.Max(0, b.Total-b.Used)
@@ -614,7 +625,7 @@ func ApplyBalance(rec *accounts.Record, b Balance, now time.Time) *accounts.Reco
 	if b.Unlimited {
 		cr["unlimited"] = true
 	} else {
-		cr["remain"] = round4(b.Remain)
+		cr["remain"] = b.Remain // dispatch must not round a small positive balance to zero
 		if b.Total > 0 {
 			cr["total"] = round4(b.Total)
 			cr["size"] = round4(b.Total)

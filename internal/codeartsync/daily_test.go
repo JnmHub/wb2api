@@ -254,6 +254,15 @@ func TestConfirmedDailyWithEmptyBalanceRetriesOnlyStatistics(t *testing.T) {
 	}
 }
 
+func TestConfirmedDailyRetriesMissingFirstBalance(t *testing.T) {
+	now := time.Now()
+	rec := syncAccount("hw")
+	ledger := dailyLedger{DailyResult: DailyResult{State: DailyAlready, OK: true}, BalanceRetryAt: now.Unix()}
+	if ledger.due(rec, now) || !ledger.balanceDue(rec, now) {
+		t.Fatal("a confirmed account without a cached balance should retry only statistics")
+	}
+}
+
 func TestBalanceDoesNotResendRejectedAccessAfterRefreshRefusal(t *testing.T) {
 	now := time.Date(2026, 11, 20, 1, 0, 0, 0, time.UTC)
 	var hits atomic.Int32

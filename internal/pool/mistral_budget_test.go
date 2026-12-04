@@ -117,3 +117,17 @@ func TestMistralKeyUsableIgnoresSpentQuotaCooldown(t *testing.T) {
 		t.Fatal("key with RemainingUSD > 0 and no rejectedReason must still report MistralKeyUsable=true while balance-cooled")
 	}
 }
+
+func TestSharedMistralWalletRefillLiftsBalanceCooldown(t *testing.T) {
+	now := time.Now()
+	funded := mistral.AdoptKey(&accounts.Record{UID: "ms", Realm: realm.Mistral}, "mstrl_test_wallet_key", mistral.ScopeVibe, 300)
+	spent := mistral.MarkWalletExhausted(funded, mistral.ScopeVibe, now)
+	spent = mistral.MarkWalletExhausted(spent, mistral.ScopeStudio, now)
+	p := New([]*accounts.Record{spent})
+	a := p.Get("ms")
+	a.NoteBalanceCooledUntil("402", now.Add(time.Hour), now)
+	p.ApplyChanges([]*accounts.Record{funded}, nil)
+	if !a.BalanceCooledUntil().IsZero() || !a.Ready("model", now) {
+		t.Fatal("positive peer wallet should release the exhausted key")
+	}
+}

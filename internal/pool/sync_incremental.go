@@ -8,6 +8,7 @@ import (
 
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
 )
 
 // ApplyChanges applies final shared-store states, not a full snapshot. Unlisted
@@ -109,14 +110,7 @@ func (a *Account) applySharedRecord(rec *accounts.Record) {
 	if sameSharedRecord(prev, rec) {
 		return
 	}
-	// Preserve the locally consumed estimate unless persisted credits really
-	// changed (including credits.updated_at). Never mutate an incoming record.
-	if sameSharedCredits(prev.SharedBaseline, rec.SharedBaseline) {
-		next := *rec
-		next.Credits = prev.Credits
-		rec = &next
-	}
-	a.rec.Store(rec)
+	a.publishSharedBalance(prev, rec)
 	a.enabled.Store(rec.IsEnabled())
 	a.expiresAt.Store(rec.ExpiresAt)
 	a.weight.Store(int32(rec.Weight))
@@ -143,6 +137,31 @@ func (a *Account) applySharedRecord(rec *accounts.Record) {
 		p.prefDirty.Store(true)
 	}
 	a.touch()
+}
+
+// publishSharedBalance preserves the local spending estimate until an actual
+// credit update arrives. A peer that observed a 402 must also release its own
+// balance cooldown when another replica confirms the balance has recovered.
+func (a *Account) publishSharedBalance(prev, rec *accounts.Record) {
+	if sameSharedCredits(prev.SharedBaseline, rec.SharedBaseline) {
+		next := *rec
+		next.Credits = prev.Credits
+		a.rec.Store(&next)
+	} else {
+		a.rec.Store(rec)
+		if a.balanceTo.Load() != 0 && !realm.IsMistral(rec.Realm) {
+			old, known := toNumber(prev.Credits["remain"])
+			before, _ := toNumber(prev.Credits["updated_at"])
+			after, _ := toNumber(rec.Credits["updated_at"])
+			if (known && old <= 0) || (!realm.IsCodeArts(rec.Realm) && after > before) {
+				a.ReviveBalanceCooldown()
+			}
+		}
+	}
+	// Mistral wallets live in Extra, so generic Credits may be unchanged.
+	if a.balanceTo.Load() != 0 && realm.IsMistral(rec.Realm) && !mistral.HasAnyBudget(prev) {
+		a.ReviveBalanceCooldown()
+	}
 }
 
 func sameSharedRecord(prev, next *accounts.Record) bool {

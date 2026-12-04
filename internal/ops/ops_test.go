@@ -193,6 +193,18 @@ func TestCreditsIntlFallbackAndEnterprise(t *testing.T) {
 	}
 }
 
+func TestIncompleteBalancePreservesWorkBuddyCredits(t *testing.T) {
+	for _, region := range []string{"cn", "intl"} {
+		e := newEnv(t, region, map[string]any{"credits": map[string]any{"remain": 12.0}})
+		e.vendor.json("/billing/meter/get-user-resource-summary", `{"data":{}}`)
+		e.vendor.json("/v2/billing/meter/get-user-resource", `{"data":{"Response":{}}}`)
+		res := e.c.FetchCredits(context.Background(), e.acc())
+		if left, known := e.acc().CreditRemain(); res.OK || !known || left != 12 {
+			t.Fatalf("%s incomplete response replaced cached balance: %+v, remain=%v", region, res, left)
+		}
+	}
+}
+
 func TestCredits401MarksReloginNeeded(t *testing.T) {
 	e := newEnv(t, "intl", nil)
 	e.vendor.h["/v2/billing/meter/get-user-resource"] = func(w http.ResponseWriter, r *http.Request) {

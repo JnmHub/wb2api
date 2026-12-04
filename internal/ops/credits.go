@@ -65,18 +65,18 @@ func orStr(v any, def string) string {
 }
 
 // pickNum is the legacy _val: the first listed key holding a non-empty,
-// numeric value (zero included) wins; none = 0.
-func pickNum(o *jsonx.Obj, keys ...string) float64 {
+// numeric value (zero included) wins.
+func pickNum(o *jsonx.Obj, keys ...string) (float64, bool) {
 	for _, k := range keys {
 		v := o.Get(k)
 		if v == nil || v == "" {
 			continue
 		}
 		if f, ok := fnum(v); ok {
-			return f
+			return f, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // deductionEndText is the package's "deduction deadline": credits stop being
@@ -99,13 +99,16 @@ func deductionEndText(acc *jsonx.Obj) string {
 
 // parsePackage turns one vendor package record into the stored shape.
 func parsePackage(acc *jsonx.Obj, now time.Time) map[string]any {
-	size := pickNum(acc, "CycleCapacitySizePrecise", "CycleCapacitySize", "CapacitySizePrecise", "CapacitySize")
-	remain := pickNum(acc, "CycleCapacityRemainPrecise", "CycleCapacityRemain", "CapacityRemainPrecise", "CapacityRemain")
-	used := pickNum(acc, "CycleCapacityUsedPrecise", "CycleCapacityUsed", "CapacityUsedPrecise", "CapacityUsed")
-	if size > 0 && used <= 0 && remain <= size {
-		used = math.Max(0, size-remain)
-	} else if size > 0 && remain <= 0 && used < size {
+	size, hasSize := pickNum(acc, "CycleCapacitySizePrecise", "CycleCapacitySize", "CapacitySizePrecise", "CapacitySize")
+	remain, hasRemain := pickNum(acc, "CycleCapacityRemainPrecise", "CycleCapacityRemain", "CapacityRemainPrecise", "CapacityRemain")
+	used, hasUsed := pickNum(acc, "CycleCapacityUsedPrecise", "CycleCapacityUsed", "CapacityUsedPrecise", "CapacityUsed")
+	if !hasRemain {
+		if !hasSize || !hasUsed {
+			return nil
+		}
 		remain = math.Max(0, size-used)
+	} else if size > 0 && used <= 0 && remain <= size {
+		used = math.Max(0, size-remain)
 	}
 	grant := ""
 	if attrs, ok := acc.Get("AccountAttributes").([]any); ok {
@@ -303,9 +306,12 @@ func (c *Client) creditsCN(ctx context.Context, acc *pool.Account) (map[string]a
 	}
 	sdata, _ := s.Get("data").(*jsonx.Obj)
 	if sdata == nil {
-		sdata = jsonx.NewObj()
+		return nil, fmt.Errorf("积分汇总缺少 data")
 	}
-	summary, _ := sdata.Get("Packages").([]any)
+	summary, ok := sdata.Get("Packages").([]any)
+	if !ok {
+		return nil, fmt.Errorf("积分汇总缺少 Packages")
+	}
 	var codes []any
 	for _, sp := range summary {
 		if so, ok := sp.(*jsonx.Obj); ok && jsonx.Truthy(so.Get("PackageCode")) {
@@ -337,6 +343,7 @@ func (c *Client) creditsCN(ctx context.Context, acc *pool.Account) (map[string]a
 	}
 	free := list(resourceFreePath, []any{json.Number("0")}, false)
 	paid := list(resourcePaidPath, []any{json.Number("0"), json.Number("3")}, true)
+	partial := len(codes) > 0 && (free == nil || paid == nil)
 
 	var checkin any
 	if res, err := c.billingCall(ctx, acc, c.chatBase(rec.Realm)+checkinStatusPath, []byte("{}"), true, 10*time.Second, 1); err == nil {
@@ -357,6 +364,7 @@ func (c *Client) creditsCN(ctx context.Context, acc *pool.Account) (map[string]a
 	for _, raw := range append(append([]any{}, free...), paid...) {
 		ro, ok := raw.(*jsonx.Obj)
 		if !ok {
+			partial = true
 			continue
 		}
 		if id := jsonx.PyStrIfTruthy(ro.Get("AccountId")); id != "" {
@@ -365,7 +373,11 @@ func (c *Client) creditsCN(ctx context.Context, acc *pool.Account) (map[string]a
 			}
 			seen[id] = true
 		}
-		pkgs = append(pkgs, parsePackage(ro, now))
+		if p := parsePackage(ro, now); p != nil {
+			pkgs = append(pkgs, p)
+		} else {
+			partial = true
+		}
 	}
 	var remain, used, size float64
 	for _, p := range pkgs {
@@ -373,16 +385,22 @@ func (c *Client) creditsCN(ctx context.Context, acc *pool.Account) (map[string]a
 		used += p["used"].(float64)
 		size += p["size"].(float64)
 	}
-	if len(pkgs) == 0 {
+	if partial || len(pkgs) == 0 {
+		remain, used, size = 0, 0, 0
 		for _, sp := range summary {
-			if so, ok := sp.(*jsonx.Obj); ok {
-				f, _ := fnum(so.Get("CycleTotalCapacity"))
-				size += f
-				f, _ = fnum(so.Get("CycleRemainCapacity"))
-				remain += f
-				f, _ = fnum(so.Get("CycleUsedCapacity"))
-				used += f
+			so, ok := sp.(*jsonx.Obj)
+			if !ok {
+				return nil, fmt.Errorf("积分汇总套餐结构异常")
 			}
+			left, known := fnum(so.Get("CycleRemainCapacity"))
+			if !known && (partial || len(codes) == 0) {
+				return nil, fmt.Errorf("积分明细不完整且汇总缺少余额")
+			}
+			remain += left
+			f, _ := fnum(so.Get("CycleTotalCapacity"))
+			size += f
+			f, _ = fnum(so.Get("CycleUsedCapacity"))
+			used += f
 		}
 	}
 	sortPackages(pkgs)
@@ -434,17 +452,25 @@ func (c *Client) creditsFallback(ctx context.Context, acc *pool.Account) (map[st
 			}
 		}
 	}
+	if accs == nil {
+		return nil, fmt.Errorf("积分明细缺少 Accounts")
+	}
 	now := c.now()
 	var pkgs []map[string]any
 	var remain, used, size float64
 	for _, raw := range accs {
-		if ro, ok := raw.(*jsonx.Obj); ok {
-			p := parsePackage(ro, now)
-			pkgs = append(pkgs, p)
-			remain += p["remain"].(float64)
-			used += p["used"].(float64)
-			size += p["size"].(float64)
+		ro, ok := raw.(*jsonx.Obj)
+		if !ok {
+			return nil, fmt.Errorf("积分明细套餐结构异常")
 		}
+		p := parsePackage(ro, now)
+		if p == nil {
+			return nil, fmt.Errorf("积分明细缺少可用余额")
+		}
+		pkgs = append(pkgs, p)
+		remain += p["remain"].(float64)
+		used += p["used"].(float64)
+		size += p["size"].(float64)
 	}
 	sortPackages(pkgs)
 	var keep any
@@ -465,10 +491,13 @@ func (c *Client) creditsEnterprise(ctx context.Context, acc *pool.Account) (map[
 	}
 	d, _ := res.Get("data").(*jsonx.Obj)
 	if d == nil {
-		d = jsonx.NewObj()
+		return nil, fmt.Errorf("企业积分缺少 data")
 	}
-	usedF, _ := fnum(d.Get("credit"))
-	sizeF, _ := fnum(d.Get("limitNum"))
+	usedF, hasUsed := fnum(d.Get("credit"))
+	sizeF, hasLimit := fnum(d.Get("limitNum"))
+	if !hasLimit || !hasUsed {
+		return nil, fmt.Errorf("企业积分缺少有效的额度或用量")
+	}
 	used, size := round(usedF, 2), round(sizeF, 2)
 	remain := 0.0
 	if size > 0 {

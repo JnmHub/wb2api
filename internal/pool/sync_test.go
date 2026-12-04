@@ -64,6 +64,22 @@ func TestSameSharedCreditsIgnoresDocumentOrder(t *testing.T) {
 	}
 }
 
+func TestCodeArtsPeerBalanceRefreshReleasesOnlyBalanceCooldown(t *testing.T) {
+	now := time.Now()
+	rec := &accounts.Record{UID: "u", Realm: "codearts", Credits: map[string]any{"remain": 0.0}, SharedBaseline: []byte(`{"credits":{"remain":0}}`)}
+	p := New([]*accounts.Record{rec})
+	a := p.Get("u")
+	a.NoteBalanceCooledUntil("402", now.Add(time.Hour), now)
+	a.CoolDown(now.Add(time.Minute))
+	next := *rec
+	next.Credits = map[string]any{"remain": 20.0}
+	next.SharedBaseline = []byte(`{"credits":{"remain":20}}`)
+	p.ApplyChanges([]*accounts.Record{&next}, nil)
+	if !a.BalanceCooledUntil().IsZero() || a.cooldownTo.Load() <= now.UnixNano() {
+		t.Fatal("peer balance update should clear only the balance cooldown")
+	}
+}
+
 func TestSyncRecordsPreservesRuntimeAndRemovesDeleted(t *testing.T) {
 	rec := &accounts.Record{UID: "u", Realm: "cn", AccessToken: "token", Enabled: true, Weight: 1}
 	p := New([]*accounts.Record{rec})
