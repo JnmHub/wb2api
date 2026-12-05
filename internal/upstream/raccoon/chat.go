@@ -264,6 +264,10 @@ func PrepareBodyWithHistoryAccounting(payload *jsonx.Obj, model string, limit in
 // PrepareBodyWithOptions renders the outbound body with optional history limit
 // and DeepSeek output-budget defaults.
 func PrepareBodyWithOptions(payload *jsonx.Obj, model string, limit int, policy BudgetPolicy) ([]byte, int, error) {
+	return PrepareLimited(payload, model, chathistory.Limits{Bytes: limit}, policy)
+}
+
+func PrepareLimited(payload *jsonx.Obj, model string, limits chathistory.Limits, policy BudgetPolicy) ([]byte, int, error) {
 	out := NormalizeBody(payload, model)
 	if out == nil {
 		out = jsonx.NewObj()
@@ -276,11 +280,7 @@ func PrepareBodyWithOptions(payload *jsonx.Obj, model string, limit int, policy 
 		// through would make the upstream serve its own default model instead.
 		out.Set("model", model)
 	}
-	body, err := jsonx.Marshal(out)
-	if err != nil {
-		return nil, 0, err
-	}
-	return chathistory.Apply(out, body, limit, nil)
+	return limits.Marshal(out, nil)
 }
 
 // ChatHeaders builds the outbound headers of one chat attempt. The desktop

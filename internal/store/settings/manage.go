@@ -376,13 +376,7 @@ func (s *Store) SetUpstream(patch map[string]any) (UpstreamConfig, error) {
 				return UpstreamConfig{}, fmt.Errorf("%s cannot be more than a day", k)
 			}
 			clean[k] = n
-		case codeArtsHistoryLimitKey, raccoonHistoryLimitKey, mistralHistoryLimitKey:
-			n, ok := parseHistoryLimit(v)
-			if !ok {
-				return UpstreamConfig{}, fmt.Errorf("%s must be a number between 0 and %d", k, maxHistoryLimitMiB)
-			}
-			clean[k] = n
-		case mistralH2EnabledKey:
+		case mistralH2EnabledKey, "history_report_removed_tokens":
 			b, ok := v.(bool)
 			if !ok {
 				return UpstreamConfig{}, fmt.Errorf("%s must be a boolean", k)
@@ -413,7 +407,32 @@ func (s *Store) SetUpstream(patch map[string]any) (UpstreamConfig, error) {
 			}
 			clean[k] = strings.TrimSpace(str)
 		default:
-			return UpstreamConfig{}, fmt.Errorf("unknown upstream setting %q", k)
+			channel, mib := strings.CutSuffix(k, "_history_limit_mib")
+			if !mib {
+				var tokens bool
+				channel, tokens = strings.CutSuffix(k, "_history_limit_tokens")
+				if !tokens {
+					return UpstreamConfig{}, fmt.Errorf("unknown upstream setting %q", k)
+				}
+			}
+			if !realm.IsBuiltIn(channel) {
+				if _, ok := s.CustomChannel(channel); !ok {
+					return UpstreamConfig{}, fmt.Errorf("unknown channel %q", channel)
+				}
+			}
+			if mib {
+				n, ok := parseHistoryLimit(v)
+				if !ok {
+					return UpstreamConfig{}, fmt.Errorf("%s must be a number between 0 and %d", k, maxHistoryLimitMiB)
+				}
+				clean[k] = n
+			} else {
+				n, ok := parseHistoryTokens(v)
+				if !ok {
+					return UpstreamConfig{}, fmt.Errorf("%s must be a non-negative token count, e.g. 128k", k)
+				}
+				clean[k] = n
+			}
 		}
 	}
 	err := s.Update(func(d Doc) error {

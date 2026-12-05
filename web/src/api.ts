@@ -597,6 +597,9 @@ export interface SettingsView {
     codearts_history_limit_mib: number
     raccoon_history_limit_mib: number
     mistral_history_limit_mib?: number
+    [key: `${string}_history_limit_mib`]: number | undefined
+    [key: `${string}_history_limit_tokens`]: number | undefined
+    history_report_removed_tokens?: boolean
     mistral_h2_enabled?: boolean
     mistral_h2_conns?: number
     device_token_set: boolean

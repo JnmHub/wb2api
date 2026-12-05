@@ -36,6 +36,7 @@ import (
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
+	"wb2api/internal/upstream/chathistory"
 	"wb2api/internal/upstream/codearts"
 	"wb2api/internal/upstream/identity"
 	"wb2api/internal/usageest"
@@ -385,14 +386,18 @@ type request struct {
 	// mistralOut caches prepared wire bodies per (wireModel, activeScope) so
 	// key failovers within one turn do not re-sanitize/re-marshal large bodies.
 	mistralOut map[string]outbound
-	stream              bool
-	keyID               string
+	// Freeze truncation and its client usage policy across retries/tool rounds.
+	historyChannel string
+	historyLimits  chathistory.Limits
+	historyReport  bool
+	stream         bool
+	keyID          string
 	// isProbe marks a panel account test. A probe is a connectivity check with
 	// a one word message: it must not pay for the operator's prompt injection,
 	// and a multi-kilobyte preset must never decide whether an account is
 	// healthy.
-	isProbe bool
-	realm   string
+	isProbe             bool
+	realm               string
 	sessionKey          string
 	unscopedSessionKey  string
 	affinityObservation pool.AffinityObservation
@@ -423,8 +428,9 @@ type request struct {
 }
 
 type encoded struct {
-	plain []byte
-	gz    []byte
+	removed int
+	plain   []byte
+	gz      []byte
 }
 
 func (h *Handler) promptText(cfg settings.PromptConfig) string {
@@ -486,6 +492,7 @@ func (h *Handler) reshape(q *request) {
 		},
 	})
 	q.enc = map[string]*encoded{}
+	q.mistralOut = nil
 }
 
 // channelPayload applies per-channel system-prompt sanitization and inline
@@ -538,13 +545,13 @@ func gzipBytes(b []byte) []byte {
 // bodyFor returns the encoded body for an identity: the official CLI drops a few
 // fields and adds cache_retention, and the CLI and VSCode identities gzip. Each
 // variant is encoded (and compressed) once per request, not once per attempt.
-func (q *request) bodyFor(product string) (*encoded, bool) {
+func (q *request) bodyFor(product string, limits chathistory.Limits) (*encoded, bool, error) {
 	variant := "plain"
 	if product == identity.ProductCLI {
 		variant = "cli"
 	}
 	if e, ok := q.enc[variant]; ok {
-		return e, product != identity.ProductDesktop
+		return e, product != identity.ProductDesktop, nil
 	}
 	obj := q.shaped
 	if variant == "cli" {
@@ -554,13 +561,16 @@ func (q *request) bodyFor(product string) (*encoded, bool) {
 		}
 		obj.Set("cache_retention", identity.CLICacheRetention)
 	}
-	b, err := jsonx.Marshal(obj)
-	if err != nil {
-		b = []byte("{}")
+	if variant != "cli" && limits != (chathistory.Limits{}) {
+		obj = obj.Clone()
 	}
-	e := &encoded{plain: b}
+	b, removed, err := limits.Marshal(obj, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	e := &encoded{plain: b, removed: removed}
 	q.enc[variant] = e
-	return e, product != identity.ProductDesktop
+	return e, product != identity.ProductDesktop, nil
 }
 
 func (e *encoded) wire(gz bool) []byte {

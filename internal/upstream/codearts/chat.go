@@ -123,6 +123,10 @@ func PrepareBodyWithHistoryLimit(shaped *jsonx.Obj, model, chatID string, limit 
 
 // PrepareBodyWithHistoryAccounting also estimates the input tokens removed by the history limit.
 func PrepareBodyWithHistoryAccounting(shaped *jsonx.Obj, model, chatID string, limit int) ([]byte, *ToolNameMap, int64, int, error) {
+	return PrepareLimited(shaped, model, chatID, chathistory.Limits{Bytes: limit})
+}
+
+func PrepareLimited(shaped *jsonx.Obj, model, chatID string, limits chathistory.Limits) ([]byte, *ToolNameMap, int64, int, error) {
 	if shaped == nil {
 		return nil, nil, 0, 0, errors.New("messages must be an array")
 	}
@@ -181,14 +185,13 @@ func PrepareBodyWithHistoryAccounting(shaped *jsonx.Obj, model, chatID string, l
 		out.Set("chat_id", chatID)
 		out.Set("prompt_cache_key", chatID)
 	}
-	body, err := jsonx.Marshal(out)
-	if err == nil && limit == 0 && len(body) >= reasoningTrimThreshold && trimHistoricalReasoning(out) {
+	body, removedPromptTokens, err := limits.Marshal(out, names.RestoreName)
+	if err == nil && limits == (chathistory.Limits{}) && len(body) >= reasoningTrimThreshold && trimHistoricalReasoning(out) {
 		body, err = jsonx.Marshal(out)
 	}
 	if err != nil {
 		return body, names, budget, 0, err
 	}
-	body, removedPromptTokens, err := chathistory.Apply(out, body, limit, names.RestoreName)
 	return body, names, budget, removedPromptTokens, err
 }
 

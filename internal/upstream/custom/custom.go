@@ -22,6 +22,7 @@ import (
 
 	"wb2api/internal/jsonx"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/chathistory"
 	"wb2api/internal/upstream/identity"
 	"wb2api/internal/upstream/mistral"
 )
@@ -239,8 +240,13 @@ func ChatHeaders(key, requestID string, overrides map[string]string) identity.He
 // serialization pass, optionally enforcing maxImages by trimming the oldest
 // images in messages directly on the ordered jsonx tree.
 func PrepareBody(payload *jsonx.Obj, model string, maxImages int) ([]byte, error) {
+	body, _, err := PrepareLimited(payload, model, maxImages, chathistory.Limits{})
+	return body, err
+}
+
+func PrepareLimited(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits) ([]byte, int, error) {
 	if payload == nil {
-		return nil, errors.New("empty request body")
+		return nil, 0, errors.New("empty request body")
 	}
 	out := payload.Clone()
 	if m := strings.TrimSpace(model); m != "" {
@@ -251,7 +257,7 @@ func PrepareBody(payload *jsonx.Obj, model string, maxImages int) ([]byte, error
 			out.Set("messages", trimObjImages(msgs, maxImages))
 		}
 	}
-	return jsonx.Marshal(out)
+	return limits.Marshal(out, nil)
 }
 
 // trimObjImages drops the oldest image parts exceeding limit across messages

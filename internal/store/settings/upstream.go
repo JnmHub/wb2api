@@ -150,6 +150,34 @@ func parseHistoryLimit(v any) (float64, bool) {
 	return size, true
 }
 
+// HistoryLimits reads both channel limits from the same settings snapshot.
+// The MiB keys are the original provider-specific keys, including on upgrade.
+func (s *Store) HistoryLimits(channel string) (mib float64, tokens int, report bool) {
+	g, _ := s.View()["upstream"].(map[string]any)
+	mib, _ = parseHistoryLimit(g[channel+"_history_limit_mib"])
+	tokens = intOf(g[channel+"_history_limit_tokens"])
+	report, _ = g["history_report_removed_tokens"].(bool)
+	return
+}
+
+func parseHistoryTokens(v any) (int, bool) {
+	const maximum = 1<<31 - 1
+	if text, ok := v.(string); ok {
+		text = strings.ToLower(strings.TrimSpace(text))
+		digits, kilo := strings.CutSuffix(text, "k")
+		n, err := strconv.ParseUint(digits, 10, 31)
+		if kilo {
+			n *= 1000
+		}
+		return int(n), err == nil && n <= maximum
+	}
+	n, ok := numberFloat(v)
+	if i, isInt := v.(int); isInt {
+		n, ok = float64(i), true
+	}
+	return int(n), ok && n >= 0 && n <= maximum && n == float64(int(n))
+}
+
 func positiveInt(v any, def int) int {
 	switch t := v.(type) {
 	case bool:
@@ -216,7 +244,7 @@ func (s *Store) UpstreamConfig() UpstreamConfig {
 type PromptRule struct {
 	ID    string `json:"id"`
 	Name  string `json:"name,omitempty"`
-	Realm string `json:"realm"`  // channel id, or "" / "*" for global
+	Realm string `json:"realm"`           // channel id, or "" / "*" for global
 	Model string `json:"model,omitempty"` // empty = all models; supports glob patterns
 	// Key is an API key id (not the secret). Empty means every key, which is
 	// the default the panel offers. A non-empty value makes the rule apply only
@@ -235,8 +263,8 @@ type PromptRule struct {
 	// Fine-grained Agent cleanup controls (only applied when Mode == "custom").
 	// Nil booleans default to true so existing custom rules safely strip Agent
 	// boilerplate while preserving user-authored AGENTS.md / CLAUDE.md files.
-	StripAgentUser  *bool  `json:"strip_agent_user,omitempty"`
-	KeepProjectDocs *bool  `json:"keep_project_docs,omitempty"`
+	StripAgentUser  *bool `json:"strip_agent_user,omitempty"`
+	KeepProjectDocs *bool `json:"keep_project_docs,omitempty"`
 	// ToolsMode controls how tools[] definitions are handled in custom mode:
 	// "keep" (default), "compact" (shorten bloated Agent descriptions), or
 	// "strip" (drop tools/tool_choice completely).

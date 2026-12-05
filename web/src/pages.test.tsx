@@ -164,8 +164,8 @@ describe('SettingsPage', () => {
   })
 
   it.each([
-    ['CodeArts 历史裁剪阈值', 'codearts_history_limit_mib', '小浣熊历史裁剪阈值', 'raccoon_history_limit_mib'],
-    ['小浣熊历史裁剪阈值', 'raccoon_history_limit_mib', 'CodeArts 历史裁剪阈值', 'codearts_history_limit_mib'],
+    ['CodeArts 历史裁剪阈值', 'codearts_history_limit_mib', '小浣熊 历史裁剪阈值', 'raccoon_history_limit_mib'],
+    ['小浣熊 历史裁剪阈值', 'raccoon_history_limit_mib', 'CodeArts 历史裁剪阈值', 'codearts_history_limit_mib'],
   ])('saves the fractional value for %s independently', async (label, key, otherLabel, otherKey) => {
     window.sessionStorage.clear()
     const upstream = { ...settings.upstream, [otherKey]: 2 }

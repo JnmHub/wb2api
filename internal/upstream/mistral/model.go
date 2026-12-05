@@ -662,18 +662,18 @@ func normalizeBody(payload *jsonx.Obj, model string, clone bool) *jsonx.Obj {
 // PrepareBody renders the wire body of one attempt: the thinking fields are
 // normalised, then the history window is trimmed to the account's byte limit.
 func PrepareBody(payload *jsonx.Obj, model string, historyLimit int) ([]byte, int, error) {
-	return prepareBody(payload, model, historyLimit, true)
+	return prepareBody(payload, model, chathistory.Limits{Bytes: historyLimit}, true)
 }
 
 // PrepareBodyOwned is like PrepareBody for callers that already own a freshly
 // cloned top-level payload, avoiding a redundant shallow Clone on the hot path.
 // Nested messages/tools slices are still copied on write by sanitizeRequest and
 // TrimImagesCopy so shared nested structures are never mutated.
-func PrepareBodyOwned(payload *jsonx.Obj, model string, historyLimit int) ([]byte, int, error) {
-	return prepareBody(payload, model, historyLimit, false)
+func PrepareBodyOwned(payload *jsonx.Obj, model string, limits chathistory.Limits) ([]byte, int, error) {
+	return prepareBody(payload, model, limits, false)
 }
 
-func prepareBody(payload *jsonx.Obj, model string, historyLimit int, cloneTop bool) ([]byte, int, error) {
+func prepareBody(payload *jsonx.Obj, model string, limits chathistory.Limits, cloneTop bool) ([]byte, int, error) {
 	norm := normalizeBody(payload, model, cloneTop)
 	if norm == nil {
 		return nil, 0, ErrEmptyBody
@@ -687,18 +687,7 @@ func prepareBody(payload *jsonx.Obj, model string, historyLimit int, cloneTop bo
 			norm.Set("messages", trimmed)
 		}
 	}
-	body, err := jsonx.Marshal(norm)
-	if err != nil {
-		return nil, 0, err
-	}
-	if historyLimit <= 0 {
-		return body, 0, nil
-	}
-	out, removed, err := chathistory.Apply(norm, body, historyLimit, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	return out, removed, nil
+	return limits.Marshal(norm, nil)
 }
 
 // OutboundReasoning reports the reasoning level the body actually asks for,

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,10 +12,66 @@ import (
 	"testing"
 	"time"
 
+	"wb2api/internal/jsonx"
 	"wb2api/internal/pool"
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/store/settings"
+	"wb2api/internal/upstream/identity"
 )
+
+func TestHistoryLimitsOnWorkBuddyAndCustomWire(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	if _, err := st.SaveCustomChannel(settings.CustomChannel{ID: "example", Name: "Example", Enabled: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	h := Handler{Settings: st}
+	for _, channel := range []string{realm.CN, realm.Intl, "example"} {
+		for _, mode := range []string{"tokens", "mib"} {
+			t.Run(channel+"/"+mode, func(t *testing.T) {
+				patch := map[string]any{channel + "_history_limit_tokens": 0, channel + "_history_limit_mib": 0}
+				if mode == "tokens" {
+					patch[channel+"_history_limit_tokens"] = 6
+				} else {
+					patch[channel+"_history_limit_mib"] = 0.00001
+				}
+				if _, err := st.SetUpstream(patch); err != nil {
+					t.Fatal(err)
+				}
+				p, err := jsonx.UnmarshalObj([]byte(`{"messages":[{"role":"user","content":"一二三四五"},{"role":"assistant","content":"ok"},{"role":"user","content":"最新"}]}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := request{model: "model", realm: channel, payload: p, shaped: p, enc: map[string]*encoded{}}
+				out := h.buildOutbound(&q, &accounts.Record{Realm: channel}, identity.ProductCLI)
+				if out.err != nil || out.removedPromptTokens != 0 {
+					t.Fatalf("unexpected result %v / %d", out.err, out.removedPromptTokens)
+				}
+				wire := out.body
+				if channel != "example" {
+					r, err := gzip.NewReader(bytes.NewReader(wire))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer r.Close()
+					wire, err = io.ReadAll(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				var doc struct{ Messages []struct{ Content string } }
+				want := "最新"
+				if mode == "tokens" {
+					want = "一二三"
+				}
+				if err := json.Unmarshal(wire, &doc); err != nil || len(doc.Messages) != 1 || doc.Messages[0].Content != want {
+					t.Fatalf("unexpected wire %s", wire)
+				}
+			})
+		}
+	}
+}
 
 func TestTrimmedChatReportsOriginalUsageAndPreservesDetails(t *testing.T) {
 	const usage = `{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17,` +
@@ -77,7 +134,13 @@ func TestTrimmedChatReportsOriginalUsageAndPreservesDetails(t *testing.T) {
 					events = e.events
 					outbound = func() []byte { return <-received }
 				}
-				if _, err := h.Settings.SetUpstream(map[string]any{provider.name + "_history_limit_mib": 1}); err != nil {
+				// Exercise both accounting modes on both response paths.
+				report := (provider.name == realm.CodeArts) == stream
+				patch := map[string]any{provider.name + "_history_limit_mib": 1}
+				if report {
+					patch["history_report_removed_tokens"] = true
+				}
+				if _, err := h.Settings.SetUpstream(patch); err != nil {
 					t.Fatal(err)
 				}
 				body := fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"messages":[`+
@@ -122,6 +185,12 @@ func TestTrimmedChatReportsOriginalUsageAndPreservesDetails(t *testing.T) {
 						continue
 					}
 					seen++
+					if !report {
+						if !reflect.DeepEqual(payload.Usage, wantUsage) {
+							t.Fatalf("default usage changed: %#v", payload.Usage)
+						}
+						continue
+					}
 					prompt, promptOK := payload.Usage["prompt_tokens"].(float64)
 					total, totalOK := payload.Usage["total_tokens"].(float64)
 					if !promptOK || !totalOK || prompt <= 12 || total != prompt+5 || payload.Usage["input_tokens_estimated"] != true {

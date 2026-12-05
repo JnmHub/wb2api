@@ -153,11 +153,11 @@ func (s *Settings) snapshot() map[string]any {
 		inflightDefaults[r] = settings.BuiltInDefaultInflight(r, globalFallback)
 	}
 	out := map[string]any{
-		"realm":                map[string]any{"current": s.Realm.Get(), "options": realm.AllRealms()},
-		"custom_channels":      customChannels,
-		"runtime":              s.Store.RuntimeConfig(),
-		"runtime_defaults":     s.Store.RuntimeDefaults(),
-		"redis_connected":      s.HasRedis,
+		"realm":            map[string]any{"current": s.Realm.Get(), "options": realm.AllRealms()},
+		"custom_channels":  customChannels,
+		"runtime":          s.Store.RuntimeConfig(),
+		"runtime_defaults": s.Store.RuntimeDefaults(),
+		"redis_connected":  s.HasRedis,
 		"channel_inflight": map[string]any{
 			"overrides": inflightOverrides,
 			"effective": inflightEffective,
@@ -241,6 +241,13 @@ func (s *Settings) snapshot() map[string]any {
 			})
 		}
 		out["catalog"] = status
+	}
+	upView := out["upstream"].(map[string]any)
+	for _, channel := range realm.AllRealms() {
+		mib, tokens, report := s.Store.HistoryLimits(channel)
+		upView[channel+"_history_limit_mib"] = mib
+		upView[channel+"_history_limit_tokens"] = tokens
+		upView["history_report_removed_tokens"] = report
 	}
 	return out
 }

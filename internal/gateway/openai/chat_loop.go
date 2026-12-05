@@ -22,6 +22,7 @@ import (
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
+	"wb2api/internal/upstream/chathistory"
 	"wb2api/internal/upstream/codearts"
 	"wb2api/internal/upstream/custom"
 	"wb2api/internal/upstream/identity"
@@ -1019,6 +1020,20 @@ func historyLimitBytes(mib float64) int {
 
 // buildOutbound renders the body of one attempt for the account's channel.
 func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string) outbound {
+	if q.historyChannel != rec.Realm && h.Settings != nil {
+		mib, tokens, enabled := h.Settings.HistoryLimits(rec.Realm)
+		q.historyChannel = rec.Realm
+		q.historyLimits = chathistory.Limits{Bytes: historyLimitBytes(mib), Tokens: tokens}
+		q.historyReport = enabled
+	}
+	out := h.buildLimitedOutbound(q, rec, product, q.historyLimits)
+	if !q.historyReport {
+		out.removedPromptTokens = 0
+	}
+	return out
+}
+
+func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product string, limits chathistory.Limits) outbound {
 	if realm.IsCustom(rec.Realm) {
 		if strings.TrimSpace(q.model) == "" {
 			return outbound{err: fmt.Errorf("model is required on custom channel %s", rec.Realm)}
@@ -1028,11 +1043,11 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 			maxImages = ch.MaxImagesFor(q.model)
 		}
 		payload := h.channelPayload(q, rec.Realm)
-		body, err := custom.PrepareBody(payload, q.model, maxImages)
+		body, removed, err := custom.PrepareLimited(payload, q.model, maxImages, limits)
 		if err != nil {
 			return outbound{err: err}
 		}
-		return outbound{body: body}
+		return outbound{body: body, removedPromptTokens: removed}
 	}
 	if realm.IsMistral(rec.Realm) {
 		// Mistral is a plain OpenAI endpoint: no WorkBuddy shaping, no gzip.
@@ -1054,10 +1069,6 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 			if cached, ok := q.mistralOut[cacheKey]; ok {
 				return cached
 			}
-		}
-		limit := 0
-		if h.Settings != nil {
-			limit = historyLimitBytes(h.Settings.UpstreamConfig().MistralHistoryLimitMiB)
 		}
 		basePayload := h.channelPayload(q, rec.Realm)
 		if basePayload == nil {
@@ -1082,7 +1093,7 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		} else {
 			payload.Delete(mistral.MetadataKey)
 		}
-		body, removedPromptTokens, err := mistral.PrepareBodyOwned(payload, wireModel, limit)
+		body, removedPromptTokens, err := mistral.PrepareBodyOwned(payload, wireModel, limits)
 		if err != nil {
 			return outbound{err: err}
 		}
@@ -1098,18 +1109,16 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		if !ok {
 			return outbound{err: fmt.Errorf("model %q is not available on the raccoon channel", q.model)}
 		}
-		limit := 0
 		var budget raccoon.BudgetPolicy
 		if h.Settings != nil {
 			up := h.Settings.UpstreamConfig()
-			limit = historyLimitBytes(up.RaccoonHistoryLimitMiB)
 			budget = raccoon.BudgetPolicy{
 				MinMaxTokens:     up.RaccoonDeepSeekMinMaxTokens,
 				DefaultLowEffort: up.RaccoonDeepSeekDefaultLowEffort,
 			}
 		}
 		payload := h.channelPayload(q, rec.Realm)
-		body, removedPromptTokens, err := raccoon.PrepareBodyWithOptions(payload, wireModel, limit, budget)
+		body, removedPromptTokens, err := raccoon.PrepareLimited(payload, wireModel, limits, budget)
 		if err != nil {
 			return outbound{err: err}
 		}
@@ -1128,18 +1137,17 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 				payload.Set("max_tokens", n)
 			}
 		}
-		limit := 0
-		if h.Settings != nil {
-			limit = historyLimitBytes(h.Settings.UpstreamConfig().CodeArtsHistoryLimitMiB)
-		}
-		body, names, maxTokens, removedPromptTokens, err := codearts.PrepareBodyWithHistoryAccounting(payload, wire, identity.ConversationIDFor(rec.UID, q.sessionKey), limit)
+		body, names, maxTokens, removedPromptTokens, err := codearts.PrepareLimited(payload, wire, identity.ConversationIDFor(rec.UID, q.sessionKey), limits)
 		if err != nil {
 			return outbound{err: err}
 		}
 		return outbound{body: body, names: names, maxTokens: maxTokens, removedPromptTokens: removedPromptTokens}
 	}
-	enc, gz := q.bodyFor(product)
-	return outbound{body: enc.wire(gz), plain: enc.plain, gz: gz}
+	enc, gz, err := q.bodyFor(product, limits)
+	if err != nil {
+		return outbound{err: err}
+	}
+	return outbound{body: enc.wire(gz), plain: enc.plain, gz: gz, removedPromptTokens: enc.removed}
 }
 
 // chatHeaders builds the outbound headers of one attempt for the account's

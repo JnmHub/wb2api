@@ -112,6 +112,13 @@ func TestUpstreamHistoryLimitSettings(t *testing.T) {
 	}
 	code, out := f.do(t, http.MethodGet, path, "")
 	checkSnapshot(code, out, 0, 0)
+	if out["upstream"].(map[string]any)["history_report_removed_tokens"] != false {
+		t.Fatal("accounting must default off")
+	}
+	code, out = f.do(t, http.MethodPatch, path, `{"upstream":{"intl_history_limit_tokens":"128k","history_report_removed_tokens":true}}`)
+	if code != 200 || out["upstream"].(map[string]any)["intl_history_limit_tokens"] != 128000.0 {
+		t.Fatalf("token limit: %d %#v", code, out["upstream"])
+	}
 	code, out = f.do(t, http.MethodPatch, path, `{"upstream":{"codearts_history_limit_mib":0.8}}`)
 	checkSnapshot(code, out, 0.8, 0)
 	code, out = f.do(t, http.MethodPatch, path, `{"upstream":{"raccoon_history_limit_mib":0.75}}`)

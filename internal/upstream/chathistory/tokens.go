@@ -15,31 +15,41 @@ func removedTokens(messages []any, restoreName func(string) string) int {
 		if role == "system" || role == "developer" {
 			continue
 		}
-		var text promptText
-		content, _ := objGet(msg, "content")
-		text.addContent(content, restoreName)
-		for _, field := range []string{"name", "tool_call_id", "reasoning_content", "refusal"} {
-			value, _ := objStr(msg, field)
-			if field == "name" && restoreName != nil {
-				value = restoreName(value)
-			}
-			text.add(value)
-		}
-		if fn, ok := objGet(msg, "function_call"); ok {
-			text.addFunction(fn, "arguments", restoreName)
-		}
-		raw, _ := objGet(msg, "tool_calls")
-		calls, _ := raw.([]any)
-		for _, call := range calls {
-			id, _ := objStr(call, "id")
-			text.add(id)
-			fn, _ := objGet(call, "function")
-			text.addFunction(fn, "arguments", restoreName)
-		}
-		const messageFramingTokens = 3
-		total += messageFramingTokens + text.tokens()
+		total += messageTokens(msg, restoreName)
 	}
 	return total
+}
+
+func messageTokens(msg any, restoreName func(string) string) int {
+	text := messageMetadata(msg, restoreName)
+	content, _ := objGet(msg, "content")
+	text.addContent(content, restoreName)
+	return messageFramingTokens + text.tokens()
+}
+
+const messageFramingTokens = 3
+
+func messageMetadata(msg any, restoreName func(string) string) promptText {
+	var text promptText
+	for _, field := range []string{"name", "tool_call_id", "reasoning_content", "refusal"} {
+		value, _ := objStr(msg, field)
+		if field == "name" && restoreName != nil {
+			value = restoreName(value)
+		}
+		text.add(value)
+	}
+	if fn, ok := objGet(msg, "function_call"); ok {
+		text.addFunction(fn, "arguments", restoreName)
+	}
+	raw, _ := objGet(msg, "tool_calls")
+	calls, _ := raw.([]any)
+	for _, call := range calls {
+		id, _ := objStr(call, "id")
+		text.add(id)
+		fn, _ := objGet(call, "function")
+		text.addFunction(fn, "arguments", restoreName)
+	}
+	return text
 }
 
 // Match the gateway's rough text estimate, one token per Han character and

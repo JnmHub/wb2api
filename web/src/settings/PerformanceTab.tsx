@@ -3,6 +3,7 @@ import { Button, Card, Col, Input, InputNumber, Row, Space, Typography } from 'a
 import type { SettingsView } from '../api'
 import { ConcurrencySection } from './ConcurrencySection'
 import { RuntimeTuningSection } from './RuntimeTuningSection'
+import { HistorySection } from './HistorySection'
 import { useSaveSettings } from './hooks'
 
 const limitInfo: Record<string, { label: string; hint: string; unit: string }> = {
@@ -53,8 +54,6 @@ function UpstreamTimeoutsSection({ s }: { s: SettingsView }) {
     setHdr(String(s.upstream.header_timeout_seconds))
     setIdle(String(s.upstream.idle_timeout_seconds))
   }, [s.upstream.header_timeout_seconds, s.upstream.idle_timeout_seconds])
-  const [codeArtsHistoryLimit, setCodeArtsHistoryLimit] = useState<number | undefined>()
-  const [raccoonHistoryLimit, setRaccoonHistoryLimit] = useState<number | undefined>()
   const [token, setToken] = useState('')
   const [tokenFile, setTokenFile] = useState(s.upstream.device_token_file)
   const [credits, setCredits] = useState(String(s.credits_refresh_hours))
@@ -65,12 +64,10 @@ function UpstreamTimeoutsSection({ s }: { s: SettingsView }) {
     device_token_file: tokenFile,
   }
   if (token) upstream.device_token = token
-  if (codeArtsHistoryLimit !== undefined) upstream.codearts_history_limit_mib = codeArtsHistoryLimit
-  if (raccoonHistoryLimit !== undefined) upstream.raccoon_history_limit_mib = raccoonHistoryLimit
 
   return (
     <Card
-      title="上游超时、历史裁剪与设备 Token"
+      title="上游超时与设备 Token"
       extra={
         <Button
           type="primary"
@@ -81,12 +78,6 @@ function UpstreamTimeoutsSection({ s }: { s: SettingsView }) {
               {
                 upstream,
                 credits_refresh_hours: Number(credits),
-              },
-              {
-                onSuccess: () => {
-                  setCodeArtsHistoryLimit((current) => (current === codeArtsHistoryLimit ? undefined : current))
-                  setRaccoonHistoryLimit((current) => (current === raccoonHistoryLimit ? undefined : current))
-                },
               },
             )
             setToken('')
@@ -119,38 +110,6 @@ function UpstreamTimeoutsSection({ s }: { s: SettingsView }) {
         <Col xs={24} md={12}>
           <Typography.Text type="secondary">或设备 Token 文件路径</Typography.Text>
           <Input value={tokenFile} onChange={(e) => setTokenFile(e.target.value)} />
-        </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">CodeArts 历史裁剪阈值（MiB，0 = 关闭）</Typography.Text>
-          <InputNumber
-            min={0}
-            max={1024}
-            step={0.1}
-            style={{ width: '100%' }}
-            value={codeArtsHistoryLimit ?? s.upstream.codearts_history_limit_mib ?? 0}
-            onChange={(v) => setCodeArtsHistoryLimit(v ?? 0)}
-            aria-label="CodeArts 历史裁剪阈值"
-            aria-describedby="codearts-history-limit-hint"
-          />
-          <Typography.Text id="codearts-history-limit-hint" type="secondary">
-            从最旧的完整轮次开始裁剪，保留系统提示、当前轮及其工具链和工具定义。保留内容仍超过阈值时继续转发。
-          </Typography.Text>
-        </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">小浣熊历史裁剪阈值（MiB，0 = 关闭）</Typography.Text>
-          <InputNumber
-            min={0}
-            max={1024}
-            step={0.1}
-            style={{ width: '100%' }}
-            value={raccoonHistoryLimit ?? s.upstream.raccoon_history_limit_mib ?? 0}
-            onChange={(v) => setRaccoonHistoryLimit(v ?? 0)}
-            aria-label="小浣熊历史裁剪阈值"
-            aria-describedby="raccoon-history-limit-hint"
-          />
-          <Typography.Text id="raccoon-history-limit-hint" type="secondary">
-            从最旧的完整轮次开始裁剪，保留系统提示、当前轮及其工具链和工具定义。保留内容仍超过阈值时继续转发。
-          </Typography.Text>
         </Col>
       </Row>
       {save.isError && <Typography.Text type="danger" style={{ display: 'block', marginTop: 8 }}>{String(save.error)}</Typography.Text>}
@@ -193,6 +152,7 @@ export default function PerformanceTab({ s }: { s: SettingsView }) {
       <ConcurrencySection s={s} />
       <RuntimeTuningSection s={s} />
       <UpstreamTimeoutsSection s={s} />
+      <HistorySection s={s} />
       <Card title="限额与调度偏好">
         <Typography.Paragraph type="secondary">每项有一个全局值和可选的区域覆盖（留空 = 继承全局）。修改立即生效。</Typography.Paragraph>
         <div className="limits">
