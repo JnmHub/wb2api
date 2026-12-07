@@ -226,6 +226,19 @@ func flattenMistralRawDelta(delta rawObj) bool {
 		typ, _ := part["type"].(string)
 		switch strings.ToLower(strings.TrimSpace(typ)) {
 		case "thinking", "reasoning":
+			if segments, ok := part["thinking"].([]any); ok {
+				before := reasoning.Len()
+				for _, segment := range segments {
+					block, _ := segment.(map[string]any)
+					if block["type"] == "text" {
+						text, _ := block["text"].(string)
+						reasoning.WriteString(text)
+					}
+				}
+				if reasoning.Len() > before {
+					continue
+				}
+			}
 			reasoning.WriteString(firstNonEmptyString(part, "thinking", "reasoning", "text", "content"))
 		case "text", "output_text":
 			answer.WriteString(firstNonEmptyString(part, "text", "content"))

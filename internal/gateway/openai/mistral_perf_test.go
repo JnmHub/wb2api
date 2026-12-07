@@ -41,11 +41,12 @@ func TestMistralDeepSeekSkipsInlineReasoningWrapper(t *testing.T) {
 func TestMistralInlineStreamAndAggregateParity(t *testing.T) {
 	const literalToolTag = `<tool_call>{"name":"demo","arguments":{}}</tool_call>`
 	for _, tc := range []struct {
-		name  string
-		model string
+		name     string
+		model    string
+		thinking string
 	}{
-		{name: "deepseek_alias", model: "deepseek-v4.1-flash-1017"},
-		{name: "glm_typed_content", model: "zai-glm-5-3"},
+		{name: "deepseek_alias", model: "deepseek-v4.1-flash-1017", thinking: `[{"type":"text","text":"先"},{"type":"text","text":"思考"}]`},
+		{name: "glm_typed_content", model: "zai-glm-5-3", thinking: `"先思考"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, stream := range []bool{true, false} {
@@ -53,7 +54,7 @@ func TestMistralInlineStreamAndAggregateParity(t *testing.T) {
 					up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set("Content-Type", "text/event-stream")
 						frames := []string{
-							`{"id":"m1","object":"chat.completion.chunk","created":1795955984,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":"先思考"},{"type":"text","text":"第一段"}]},"finish_reason":null}],"p":"pad1"}`,
+							fmt.Sprintf(`{"id":"m1","object":"chat.completion.chunk","created":1795955984,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":%s},{"type":"text","text":"第一段"}]},"finish_reason":null}],"p":"pad1"}`, tc.thinking),
 							fmt.Sprintf(`{"id":"m1","object":"chat.completion.chunk","created":1795955984,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":%q},"finish_reason":null}],"p":"pad2"}`, literalToolTag),
 							`{"id":"m1","object":"chat.completion.chunk","created":1795955984,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":"结束"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":26,"total_tokens":43},"p":"pad3"}`,
 						}
