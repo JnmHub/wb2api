@@ -75,7 +75,7 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 		"used_pct":     round2(vibeWallet.UsedPct),
 		"payg_enabled": vibeWallet.Payg,
 		"official":     vibeWallet.Official,
-		"exhausted":    !vibeWallet.Payg && vibeWallet.LeftUSD <= 0,
+		"exhausted":    vibeWallet.Exhausted(),
 	}
 	out["api"] = map[string]any{
 		"face_usd":     round2(apiWallet.FaceUSD),
@@ -84,7 +84,7 @@ func mistralBudgetView(rec *accounts.Record, now time.Time) map[string]any {
 		"used_pct":     round2(apiWallet.UsedPct),
 		"payg_enabled": apiWallet.Payg,
 		"official":     apiWallet.Official,
-		"exhausted":    !apiWallet.Payg && apiWallet.LeftUSD <= 0,
+		"exhausted":    apiWallet.Exhausted(),
 	}
 	out["total_face_usd"] = round2(vibeWallet.FaceUSD + apiWallet.FaceUSD)
 	out["total_left_usd"] = round2(vibeWallet.LeftUSD + apiWallet.LeftUSD)

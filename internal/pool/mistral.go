@@ -41,10 +41,11 @@ func MistralKeyUsable(rec *accounts.Record) bool {
 	if mistral.RejectedReason(rec) != "" {
 		return false
 	}
-	if left, ok := mistral.RemainingUSD(rec); ok && left <= 0 {
-		return false
+	vibe, studio := mistral.DualWalletState(rec)
+	if MistralScope(rec) == mistral.ScopeStudio {
+		return !studio.Exhausted()
 	}
-	return true
+	return !vibe.Exhausted()
 }
 
 // MistralScope is the budget a mistral record spends from.

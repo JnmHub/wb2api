@@ -131,3 +131,37 @@ func TestSharedMistralWalletRefillLiftsBalanceCooldown(t *testing.T) {
 		t.Fatal("positive peer wallet should release the exhausted key")
 	}
 }
+
+func TestMistralDualWalletCooling(t *testing.T) {
+	now := time.Now()
+	key := mistral.AdoptKey(&accounts.Record{UID: "dual", Realm: realm.Mistral, Enabled: true}, "mstrl_test_wallet_key", mistral.ScopeStudio, 30)
+	snap := &mistral.BudgetSnapshot{
+		Vibe: &mistral.BudgetDetail{InitialBudget: 300, UsedUSD: 300, UsagePercentage: 100},
+		API:  &mistral.BudgetDetail{InitialBudget: 30, UsedUSD: 30, UsagePercentage: 100},
+	}
+	spent := mistral.ApplyBudgetSnapshot(key, snap, now)
+	// Old local spend may lag the official balance after a restart.
+	spent = mistral.WithMistralFields(spent, func(fields map[string]any) { fields["usedUsd"] = 0.0 })
+	a := NewAccount(spent)
+	if a.State(now) != StatusCooling || a.Ready("", now) {
+		t.Fatal("two empty wallets must be cooling and excluded from scheduling")
+	}
+	a.SetRecord(mistral.WithRejection(spent, "HTTP 401", now))
+	if a.State(now) != StatusRestricted {
+		t.Fatal("401 must take precedence over empty wallets")
+	}
+	snap.API.RemainingUSD = 10
+	snap.API.UsedUSD = 20
+	a.SetRecord(mistral.ApplyBudgetSnapshot(key, snap, now))
+	if a.State(now) != StatusReady || !a.Ready("", now) {
+		t.Fatal("a refilled active wallet must restore service")
+	}
+	snap.API.RemainingUSD = 0
+	snap.API.UsedUSD = 30
+	payg := true
+	snap.APIPayg = &payg
+	a.SetRecord(mistral.ApplyBudgetSnapshot(key, snap, now))
+	if a.State(now) != StatusReady || !a.Ready("", now) {
+		t.Fatal("subscription PAYG must keep a zero-balance wallet usable")
+	}
+}

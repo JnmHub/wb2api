@@ -738,7 +738,10 @@ func (a *Account) UnavailableReason(model string, now time.Time) string {
 				}
 				return "Key 被上游拒绝: " + reason
 			}
-			if left, ok := mistral.RemainingUSD(rec); ok && left <= 0 {
+			if !mistral.HasAnyBudget(rec) {
+				return fmt.Sprintf("Vibe 和直连额度均已用尽（%s 刷新）", MistralNextRefresh(now).Format("2006-01-02"))
+			}
+			if !MistralKeyUsable(rec) {
 				return fmt.Sprintf("%s 额度已用尽（%s 刷新）", mistral.ScopeLabel(mistral.ScopeOfRecord(rec)),
 					MistralNextRefresh(now).Format("2006-01-02"))
 			}

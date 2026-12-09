@@ -269,10 +269,14 @@ func ApplyBudgetSnapshot(rec *accounts.Record, snap *BudgetSnapshot, now time.Ti
 			"fetched_at": now.Unix(),
 		}
 		if snap.Vibe != nil {
-			official["vibe"] = detailToMap(snap.Vibe)
+			vibe := detailToMap(snap.Vibe)
+			vibe["payg_enabled"] = snap.PaygEnabledFor(ScopeVibe)
+			official["vibe"] = vibe
 		}
 		if snap.API != nil {
-			official["api"] = detailToMap(snap.API)
+			api := detailToMap(snap.API)
+			api["payg_enabled"] = snap.PaygEnabledFor(ScopeStudio)
+			official["api"] = api
 		}
 		fields["officialBudget"] = official
 
@@ -342,6 +346,8 @@ type WalletSummary struct {
 	Official bool
 }
 
+func (w WalletSummary) Exhausted() bool { return !w.Payg && w.LeftUSD <= 0 }
+
 // DualWalletState returns both monthly wallets (vibe $300 and api/studio $30)
 // carried by a single Mistral key. Every Mistral key holds both allowances;
 // official /v1/billing/budget snapshots are used when available, with local
@@ -357,7 +363,7 @@ func DualWalletState(rec *accounts.Record) (vibe WalletSummary, api WalletSummar
 	usage := ReadUsage(rec)
 	topPayg, _ := fields["paygEnabled"].(bool)
 
-	readOfficial := func(sub map[string]any, fallbackFace float64) (WalletSummary, bool) {
+	readOfficial := func(sub map[string]any, fallbackFace float64, active bool) (WalletSummary, bool) {
 		if len(sub) == 0 {
 			return WalletSummary{}, false
 		}
@@ -379,7 +385,8 @@ func DualWalletState(rec *accounts.Record) (vibe WalletSummary, api WalletSummar
 		if !hasPct && face > 0 {
 			pct = math.Min(100, used/face*100)
 		}
-		payg := false
+		// Older snapshots stored subscription PAYG only on the active scope.
+		payg := active && topPayg
 		if b, ok := sub["payg_enabled"].(bool); ok {
 			payg = b
 		}
@@ -396,12 +403,12 @@ func DualWalletState(rec *accounts.Record) (vibe WalletSummary, api WalletSummar
 	var hasOfficialVibe, hasOfficialAPI bool
 	if official, ok := fields["officialBudget"].(map[string]any); ok {
 		if sub, ok := official["vibe"].(map[string]any); ok {
-			if w, ok := readOfficial(sub, DefaultFaceVibe); ok {
+			if w, ok := readOfficial(sub, DefaultFaceVibe, activeScope != ScopeStudio); ok {
 				vibe, hasOfficialVibe = w, true
 			}
 		}
 		if sub, ok := official["api"].(map[string]any); ok {
-			if w, ok := readOfficial(sub, DefaultFaceStudio); ok {
+			if w, ok := readOfficial(sub, DefaultFaceStudio, activeScope == ScopeStudio); ok {
 				api, hasOfficialAPI = w, true
 			}
 		}
@@ -452,7 +459,7 @@ func HasAnyBudget(rec *accounts.Record) bool {
 		return false
 	}
 	vibe, api := DualWalletState(rec)
-	return vibe.Payg || vibe.LeftUSD > 0 || api.Payg || api.LeftUSD > 0
+	return !vibe.Exhausted() || !api.Exhausted()
 }
 
 // MarkWalletExhausted records that one wallet (vibe or studio) returned HTTP

@@ -340,6 +340,8 @@ func (a *Account) State(now time.Time) Status {
 	switch {
 	case a.restrictedTo.Load() > ns:
 		return StatusRestricted
+	case realm.IsMistral(a.Realm) && !mistral.HasAnyBudget(rec):
+		return StatusCooling
 	case creditKnown && remain <= 0:
 		return StatusNoCredit
 	case a.cooldownTo.Load() > ns || a.breakerTo.Load() > ns || a.degradeTo.Load() > ns || a.balanceTo.Load() > ns:

@@ -127,8 +127,8 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 			if st == pool.StatusReady {
 				row.Available += combinedLeft
 			}
-			vibeExhausted := !vibeW.Payg && vibeW.LeftUSD <= 0
-			apiExhausted := !apiW.Payg && apiW.LeftUSD <= 0
+			vibeExhausted := vibeW.Exhausted()
+			apiExhausted := apiW.Exhausted()
 			if vibeExhausted && apiExhausted {
 				row.Zero++
 			}

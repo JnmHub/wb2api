@@ -60,10 +60,7 @@ func (p *Pool) MistralScopeExhausted(scope string) bool {
 		if MistralScope(rec) != scope || !rec.IsEnabled() {
 			continue
 		}
-		if mistral.RejectedReason(rec) != "" {
-			continue
-		}
-		if left, ok := mistral.RemainingUSD(rec); !ok || left > 0 {
+		if MistralKeyUsable(rec) {
 			return false
 		}
 	}
