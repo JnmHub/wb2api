@@ -45,6 +45,7 @@ type Model struct {
 	Name          string `json:"name,omitempty"`
 	OwnedBy       string `json:"owned_by,omitempty"`
 	ContextWindow int64  `json:"context_length,omitempty"`
+	InputBudget   int64  `json:"input_budget,omitempty"`
 	MaxOutput     int64  `json:"max_output_tokens,omitempty"`
 	Vision        bool   `json:"supports_vision,omitempty"`
 }
@@ -461,6 +462,23 @@ func ParseModelsBody(raw []byte) ([]Model, error) {
 			} else if caps, ok := t["capabilities"].(map[string]any); ok {
 				if v, ok := caps["vision"].(bool); ok {
 					m.Vision = v
+				}
+			}
+			if meta, ok := t["metadata"].(map[string]any); ok {
+				if m.ContextWindow == 0 {
+					m.ContextWindow, _ = int64Val(meta["context_limit"])
+				}
+				m.InputBudget, _ = int64Val(meta["context_budget"])
+				if m.MaxOutput == 0 {
+					m.MaxOutput, _ = int64Val(meta["output_budget"])
+				}
+			}
+			if arch, ok := t["architecture"].(map[string]any); ok {
+				modalities, _ := arch["input_modalities"].([]any)
+				for _, modality := range modalities {
+					if modality == "image" {
+						m.Vision = true
+					}
 				}
 			}
 		default:

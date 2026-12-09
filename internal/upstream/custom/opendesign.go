@@ -1,0 +1,456 @@
+package custom
+
+import (
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+
+	_ "golang.org/x/image/webp"
+
+	"wb2api/internal/jsonx"
+	"wb2api/internal/upstream/chathistory"
+)
+
+// Local admission limits, not claims about the provider's hard limits. Eight
+// small images were read reliably; a larger accepted request can omit answers.
+const odImageLimit = 8
+const odInlineBudget = 8 << 20 // encoded bytes across all inline images
+const odImageReserve = 8192    // conservative allowance for one visual input
+
+func odObject(raw any) *jsonx.Obj {
+	switch v := raw.(type) {
+	case *jsonx.Obj:
+		return v
+	case map[string]any:
+		o := jsonx.NewObj()
+		for k, x := range v {
+			o.Set(k, x)
+		}
+		return o
+	}
+	return nil
+}
+
+func odLimit(n int64, fallback int) int {
+	if n <= 0 {
+		return fallback
+	}
+	return int(min(n, 1<<30))
+}
+
+func odNumber(out *jsonx.Obj, key string, lo, hi float64, integer bool) {
+	if !out.Has(key) {
+		return
+	}
+	v, ok := anyFloat(out.Get(key))
+	if !ok {
+		out.Delete(key)
+		return
+	}
+	v = min(max(v, lo), hi)
+	if integer {
+		out.Set(key, int(v))
+	} else {
+		out.Set(key, v)
+	}
+}
+
+func odOptions(out *jsonx.Obj, maxOutput int) int {
+	// Strip client/private fields before serialization, not the function schemas
+	// or message contents that are part of the actual conversation.
+	for _, key := range out.Keys() {
+		switch key {
+		case "model", "messages", "temperature", "top_p", "frequency_penalty", "presence_penalty", "n", "stream", "stream_options", "max_tokens", "max_output_tokens", "max_completion_tokens", "reasoning_effort", "response_format", "stop", "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "user", "seed", "logprobs", "top_logprobs", "logit_bias", "modalities", "audio":
+		default:
+			out.Delete(key)
+		}
+	}
+	odNumber(out, "seed", -2147483648, 2147483647, true)
+	if on, ok := out.Get("logprobs").(bool); ok && on {
+		odNumber(out, "top_logprobs", 0, 20, true)
+	} else {
+		out.Delete("top_logprobs")
+		if !ok {
+			out.Delete("logprobs")
+		}
+	}
+	odNumber(out, "temperature", 0, 2, false)
+	odNumber(out, "top_p", 0, 1, false)
+	if out.Get("top_p") == 0.0 {
+		out.Set("top_p", 0.01) // zero is rejected; keep valid small positives
+	}
+	odNumber(out, "frequency_penalty", -2, 2, false)
+	odNumber(out, "presence_penalty", -2, 2, false)
+	// The gateway's streaming and aggregate adapters consume one choice.
+	if out.Has("n") {
+		out.Set("n", 1)
+	}
+	if out.Has("stream") {
+		out.Set("stream", jsonx.Truthy(out.Get("stream")))
+	}
+	if jsonx.Truthy(out.Get("stream")) {
+		if opt := odObject(out.Get("stream_options")); opt != nil {
+			out.Set("stream_options", map[string]any{"include_usage": jsonx.Truthy(opt.Get("include_usage"))})
+		} else {
+			out.Delete("stream_options")
+		}
+	} else {
+		out.Delete("stream_options")
+	}
+	for _, key := range []string{"max_completion_tokens", "max_output_tokens"} {
+		if n, ok := anyFloat(out.Get(key)); ok && (key == "max_completion_tokens" || !out.Has("max_tokens")) {
+			out.Set("max_tokens", n)
+		}
+		out.Delete(key)
+	}
+	odNumber(out, "max_tokens", 1, float64(maxOutput), true)
+	output, ok := out.Get("max_tokens").(int)
+	if !ok {
+		output = min(4096, maxOutput)
+		out.Set("max_tokens", output)
+	}
+	if effort, ok := out.Str("reasoning_effort"); ok {
+		switch strings.ToLower(strings.TrimSpace(effort)) {
+		case "low", "medium", "high":
+			out.Set("reasoning_effort", strings.ToLower(strings.TrimSpace(effort)))
+		case "max", "xhigh":
+			out.Set("reasoning_effort", "high")
+		case "minimal":
+			out.Set("reasoning_effort", "low")
+		default:
+			out.Delete("reasoning_effort")
+		}
+	} else {
+		out.Delete("reasoning_effort")
+	}
+	if f := odObject(out.Get("response_format")); f != nil {
+		typ, _ := f.Str("type")
+		if typ == "json_schema" && !f.Has("json_schema") && odObject(f.Get("schema")) != nil {
+			wrapper := jsonx.NewObj()
+			wrapper.Set("type", typ)
+			schema := f.Clone()
+			schema.Delete("type")
+			wrapper.Set("json_schema", schema)
+			out.Set("response_format", wrapper)
+			f = wrapper
+		}
+		if typ != "json_object" && typ != "text" && !(typ == "json_schema" && odObject(f.Get("json_schema")) != nil) {
+			out.Delete("response_format")
+		}
+	} else {
+		out.Delete("response_format")
+	}
+	if a, ok := out.Arr("stop"); ok {
+		var stops []any
+		for _, v := range a {
+			if s, ok := v.(string); ok && s != "" {
+				stops = append(stops, s)
+				if len(stops) == 4 {
+					break
+				}
+			}
+		}
+		if len(stops) > 0 {
+			out.Set("stop", stops)
+		} else {
+			out.Delete("stop")
+		}
+	} else if s, _ := out.Str("stop"); s == "" {
+		out.Delete("stop")
+	}
+	tools, _ := out.Arr("tools")
+	valid := make([]any, 0, len(tools))
+	for _, t := range tools {
+		obj := odObject(t)
+		if obj == nil || obj.Get("type") != "function" {
+			continue
+		}
+		if !obj.Has("function") && odFunctionName(obj) != "" {
+			fn := jsonx.NewObj()
+			for _, k := range []string{"name", "description", "parameters", "strict"} {
+				if v, ok := obj.Lookup(k); ok {
+					fn.Set(k, v)
+				}
+			}
+			obj = jsonx.NewObj()
+			obj.Set("type", "function")
+			obj.Set("function", fn)
+		}
+		if odFunctionName(obj) != "" {
+			valid = append(valid, obj)
+		}
+	}
+	if len(tools) > 0 {
+		out.Set("tools", valid)
+	}
+	if _, ok := out.Get("parallel_tool_calls").(bool); !ok {
+		out.Delete("parallel_tool_calls")
+	}
+	if len(valid) == 0 {
+		out.Delete("tools")
+		out.Delete("tool_choice")
+		out.Delete("parallel_tool_calls")
+	} else if choice := odObject(out.Get("tool_choice")); choice != nil {
+		name := odFunctionName(choice)
+		found := false
+		for _, tool := range valid {
+			if name != "" && odFunctionName(odObject(tool)) == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out.Delete("tool_choice")
+		} else {
+			out.Set("tool_choice", map[string]any{"type": "function", "function": map[string]any{"name": name}})
+		}
+	} else if choice, _ := out.Str("tool_choice"); choice != "auto" && choice != "none" && choice != "required" {
+		out.Delete("tool_choice")
+	}
+	return output
+}
+
+func odFunctionName(tool *jsonx.Obj) string {
+	if tool != nil {
+		if fn := odObject(tool.Get("function")); fn != nil {
+			s, _ := fn.Str("name")
+			return s
+		}
+		if !tool.Has("function") {
+			s, _ := tool.Str("name")
+			return s
+		}
+	}
+	return ""
+}
+
+// Clients may send structured tool results and decoded function arguments.
+// OpenDesign needs their JSON string representation when replaying a turn.
+func odNormalizeMessages(out *jsonx.Obj) error {
+	messages, _ := out.Arr("messages")
+	next := append([]any(nil), messages...)
+	for i, raw := range messages {
+		msg := odObject(raw)
+		if msg == nil {
+			continue
+		}
+		updated := msg.Clone()
+		content := msg.Get("content")
+		switch content.(type) {
+		case string, []any:
+		case nil:
+			updated.Set("content", "")
+		default:
+			b, err := jsonx.Marshal(content)
+			if err != nil {
+				return err
+			}
+			updated.Set("content", string(b))
+		}
+		if calls, ok := msg.Arr("tool_calls"); ok {
+			normalized := append([]any(nil), calls...)
+			for j, rawCall := range calls {
+				call := odObject(rawCall)
+				if call == nil {
+					continue
+				}
+				fn := odObject(call.Get("function"))
+				if fn == nil {
+					continue
+				}
+				args := fn.Get("arguments")
+				if _, ok := args.(string); ok {
+					continue
+				}
+				wire := "{}"
+				if args != nil {
+					b, err := jsonx.Marshal(args)
+					if err != nil {
+						return err
+					}
+					wire = string(b)
+				}
+				fn = fn.Clone()
+				fn.Set("arguments", wire)
+				call = call.Clone()
+				call.Set("function", fn)
+				normalized[j] = call
+			}
+			updated.Set("tool_calls", normalized)
+		}
+		next[i] = updated
+	}
+	out.Set("messages", next)
+	return nil
+}
+
+func odImageURL(s string, remaining int) (string, int) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "data:") {
+		if len(s) > 8192 {
+			return "", 0
+		}
+		u, err := url.Parse(s)
+		if err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil {
+			return s, 0
+		}
+		return "", 0
+	}
+	head, data, ok := strings.Cut(s, ",")
+	if !ok || !strings.HasSuffix(head, ";base64") || len(data) == 0 || len(data) > min(remaining, 4<<20) {
+		return "", 0
+	}
+	b, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return "", 0
+	}
+	mime := http.DetectContentType(b)
+	switch mime {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		config, _, err := image.DecodeConfig(bytes.NewReader(b))
+		if err != nil || config.Width <= 0 || config.Height <= 0 || config.Width > 4096 || config.Height > 4096 || config.Width*config.Height > 4<<20 {
+			return "", 0
+		}
+		if _, _, err := image.Decode(bytes.NewReader(b)); err != nil {
+			return "", 0
+		}
+	default:
+		return "", 0
+	}
+	return "data:" + mime + ";base64," + data, len(data)
+}
+
+func odMedia(out *jsonx.Obj, maxImages, remaining int) {
+	msgs, _ := out.Arr("messages")
+	next := append([]any(nil), msgs...)
+	for i := len(next) - 1; i >= 0; i-- {
+		m := odObject(next[i])
+		if m == nil {
+			continue
+		}
+		parts, ok := m.Arr("content")
+		if !ok {
+			continue
+		}
+		cp := append([]any(nil), parts...)
+		changed := false
+		for j := len(parts) - 1; j >= 0; j-- {
+			p := odObject(parts[j])
+			if p == nil {
+				continue
+			}
+			kind, _ := p.Str("type")
+			if kind != "image_url" && kind != "input_image" {
+				continue
+			}
+			changed = true
+			raw, _ := p.Str("image_url")
+			img := odObject(p.Get("image_url"))
+			detail := ""
+			if img != nil {
+				raw, _ = img.Str("url")
+				detail, _ = img.Str("detail")
+			}
+			if maxImages > 0 {
+				if s, n := odImageURL(raw, remaining); s != "" {
+					urlPart := map[string]any{"url": s}
+					if detail == "low" || detail == "high" || detail == "auto" {
+						urlPart["detail"] = detail
+					}
+					cp[j] = map[string]any{"type": "image_url", "image_url": urlPart}
+					remaining -= n
+					maxImages--
+					continue
+				}
+			}
+			cp[j] = map[string]any{"type": "text", "text": "[image omitted: invalid image or request limit]"}
+		}
+		if changed {
+			m = m.Clone()
+			m.Set("content", cp)
+			next[i] = m
+		}
+	}
+	out.Set("messages", next)
+}
+
+// Count serialized UTF-8 bytes (conservative for byte-based tokenizers) plus
+// framing. Image tokens are model-specific; base64 is transport, not text.
+func odMessageCost(v any) (int, error) {
+	m := odObject(v)
+	if m == nil {
+		return 0, errors.New("invalid OpenDesign message")
+	}
+	reserve := 16
+	if parts, ok := m.Arr("content"); ok {
+		cp := append([]any(nil), parts...)
+		for j, raw := range cp {
+			if b := odObject(raw); b != nil && b.Get("type") == "image_url" {
+				cp[j] = nil
+				reserve += odImageReserve
+			}
+		}
+		m = m.Clone()
+		m.Set("content", cp)
+	}
+	b, err := jsonx.Marshal(m)
+	return len(b) + reserve, err
+}
+
+func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits, info Model) ([]byte, int, error) {
+	if payload == nil {
+		return nil, 0, errors.New("empty OpenDesign request")
+	}
+	out := payload.Clone()
+	out.Set("model", model)
+	if err := odNormalizeMessages(out); err != nil {
+		return nil, 0, err
+	}
+	window := odLimit(info.ContextWindow, 32768)
+	input := odLimit(info.InputBudget, min(window, 32768))
+	maxOutput := min(odLimit(info.MaxOutput, 4096), max(1, window/2))
+	output := odOptions(out, maxOutput)
+	budget := min(input, window-output)
+	if maxImages <= 0 {
+		maxImages = odImageLimit
+	}
+	envelope := out.Clone()
+	envelope.Delete("messages")
+	fixed, err := jsonx.Marshal(envelope)
+	if err != nil {
+		return nil, 0, err
+	}
+	if limits.Tokens > 0 {
+		budget = min(budget, limits.Tokens)
+	}
+	budget -= len(fixed) + max(256, int(math.Ceil(float64(budget)*0.02)))
+	inline := odInlineBudget
+	if limits.Bytes > 0 {
+		inline = min(inline, max(0, limits.Bytes-len(fixed)-1024))
+	}
+	odMedia(out, min(maxImages, odImageLimit, max(0, (budget-512)/odImageReserve)), inline)
+	delta, err := chathistory.FitMessages(out, budget, odMessageCost)
+	if err != nil {
+		return nil, 0, err
+	}
+	wire, err := jsonx.Marshal(out)
+	if err == nil && limits.Bytes > 0 && len(wire) > limits.Bytes {
+		byteCost := func(v any) (int, error) { b, e := jsonx.Marshal(v); return len(b) + 1, e }
+		// The retained array adds ,"messages":[] to the message-less envelope.
+		more, e := chathistory.FitMessages(out, limits.Bytes-len(fixed)-len(`,"messages":[]`), byteCost)
+		if e != nil {
+			return nil, 0, e
+		}
+		delta += more
+		wire, err = jsonx.Marshal(out)
+	}
+	return wire, delta, err
+}

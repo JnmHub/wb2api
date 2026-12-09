@@ -329,6 +329,7 @@ func (c *CustomChannels) refreshModels(w http.ResponseWriter, r *http.Request) {
 			Name:          m.Name,
 			OwnedBy:       m.OwnedBy,
 			ContextWindow: m.ContextWindow,
+			InputBudget: m.InputBudget,
 			MaxOutput:     m.MaxOutput,
 			Vision:        m.Vision,
 		})

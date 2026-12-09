@@ -493,7 +493,7 @@ export interface CustomChannelModel {
   supports_vision?: boolean
 }
 
-export type CustomPlatformType = 'auto' | 'sub2api' | 'newapi'
+export type CustomPlatformType = 'auto' | 'sub2api' | 'newapi' | 'opendesign'
 
 export interface CustomChannel {
   id: string

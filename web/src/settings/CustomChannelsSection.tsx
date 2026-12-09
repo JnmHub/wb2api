@@ -28,12 +28,14 @@ const PLATFORM_OPTIONS: { value: CustomPlatformType; label: string }[] = [
   { value: 'auto', label: '自动探测（Sub2API / New-API / OpenAI 账单 / 通用余额）' },
   { value: 'sub2api', label: 'Sub2API（/v1/usage）' },
   { value: 'newapi', label: 'New-API / One-API（/api/usage/token 与账单接口）' },
+  { value: 'opendesign', label: 'OpenDesign（推理 Key 无余额读取权限）' },
 ]
 
 const PLATFORM_LABEL: Record<string, string> = {
   auto: '自动探测',
   sub2api: 'Sub2API',
   newapi: 'New-API',
+  opendesign: 'OpenDesign',
 }
 
 export function CustomChannelsSection({ s }: { s: SettingsView }) {

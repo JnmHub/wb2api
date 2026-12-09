@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -221,6 +222,54 @@ func TestCustomChannelChatHeadersImageTrimPromptAndModels(t *testing.T) {
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(streamReq)))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("disabled custom channel expected 503, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOpenDesignReasoningStreamAndJSON(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	const delta = `{"role":"assistant","content":"OK","reasoning_details":[{"type":"reasoning.text","text":"step"},{"type":"reasoning.encrypted","data":"opaque"}]}`
+	for _, tc := range []struct{ name, raw string }{
+		{"stream", `data: {"choices":[{"delta":` + delta + `,"finish_reason":"stop"}]}` + "\n\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\ndata: [DONE]\n\n"},
+		{"json", `{"choices":[{"message":` + delta + `,"finish_reason":"stop"}],"usage":{"total_tokens":3}}`},
+		{"alias-and-details", `data: {"choices":[{"delta":{"content":"OK","reasoning":"step","reasoning_details":[{"type":"reasoning.text","text":"step"}]},"finish_reason":"stop"}],"usage":{"total_tokens":3}}` + "\n\ndata: [DONE]\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &request{r: httptest.NewRequest("POST", "/v1/chat/completions", nil), realm: "opendesign", model: "glm-5.4", openDesign: true}
+			wire, err := io.ReadAll(deepSeekReasoningBody(q, customResponseBody(q, strings.NewReader(tc.raw))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := string(wire)
+			if !strings.Contains(s, `"reasoning_content":"step"`) || strings.Count(s, "step") != 1 || strings.Contains(s, "opaque") || !strings.Contains(s, `"content":"OK"`) || !strings.Contains(s, `"total_tokens":3`) || !strings.Contains(s, "[DONE]") {
+				t.Fatalf("unexpected frames: %s", s)
+			}
+		})
+	}
+}
+
+func TestOpenDesignUpstreamErrorsStayInScope(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	for _, tc := range []struct {
+		status                      int
+		kind                        resultKind
+		bad, readyModel, readyOther bool
+	}{
+		{400, stop, false, true, true}, {422, stop, false, true, true}, {401, retry, true, false, false}, {402, retry, false, false, false}, {429, retry, false, false, true},
+	} {
+		rec := &accounts.Record{UID: "test", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}
+		p := pool.New([]*accounts.Record{rec})
+		h := &Handler{Pool: p, Settings: st}
+		acc := p.Get(rec.UID)
+		q := &request{model: "model-a"}
+		now := time.Now()
+		res, handled := h.classifyCustom(q, acc, tc.status, []byte(`{"error":{"message":"test"}}`), rec, now)
+		if !handled || res.kind != tc.kind || acc.TokenBad() != tc.bad || acc.HealthReady("model-a", now) != tc.readyModel || acc.HealthReady("model-b", now) != tc.readyOther {
+			t.Errorf("status %d: kind=%v bad=%v ready=(%v,%v)", tc.status, res.kind, acc.TokenBad(), acc.HealthReady("model-a", now), acc.HealthReady("model-b", now))
+		}
 	}
 }
 

@@ -79,6 +79,30 @@ func TestMistralDefaultInflightAndDynamicConcurrency(t *testing.T) {
 	}
 }
 
+func TestOpenDesignChannelPreset(t *testing.T) {
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	dir := t.TempDir()
+	st := settings.Open(dir)
+	st.SyncCustomChannels()
+	ch, ok := st.CustomChannel("opendesign")
+	if !ok || !ch.Enabled || !realm.IsCustom(ch.ID) || ch.DefaultBaseURL != "https://amr-link.open-design.ai/v1" || ch.PlatformType != "opendesign" {
+		t.Fatalf("invalid OpenDesign preset: %+v", ch)
+	}
+	ch.Enabled = false
+	if _, err := st.SaveCustomChannel(ch, true); err != nil {
+		t.Fatal(err)
+	}
+	if saved, ok := settings.Open(dir).CustomChannel(ch.ID); !ok || saved.Enabled {
+		t.Fatal("OpenDesign operator override lost on restart")
+	}
+	if err := st.DeleteCustomChannel(ch.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := settings.Open(dir).CustomChannel(ch.ID); ok {
+		t.Fatal("deleted preset returned after restart")
+	}
+}
+
 func TestCustomChannelLifecycleImportAndRandomModelFetch(t *testing.T) {
 	t.Cleanup(func() { realm.SetCustomChannels(nil) })
 

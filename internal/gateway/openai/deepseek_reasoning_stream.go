@@ -19,22 +19,25 @@ func deepSeekModel(model string) bool {
 // deepSeekReasoningBody adapts the shared Chat Completions stream without
 // imposing the CodeArts event, error or tool-name conventions on other realms.
 func deepSeekReasoningBody(q *request, body io.Reader) io.Reader {
-	if q == nil || realm.IsMistral(q.realm) || !deepSeekModel(q.model) {
+	if q == nil || realm.IsMistral(q.realm) || (!deepSeekModel(q.model) && !q.openDesign) {
 		return body
 	}
 	return &deepSeekReasoningStream{
 		reader: bufio.NewReaderSize(body, sseReadBlock), observe: upstreamObserver(q.r.Context()),
-		choices: make(map[int]*codeArtsInlineReasoning),
+		choices:    make(map[int]*codeArtsInlineReasoning),
+		openDesign: q.openDesign, inline: deepSeekModel(q.model),
 	}
 }
 
 type deepSeekReasoningStream struct {
-	reader  *bufio.Reader
-	observe func([]byte)
-	choices map[int]*codeArtsInlineReasoning
-	scratch []byte
-	frame   []byte
-	readErr error
+	openDesign bool
+	inline     bool
+	reader     *bufio.Reader
+	observe    func([]byte)
+	choices    map[int]*codeArtsInlineReasoning
+	scratch    []byte
+	frame      []byte
+	readErr    error
 }
 
 func (s *deepSeekReasoningStream) Read(p []byte) (int, error) {
@@ -108,7 +111,10 @@ func (s *deepSeekReasoningStream) rewrite(line []byte) []byte {
 			}
 		}
 		parser := s.choices[idx]
-		if parser == nil && c.deltas[i] != nil && len(c.deltas[i]["content"]) > 0 {
+		if s.openDesign && normalizeOpenDesignReasoning(c.deltas[i]) {
+			changed = true
+		}
+		if s.inline && parser == nil && c.deltas[i] != nil && len(c.deltas[i]["content"]) > 0 {
 			parser = &codeArtsInlineReasoning{}
 			s.choices[idx] = parser
 		}
@@ -141,6 +147,37 @@ func (s *deepSeekReasoningStream) rewrite(line []byte) []byte {
 		}
 	}
 	return line
+}
+
+// OpenDesign sends the same reasoning as both a string and typed details.
+// Pick one representation; encrypted details are not displayable text.
+func normalizeOpenDesignReasoning(delta rawObj) bool {
+	if delta == nil || (delta["reasoning"] == nil && delta["reasoning_details"] == nil) {
+		return false
+	}
+	if rawString(delta["reasoning_content"]) == "" {
+		if rawString(delta["reasoning"]) != "" {
+			delta["reasoning_content"] = delta["reasoning"]
+		} else {
+			var details []struct{ Type, Text, Summary string }
+			_ = json.Unmarshal(delta["reasoning_details"], &details)
+			var text strings.Builder
+			for _, d := range details {
+				switch d.Type {
+				case "reasoning.text":
+					text.WriteString(d.Text)
+				case "reasoning.summary":
+					text.WriteString(d.Summary)
+				}
+			}
+			if text.Len() > 0 {
+				delta["reasoning_content"], _ = json.Marshal(text.String())
+			}
+		}
+	}
+	delete(delta, "reasoning")
+	delete(delta, "reasoning_details")
+	return true
 }
 
 func nonEmptyReasoningChoices(c *chunk) ([]rawObj, []rawObj) {

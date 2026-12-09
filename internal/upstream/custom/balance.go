@@ -22,6 +22,7 @@ const (
 	PlatformSub2API = "sub2api"
 	// PlatformNewAPI queries QuantumNous/new-api GET /api/usage/token (with dashboard/billing fallback).
 	PlatformNewAPI = "newapi"
+	PlatformOpenDesign = "opendesign"
 
 	// newAPIQuotaPerUnit is QuantumNous/new-api's standard quota divisor ($1.00 = 500,000 quota units).
 	newAPIQuotaPerUnit = 500000.0
@@ -46,7 +47,7 @@ func NormalizePlatform(s string) string {
 // ValidPlatform reports whether s is a supported custom channel platform_type.
 func ValidPlatform(s string) bool {
 	switch NormalizePlatform(s) {
-	case PlatformAuto, PlatformSub2API, PlatformNewAPI:
+	case PlatformAuto, PlatformSub2API, PlatformNewAPI, PlatformOpenDesign:
 		return true
 	default:
 		return false
@@ -87,7 +88,7 @@ func RootURL(baseURL string) string {
 }
 
 // FetchBalance queries the USD balance for a custom channel API key according
-// to platformType ("auto", "sub2api", or "newapi").
+// to platformType. OpenDesign inference credentials cannot read the wallet.
 func FetchBalance(ctx context.Context, client *http.Client, baseURL, key, platformType string, extraHeaders map[string]string) (Balance, error) {
 	root := RootURL(baseURL)
 	if root == "" {
@@ -102,6 +103,8 @@ func FetchBalance(ctx context.Context, client *http.Client, baseURL, key, platfo
 	}
 
 	switch NormalizePlatform(platformType) {
+	case PlatformOpenDesign:
+		return Balance{}, errors.New("OpenDesign 推理 Key 无法读取钱包余额；请在 OpenDesign 控制台查看")
 	case PlatformSub2API:
 		return probeSub2API(ctx, client, root, key, extraHeaders)
 	case PlatformNewAPI:

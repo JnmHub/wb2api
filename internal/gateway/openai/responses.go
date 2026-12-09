@@ -364,7 +364,7 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	if isCodeArts {
 		body = codeArtsOutput(&q2, body)
 	} else {
-		body = deepSeekReasoningBody(&q2, body)
+		body = deepSeekReasoningBody(&q2, customResponseBody(&q2, body))
 		// Same adapter the chat relay uses: typed content arrays and the "p"
 		// padding field would otherwise reach a strict client.
 		body = mistralStreamBody(&q2, body)

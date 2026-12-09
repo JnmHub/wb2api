@@ -389,6 +389,7 @@ type request struct {
 	// Freeze truncation and its client usage policy across retries/tool rounds.
 	historyChannel string
 	historyLimits  chathistory.Limits
+	openDesign     bool // current attempt uses the OpenDesign wire format
 	historyReport  bool
 	stream         bool
 	keyID          string

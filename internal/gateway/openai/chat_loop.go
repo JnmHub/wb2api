@@ -919,7 +919,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		body = staged
 		noteCodeArtsOutcome(q.r.Context(), "accepted")
 	} else {
-		body = deepSeekReasoningBody(q, body)
+		body = deepSeekReasoningBody(q, customResponseBody(q, body))
 		// Mistral's SSE carries typed content arrays and an undocumented "p"
 		// padding field on every frame; both break a strict OpenAI client.
 		// Chat Completions (q.sink == nil) normalizes these inline inside
@@ -929,9 +929,6 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		if q.sink != nil {
 			body = mistralStreamBody(q, body)
 		}
-		// Custom OpenAI-compatible upstreams return JSON for stream=false and
-		// SSE for stream=true; adapt plain JSON completions into SSE frames.
-		body = customResponseBody(q, body)
 	}
 	acc.NoteResult(true)
 	if lifted := acc.NoteSuccess(q.model); lifted != nil {
@@ -1034,15 +1031,28 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 }
 
 func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product string, limits chathistory.Limits) outbound {
+	q.openDesign = false
 	if realm.IsCustom(rec.Realm) {
 		if strings.TrimSpace(q.model) == "" {
 			return outbound{err: fmt.Errorf("model is required on custom channel %s", rec.Realm)}
 		}
 		maxImages := 0
+		payload := h.channelPayload(q, rec.Realm)
 		if ch, ok := h.customChannel(rec.Realm); ok {
 			maxImages = ch.MaxImagesFor(q.model)
+			if ch.PlatformType == custom.PlatformOpenDesign {
+				q.openDesign = true
+				var budget custom.Model
+				for _, m := range ch.Models {
+					if strings.EqualFold(q.model, m.ID) {
+						budget.ContextWindow, budget.InputBudget, budget.MaxOutput = m.ContextWindow, m.InputBudget, m.MaxOutput
+						break
+					}
+				}
+				body, removed, err := custom.PrepareOpenDesign(payload, q.model, maxImages, limits, budget)
+				return outbound{body: body, removedPromptTokens: removed, err: err}
+			}
 		}
-		payload := h.channelPayload(q, rec.Realm)
 		body, removed, err := custom.PrepareLimited(payload, q.model, maxImages, limits)
 		if err != nil {
 			return outbound{err: err}

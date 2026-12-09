@@ -14,12 +14,16 @@ import (
 
 const customChannelsKey = "custom_channels"
 
+const openDesignID = "opendesign"
+const openDesignRemovedKey = "opendesign_preset_removed"
+
 // CustomChannelModel describes one model advertised by a custom channel.
 type CustomChannelModel struct {
 	ID            string `json:"id"`
 	Name          string `json:"name,omitempty"`
 	OwnedBy       string `json:"owned_by,omitempty"`
 	ContextWindow int64  `json:"context_length,omitempty"`
+	InputBudget   int64  `json:"input_budget,omitempty"`
 	MaxOutput     int64  `json:"max_output_tokens,omitempty"`
 	Vision        bool   `json:"supports_vision,omitempty"`
 }
@@ -32,7 +36,8 @@ type CustomChannel struct {
 	// PlatformType controls how balance queries probe the upstream:
 	// "auto" (default, probes sub2api / newapi / OpenAI billing / generic),
 	// "sub2api" (Wei-Shaw/sub2api /v1/usage), or
-	// "newapi" (QuantumNous/new-api /api/usage/token + dashboard/billing).
+	// "newapi" (QuantumNous/new-api /api/usage/token + dashboard/billing), or
+	// "opendesign" (inference keys cannot read the control-plane wallet).
 	PlatformType     string               `json:"platform_type,omitempty"`
 	DefaultBaseURL   string               `json:"default_base_url,omitempty"`
 	DefaultInflight  int                  `json:"default_inflight"`
@@ -95,17 +100,12 @@ func (c CustomChannel) MaxImagesFor(model string) int {
 }
 
 func parseCustomChannels(d Doc) []CustomChannel {
-	raw, ok := d[customChannelsKey]
-	if !ok || raw == nil {
-		return nil
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
-	}
 	var list []CustomChannel
-	if err := json.Unmarshal(b, &list); err != nil {
-		return nil
+	if raw := d[customChannelsKey]; raw != nil {
+		b, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(b, &list) != nil {
+			return nil
+		}
 	}
 	out := make([]CustomChannel, 0, len(list))
 	seen := map[string]bool{}
@@ -116,6 +116,12 @@ func parseCustomChannels(d Doc) []CustomChannel {
 		}
 		seen[c.ID] = true
 		out = append(out, c)
+	}
+	// A shipped URL + key channel can be edited or removed like other custom
+	// channels. Never override an operator's existing definition of the ID.
+	if removed, _ := d[openDesignRemovedKey].(bool); !removed && !seen[openDesignID] {
+		out = append(out, CustomChannel{ID: openDesignID, Name: "OpenDesign", Enabled: true,
+			PlatformType: openDesignID, DefaultBaseURL: "https://amr-link.open-design.ai/v1", MaxRequestImages: 8})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -222,9 +228,9 @@ func validateCustomChannel(c CustomChannel) error {
 		return errors.New("渠道名称不能为空")
 	}
 	switch c.PlatformType {
-	case "", "auto", "sub2api", "newapi":
+	case "", "auto", "sub2api", "newapi", openDesignID:
 	default:
-		return fmt.Errorf("不支持的平台类型 %q（可选 auto / sub2api / newapi）", c.PlatformType)
+		return fmt.Errorf("不支持的平台类型 %q（可选 auto / sub2api / newapi / opendesign）", c.PlatformType)
 	}
 	if c.DefaultBaseURL != "" {
 		u, err := url.Parse(c.DefaultBaseURL)
@@ -448,6 +454,9 @@ func (s *Store) DeleteCustomChannel(id string) error {
 		}
 		if err := writeCustomChannelsDoc(d, next); err != nil {
 			return err
+		}
+		if id == openDesignID {
+			d[openDesignRemovedKey] = true
 		}
 		// Clean up channel-specific concurrency override if present.
 		if ci, ok := d[channelInflightKey].(map[string]any); ok {

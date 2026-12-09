@@ -119,12 +119,13 @@ func customResponseBody(q *request, body io.Reader) io.Reader {
 	if body == nil || q == nil || !realm.IsCustom(q.realm) {
 		return body
 	}
-	return &customStreamAdapter{src: body}
+	return &customStreamAdapter{src: body, openDesign: q.openDesign}
 }
 
 type customStreamAdapter struct {
-	src    io.Reader
-	active io.Reader
+	openDesign bool
+	src        io.Reader
+	active     io.Reader
 }
 
 func (a *customStreamAdapter) Read(p []byte) (int, error) {
@@ -166,7 +167,7 @@ func (a *customStreamAdapter) init() error {
 		return err
 	}
 	raw := append(prefix, rest...)
-	a.active = bytes.NewReader(jsonCompletionToSSE(raw))
+	a.active = bytes.NewReader(jsonCompletionToSSE(raw, a.openDesign))
 	return nil
 }
 
@@ -174,7 +175,7 @@ func (a *customStreamAdapter) init() error {
 // object into SSE frames ("data: ...\n\ndata: [DONE]\n\n"). Non-completion JSON
 // objects (such as {"error": ...}) are wrapped as a single data frame so
 // upstreamSSEError can surface them cleanly.
-func jsonCompletionToSSE(raw []byte) []byte {
+func jsonCompletionToSSE(raw []byte, openDesign bool) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
@@ -246,6 +247,9 @@ func jsonCompletionToSSE(raw []byte) []byte {
 				delta["reasoning_content"] = rc
 			} else if r, ok := msg["reasoning"].(string); ok && r != "" {
 				delta["reasoning_content"] = r
+			}
+			if openDesign && msg["reasoning_details"] != nil {
+				delta["reasoning_details"] = msg["reasoning_details"]
 			}
 			if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
 				normCalls := make([]any, 0, len(tcs))
