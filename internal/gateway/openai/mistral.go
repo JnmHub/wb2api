@@ -37,7 +37,7 @@ func (h *Handler) classifyMistral(q *request, acc *pool.Account, status int, bod
 	case mistral.ClassKeyDead:
 		// An opaque API key has no refresh: the only repair is a new key, so
 		// park the account and let the next one serve.
-		h.markMistralKeyDead(acc, observed, truncate(verdict.Message, 200), now)
+		h.markMistralKeyDead(acc, observed, "HTTP "+itoa(status)+": "+truncate(verdict.Message, 200), now)
 		q.demote(h, acc)
 		h.logger().Warn("mistral key rejected by the upstream; parked",
 			"account", short(acc.UID), "status", status)
@@ -129,7 +129,7 @@ func (h *Handler) markMistralKeyDead(acc *pool.Account, observed *accounts.Recor
 		return
 	}
 	current := acc.Record()
-	if !realm.IsMistral(current.Realm) || mistral.RejectedReason(current) != "" {
+	if !realm.IsMistral(current.Realm) || mistral.AuthRestricted(current) {
 		return
 	}
 	if observed != nil && mistral.CredentialOf(current).Fingerprint != mistral.CredentialOf(observed).Fingerprint {

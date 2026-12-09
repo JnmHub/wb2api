@@ -396,6 +396,13 @@ func RejectedReason(rec *accounts.Record) string {
 	return MistralStringOf(MistralFields(rec), "rejectedReason", "lastError")
 }
 
+// AuthRestricted includes existing auth parks. Older versions also used the
+// rejection field for spent budgets, which must still recover on refill.
+func AuthRestricted(rec *accounts.Record) bool {
+	reason := strings.TrimSpace(RejectedReason(rec))
+	return reason != "" && !strings.HasPrefix(reason, "额度耗尽")
+}
+
 // WithRejection marks the key as parked, or clears the mark when reason is
 // empty.
 func WithRejection(rec *accounts.Record, reason string, at time.Time) *accounts.Record {
@@ -403,6 +410,7 @@ func WithRejection(rec *accounts.Record, reason string, at time.Time) *accounts.
 		if reason == "" {
 			delete(fields, "rejectedReason")
 			delete(fields, "rejectedAt")
+			delete(fields, "lastError")
 			return
 		}
 		fields["rejectedReason"] = reason
@@ -469,6 +477,9 @@ func ProbeBalance(ctx context.Context, client *Client, rec *accounts.Record) (*P
 	}
 	// Fallback to /v1/billing/subscription for non-official proxies or older mocks.
 	subPlan, subErr := client.Subscription(ctx, cred.Key)
+	if errors.Is(subErr, ErrKeyRejected) {
+		return nil, subErr
+	}
 	if subErr == nil {
 		return subPlan, nil
 	}

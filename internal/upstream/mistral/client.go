@@ -41,14 +41,14 @@ func (r *Response) Unauthorized() bool {
 		return false
 	}
 	switch r.Status {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return true
+	case http.StatusPaymentRequired:
+		return false
 	}
 	lowered := strings.ToLower(r.Message + " " + r.CodeText)
 	return strings.Contains(lowered, "invalid api key") ||
-		strings.Contains(lowered, "unauthorized") ||
-		strings.Contains(lowered, "payment required") ||
-		strings.Contains(lowered, "insufficient")
+		strings.Contains(lowered, "unauthorized")
 }
 
 // authHeaders build the outbound header set. Mistral reads nothing but the

@@ -7,6 +7,7 @@ import (
 
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
+	"wb2api/internal/upstream/mistral"
 )
 
 // OnChange registers fn to be told (with the account uid) whenever an account's
@@ -319,6 +320,8 @@ func (a *Account) State(now time.Time) Status {
 	switch {
 	case !a.enabled.Load():
 		return StatusDisabled
+	case realm.IsMistral(a.Realm) && mistral.AuthRestricted(rec):
+		return StatusRestricted
 	case codeArts && (rec.CodeArtsNeedsLogin() || (rec.RefreshToken == "" && !rec.CodeArtsAccessUsable(now))):
 		return StatusNeedLogin
 	case raccoon && (rec.RaccoonNeedsLogin() || (rec.RefreshToken == "" && !rec.RaccoonAccessUsable(now))):
@@ -367,9 +370,13 @@ func (a *Account) ClearCooldowns(includeRestriction bool) *accounts.Record {
 	a.g.lastError, a.g.lastErrorDetail = "", ""
 	a.mu.Unlock()
 	var rec *accounts.Record
-	if includeRestriction && a.restrictedTo.Load() != 0 {
+	current := a.Record()
+	if includeRestriction && (a.restrictedTo.Load() != 0 || (realm.IsMistral(a.Realm) && mistral.AuthRestricted(current))) {
 		a.restrictedTo.Store(0)
-		next := *a.Record()
+		next := *current
+		if realm.IsMistral(a.Realm) && mistral.AuthRestricted(current) {
+			next = *mistral.WithRejection(current, "", time.Now())
+		}
 		next.RestrictedUntil = 0
 		a.rec.Store(&next)
 		rec = &next

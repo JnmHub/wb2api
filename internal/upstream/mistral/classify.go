@@ -9,7 +9,7 @@ import (
 
 // Errors callers must translate into account state.
 var (
-	// ErrKeyRejected marks a key the upstream refused (401/403/402): there is no
+	// ErrKeyRejected marks a key the upstream refused for authentication: there is no
 	// refresh for an opaque API key, so the only repair is a new key.
 	ErrKeyRejected = errors.New("mistral API Key 被上游拒绝")
 	// ErrNoCredential marks a record that carries no key at all.
@@ -118,6 +118,10 @@ func Classify(status int, body []byte, now time.Time) Verdict {
 		}
 	}
 	lowered := strings.ToLower(out.Message)
+	if status == 401 {
+		out.Class = ClassKeyDead
+		return out
+	}
 
 	if status == 0 {
 		out.Class = ClassFatal
@@ -137,7 +141,7 @@ func Classify(status int, body []byte, now time.Time) Verdict {
 		// 402 is the only exact budget signal an API key gets.
 		out.Class = ClassQuota
 		return out
-	case status == 401 || status == 403:
+	case status == 403:
 		out.Class = ClassKeyDead
 		return out
 	case quota:

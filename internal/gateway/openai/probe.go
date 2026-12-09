@@ -156,7 +156,10 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 		return true, time.Time{}, ""
 	}
 	eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
-	detail := string(eb)
+	detail := string(redactBody(eb, rec))
+	if realm.IsMistral(rec.Realm) && resp.StatusCode == http.StatusUnauthorized {
+		h.markMistralKeyDead(acc, rec, "HTTP 401: "+truncate(detail, 150), time.Now())
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		if reset, ok := ratelimit.ParseReset(detail); ok {
 			return false, reset, detail
@@ -276,9 +279,14 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
-		detail := string(eb)
+		detail := string(redactBody(eb, rec))
 		res.Status = resp.StatusCode
 		res.Error = "HTTP " + itoa(resp.StatusCode) + ": " + truncate(detail, 150)
+		if realm.IsMistral(rec.Realm) && resp.StatusCode == http.StatusUnauthorized {
+			h.markMistralKeyDead(acc, rec, res.Error, time.Now())
+			res.Restricted = true
+			return res
+		}
 		if resp.StatusCode == http.StatusForbidden && ratelimit.IsRestriction(detail) {
 			if r := acc.NoteRestricted(time.Now(), risk.RestrictedAccountCooldown); r != nil {
 				h.persistRecord(r)

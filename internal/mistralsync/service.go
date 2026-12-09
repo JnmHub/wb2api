@@ -114,17 +114,13 @@ func (s *Service) Discover(ctx context.Context, acc *pool.Account) ([]mistral.Mo
 	}
 	defer s.unlock(acc.UID)
 
-	models, err := mistral.Discover(ctx, s.clientFor(acc), rec, s.persist)
+	models, err := mistral.Discover(ctx, s.clientFor(acc), rec, func(next *accounts.Record) error {
+		return pool.SaveMistralUpdate(s.Pool, acc, rec, s.Persist, func(current *accounts.Record) *accounts.Record {
+			return mistral.WithModels(current, mistral.ModelsDiscovered(next), s.now())
+		})
+	})
 	if err != nil {
-		if errors.Is(err, mistral.ErrKeyRejected) && s.Persist != nil {
-			_ = s.Persist(mistral.WithRejection(rec, "Key 被上游拒绝", s.now()))
-		}
-		return nil, err
-	}
-	// A successful read clears an earlier rejection: the operator may have
-	// topped the key up, which is exactly what the button is for.
-	if current := acc.Record(); mistral.RejectedReason(current) != "" && s.Persist != nil {
-		_ = s.Persist(mistral.WithRejection(current, "", s.now()))
+		return nil, s.recordAuthFailure(acc, rec, err)
 	}
 	return models, nil
 }
@@ -141,7 +137,7 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 	}
 	plan, err := mistral.ProbeBalance(ctx, s.clientFor(acc), rec)
 	if err != nil {
-		return plan, err
+		return plan, s.recordAuthFailure(acc, rec, err)
 	}
 	now := s.now()
 	if plan != nil {
@@ -173,10 +169,8 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 					fields["billingProbedAt"] = now.Unix()
 				})
 			}
-			// A successful read proves the key is alive: clear any stale
-			// rejection (mirrors Discover).
-			if mistral.RejectedReason(r) != "" {
-				*r = *mistral.WithRejection(r, "", now)
+			if healed, ok := mistral.HealQuotaRejection(r, now); ok {
+				*r = *healed
 			}
 		}
 		var updated *accounts.Record
@@ -198,8 +192,7 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 }
 
 // BalanceDue reports whether one key's official budget snapshot is stale.
-// Read-only budget probes still run for rejected keys so a recovered or
-// topped-up key can self-heal without manual intervention.
+// Legacy quota parks can self-heal; auth restrictions need manual action.
 func (s *Service) BalanceDue(acc *pool.Account, now time.Time) bool {
 	if acc == nil {
 		return false
@@ -208,7 +201,7 @@ func (s *Service) BalanceDue(acc *pool.Account, now time.Time) bool {
 	if !realm.IsMistral(rec.Realm) || !rec.IsEnabled() {
 		return false
 	}
-	if mistral.CredentialOf(rec).Key == "" {
+	if mistral.CredentialOf(rec).Key == "" || mistral.AuthRestricted(rec) {
 		return false
 	}
 	fields := mistral.MistralFields(rec)
@@ -350,11 +343,17 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-func (s *Service) persist(rec *accounts.Record) error {
-	if s.Persist == nil {
-		return nil
+func (s *Service) recordAuthFailure(acc *pool.Account, observed *accounts.Record, err error) error {
+	if !errors.Is(err, mistral.ErrKeyRejected) {
+		return err
 	}
-	return s.Persist(rec)
+	saveErr := pool.SaveMistralUpdate(s.Pool, acc, observed, s.Persist, func(current *accounts.Record) *accounts.Record {
+		if mistral.AuthRestricted(current) {
+			return nil
+		}
+		return mistral.WithRejection(current, "Key 被上游拒绝", s.now())
+	})
+	return errors.Join(err, saveErr)
 }
 
 func (s *Service) lock(uid string) bool {

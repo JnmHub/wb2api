@@ -199,10 +199,8 @@ func discoverMistralModels(ctx context.Context, acc *pool.Account, persist func(
 	if persist == nil {
 		return nil
 	}
-	// A successful read clears an earlier rejection: the operator may have
-	// topped the key up, which is exactly what the button is for.
-	if mistral.RejectedReason(rec) != "" {
-		if err := persist(mistral.WithRejection(rec, "", time.Now())); err != nil {
+	if healed, ok := mistral.HealQuotaRejection(acc.Record(), time.Now()); ok {
+		if err := persist(healed); err != nil {
 			return err
 		}
 	}

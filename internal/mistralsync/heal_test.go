@@ -2,6 +2,7 @@ package mistralsync
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -72,6 +73,44 @@ func TestBalanceClearsRejectedReasonAndAutoSwitchesScope(t *testing.T) {
 	}
 	if until := acc.BalanceCooledUntil(); !until.IsZero() {
 		t.Fatalf("balance cooldown not revived: %v", until)
+	}
+}
+
+func TestMistral401RequiresManualRelease(t *testing.T) {
+	now := time.Now()
+	authorized := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !authorized {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"vibe_budget":{"initial_budget":300,"usage_percentage":0,"currency":"USD"}}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WB_MISTRAL_BASE", srv.URL)
+	rec := mistral.AdoptKey(&accounts.Record{UID: "ms-risk", Realm: realm.Mistral, Enabled: true, Weight: 1}, "mstrl_local_test_key_12345", mistral.ScopeVibe, 300)
+	p := pool.New([]*accounts.Record{rec})
+	acc := p.Get(rec.UID)
+	var saved *accounts.Record
+	svc := &Service{Pool: p, Persist: func(r *accounts.Record) error { saved = r; return nil }}
+	if _, err := svc.Balance(context.Background(), acc); !errors.Is(err, mistral.ErrKeyRejected) {
+		t.Fatalf("401: %v", err)
+	}
+	authorized = true
+	if _, err := svc.Balance(context.Background(), acc); err != nil {
+		t.Fatal(err)
+	}
+	later := now.AddDate(0, 2, 0)
+	if saved == nil || pool.NewAccount(saved).State(later) != pool.StatusRestricted || svc.BalanceDue(acc, later) || svc.CatalogueDue(acc, later) {
+		t.Fatal("401 restriction did not survive balance refresh and reload")
+	}
+	acc.ClearCooldowns(false)
+	if pool.MistralKeyUsable(acc.Record()) {
+		t.Fatal("clearing cooldowns lifted the restriction")
+	}
+	if released := acc.ClearCooldowns(true); released == nil || !pool.MistralKeyUsable(released) {
+		t.Fatal("manual release did not restore the key")
 	}
 }
 
