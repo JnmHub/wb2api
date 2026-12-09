@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"wb2api/internal/debuglog"
 	"wb2api/internal/store/settings"
@@ -40,11 +42,47 @@ func (d *DebugLogs) list(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"entries":     entries,
-		"total":       total,
-		"max_entries": d.Store.Capacity(),
-		"debug_keys":  debugKeys,
+		"capture_keywords": keywords(d.Settings),
+		"entries":          entries,
+		"total":            total,
+		"max_entries":      d.Store.Capacity(),
+		"debug_keys":       debugKeys,
 	})
+}
+
+func keywords(st *settings.Store) []string {
+	if f := st.DebugFilter(); f != nil {
+		return f.Keywords
+	}
+	return []string{}
+}
+
+func (d *DebugLogs) setKeywords(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Keywords *string `json:"keywords"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&input); err != nil || input.Keywords == nil {
+		writeErr(w, 400, "缺少关键词文本")
+		return
+	}
+	f, err := debuglog.NewKeywordFilter(*input.Keywords)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	err = d.Settings.Update(func(doc settings.Doc) error {
+		if f == nil {
+			delete(doc, "debug_capture_keywords")
+		} else {
+			doc["debug_capture_keywords"] = strings.Join(f.Keywords, "\n")
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"capture_keywords": keywords(d.Settings)})
 }
 
 func (d *DebugLogs) get(w http.ResponseWriter, r *http.Request) {
@@ -75,4 +113,7 @@ func (d *DebugLogs) Register(mux *http.ServeMux, wrap func(http.Handler) http.Ha
 	mux.Handle("GET /api/v2/debug-logs", h(d.list))
 	mux.Handle("GET /api/v2/debug-logs/{id}", h(d.get))
 	mux.Handle("DELETE /api/v2/debug-logs", h(d.clear))
+	if d.Settings != nil {
+		mux.Handle("PUT /api/v2/debug-logs/keywords", h(d.setKeywords))
+	}
 }

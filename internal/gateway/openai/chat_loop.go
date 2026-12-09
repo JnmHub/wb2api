@@ -141,7 +141,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 	r = r.WithContext(ctx)
 	q := &request{r: r, w: w, start: start, payload: payload, refreshed: map[string]bool{}, anth: opts.anthropic}
 	if key != nil && key.Debug && h.DebugLog != nil {
-		q.debug = newDebugCapture(r, key, opts.rawBody, start)
+		q.debug = newDebugCapture(r, key, opts.rawBody, start, h.Settings.DebugFilter())
 		defer q.finishDebug(h.DebugLog)
 	}
 	defer h.recordAdmissionWait(q)

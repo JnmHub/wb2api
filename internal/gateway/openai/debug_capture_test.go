@@ -142,4 +142,26 @@ func TestDebugModeCapturesOnlyDebugKey(t *testing.T) {
 	if _, total := dbgStore.List(debuglog.Query{KeyID: dbgKey.ID}); total != 2 {
 		t.Fatalf("expected 2 debug entries after auth_disabled request with valid key, got %d", total)
 	}
+	for _, tc := range []struct {
+		terms string
+		want  int
+	}{{"CUSTOM_SYSTEM_PROMPT\nhello debug", 2}, {"HI THERE", 3}, {"", 4}} {
+		if err := st.Update(func(d settings.Doc) error { d["debug_capture_keywords"] = tc.terms; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+		r.Header.Set("Authorization", "Bearer "+dbgSecret)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		list, total := dbgStore.List(debuglog.Query{})
+		if w.Code != 200 || total != tc.want {
+			t.Fatalf("filter %q: HTTP %d, %d records", tc.terms, w.Code, total)
+		}
+		if tc.want == 3 {
+			e, _ := dbgStore.Get(list[0].ID)
+			if len(e.MatchedPassages) != 1 || e.MatchedPassages[0] != "hi there" {
+				t.Fatal(e.MatchedPassages)
+			}
+		}
+	}
 }

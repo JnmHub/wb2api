@@ -53,6 +53,8 @@ type Attempt struct {
 
 // Entry is the complete debug record of one client request.
 type Entry struct {
+	CaptureKeywords     []string          `json:"capture_keywords,omitempty"`
+	MatchedPassages     []string          `json:"matched_passages,omitempty"`
 	ID                  int64             `json:"id"`
 	RequestID           string            `json:"request_id,omitempty"`
 	At                  int64             `json:"at"`   // unix ms
@@ -228,6 +230,11 @@ func (s *Store) List(q Query) ([]Summary, int) {
 }
 
 func matchesNeedle(e *Entry, needle string) bool {
+	for _, text := range e.MatchedPassages {
+		if strings.Contains(strings.ToLower(text), needle) {
+			return true
+		}
+	}
 	if strings.Contains(strings.ToLower(e.Model), needle) ||
 		strings.Contains(strings.ToLower(e.ClientModel), needle) ||
 		strings.Contains(strings.ToLower(e.KeyName), needle) ||

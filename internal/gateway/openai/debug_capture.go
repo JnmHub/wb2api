@@ -20,11 +20,19 @@ type debugCapture struct {
 	entry debuglog.Entry
 }
 
-func newDebugCapture(r *http.Request, key *settings.APIKey, rawBody []byte, start time.Time) *debugCapture {
+func newDebugCapture(r *http.Request, key *settings.APIKey, rawBody []byte, start time.Time, filter *debuglog.KeywordFilter) *debugCapture {
 	if key == nil || !key.Debug {
 		return nil
 	}
 	path := ""
+	var keywords, passages []string
+	if filter != nil {
+		passages = filter.Match(rawBody)
+		if len(passages) == 0 {
+			return nil
+		}
+		keywords = filter.Keywords
+	}
 	method := http.MethodPost
 	var hdrs map[string]string
 	if r != nil {
@@ -38,6 +46,7 @@ func newDebugCapture(r *http.Request, key *settings.APIKey, rawBody []byte, star
 	return &debugCapture{
 		start: start,
 		entry: debuglog.Entry{
+			CaptureKeywords: keywords, MatchedPassages: passages,
 			At:                  start.UnixMilli(),
 			Time:                start.Format("15:04:05.000"),
 			KeyID:               key.ID,

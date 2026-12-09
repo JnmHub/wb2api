@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"wb2api/internal/debuglog"
 	"wb2api/internal/store/accounts"
 )
 
@@ -38,6 +39,7 @@ const (
 type Doc map[string]any
 
 type snapshot struct {
+	debugFilter        *debuglog.KeywordFilter
 	rev                uint64
 	modTime            time.Time
 	size               int64
@@ -74,7 +76,10 @@ func (s *Store) buildSnapshot(modTime time.Time, size int64, exists bool, doc Do
 		}
 	}
 	hasRetry := promptCfg.HasAnyRefusalRetry() || retryCfg.HasAnyEnabled()
+	keywords, _ := doc["debug_capture_keywords"].(string)
+	debugFilter, _ := debuglog.NewKeywordFilter(keywords)
 	return &snapshot{
+		debugFilter:        debugFilter,
 		rev:                s.revSeq.Add(1),
 		modTime:            modTime,
 		size:               size,
@@ -186,6 +191,13 @@ func (s *Store) Get() Doc {
 // View returns the cached document WITHOUT copying. It is for hot-path reads;
 // the result must not be mutated.
 func (s *Store) View() Doc { return s.refresh().doc }
+
+func (s *Store) DebugFilter() *debuglog.KeywordFilter {
+	if s == nil {
+		return nil
+	}
+	return s.refresh().debugFilter
+}
 
 func (s *Store) refresh() *snapshot { return s.refreshWithForce(false) }
 

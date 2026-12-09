@@ -681,6 +681,8 @@ export interface DebugAttempt {
 }
 
 export interface DebugLogEntry {
+  capture_keywords?: string[]
+  matched_passages?: string[]
   id: number
   request_id?: string
   at: number
@@ -730,6 +732,7 @@ export interface DebugLogSummary {
 }
 
 export interface DebugLogList {
+  capture_keywords?: string[]
   entries: DebugLogSummary[]
   total: number
   max_entries: number

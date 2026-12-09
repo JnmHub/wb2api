@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useContext, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, Badge, Button, Card, Empty, Input, Popconfirm, Segmented, Select, Space, Spin, Switch, Tag, Tooltip, Typography } from 'antd'
+import { Alert, Badge, Button, Card, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Tag, Tooltip, Typography } from 'antd'
 import { Bug, Check, ChevronDown, ChevronRight, Copy, Pause, Play, RefreshCw, Trash2, Wrench } from 'lucide-react'
-import { del, get, type DebugAttempt, type DebugLogEntry, type DebugLogList, type DebugLogSummary } from '../api'
+import { del, get, put, type DebugAttempt, type DebugLogEntry, type DebugLogList, type DebugLogSummary } from '../api'
+import { DetailSearchContext, Highlight, RecordSearch } from './RecordSearch'
 import { getRealmColor, getRealmLabel } from '../format'
 import './debug.css'
 
@@ -390,6 +391,8 @@ function CopyMini({ text, label = '复制' }: { text: string; label?: string }) 
 }
 
 function CollapsibleText({ text, defaultOpen = false }: { text: string; defaultOpen?: boolean }) {
+  const term = useContext(DetailSearchContext)
+  const hit = !!term && text.toLowerCase().includes(term.toLowerCase())
   const lineCount = useMemo(() => (text ? text.split('\n').length : 0), [text])
   const needsCollapse = !defaultOpen && (text.length > COLLAPSE_CHARS || lineCount > COLLAPSE_LINES)
   const [expanded, setExpanded] = useState(!needsCollapse)
@@ -399,9 +402,9 @@ function CollapsibleText({ text, defaultOpen = false }: { text: string; defaultO
   }
 
   return (
-    <div className={`dbg-pre-wrap ${needsCollapse && !expanded ? 'is-collapsed' : ''}`}>
-      <pre className="dbg-pre">{text}</pre>
-      {needsCollapse && (
+    <div className={`dbg-pre-wrap ${needsCollapse && !expanded && !hit ? 'is-collapsed' : ''}`}>
+      <pre className="dbg-pre">{hit ? <Highlight text={text} words={[term]} /> : text}</pre>
+      {needsCollapse && !hit && (
         <div className="dbg-fade-bar">
           <Button
             size="small"
@@ -770,6 +773,13 @@ function EntryDetail({ id }: { id: number }) {
     staleTime: 60_000,
   })
   const [attemptIdx, setAttemptIdx] = useState(0)
+  const [term, setTerm] = useState('')
+  const assembled = useMemo(() => (q.data?.attempts ?? []).flatMap(att => {
+    const res = parseUpstreamResponse(att.response_body)
+    if (res.kind !== 'sse') return []
+    const prefix = `第 ${att.index} 次上游尝试 · `
+    return [{ label: prefix + '拼接后的回复', text: res.content }, { label: prefix + '拼接后的推理', text: res.reasoning }, ...res.toolCalls.map(call => ({ label: prefix + call.name, text: call.args }))]
+  }), [q.data])
 
   if (q.isPending) {
     return (
@@ -793,6 +803,9 @@ function EntryDetail({ id }: { id: number }) {
 
   return (
     <div className="dbg-req-body">
+      <RecordSearch entry={e} assembled={assembled} query={term} setQuery={setTerm} />
+      <DetailSearchContext.Provider value={term.trim()}>
+      {!!e.matched_passages?.length && <section className="dbg-capture-hits"><Typography.Text strong>请求关键词命中片段</Typography.Text>{e.matched_passages.map((text, index) => <pre key={index}><Highlight text={text} words={e.capture_keywords ?? []} /></pre>)}</section>}
       {/* Prompt resolution diagnostic banner */}
       {e.prompt && (
         <div className="dbg-prompt-banner">
@@ -821,7 +834,11 @@ function EntryDetail({ id }: { id: number }) {
         <Alert type="error" showIcon message={`网关返回错误（HTTP ${e.status || 500}）`} description={e.error} />
       )}
 
-      {/* Stage 1: Client Request */}
+      {attempts.length > 1 && <Space wrap>
+        <Typography.Text type="secondary">上游尝试</Typography.Text>
+        <Select value={safeIdx} onChange={setAttemptIdx} options={attempts.map((a, idx) => ({ value: idx, label: `#${a.index} ${a.account_nick || a.account_uid?.slice(0, 8) || 'account'} (${a.transport_error ? 'ERR' : a.status || '?'})` }))} />
+      </Space>}
+      <div className="dbg-stage-grid">
       <div className="dbg-stage dbg-stage--client">
         <div className="dbg-stage-head">
           <span className="dbg-stage-title">
@@ -851,20 +868,6 @@ function EntryDetail({ id }: { id: number }) {
         <Alert type="info" showIcon message="该请求在发往上游前已由网关直接结束（无上游请求记录）。" />
       ) : (
         <>
-          {attempts.length > 1 && (
-            <Space wrap>
-              <Typography.Text type="secondary">共发起 {attempts.length} 次上游尝试：</Typography.Text>
-              <Segmented
-                size="small"
-                value={safeIdx}
-                onChange={(v) => setAttemptIdx(Number(v))}
-                options={attempts.map((a, idx) => ({
-                  value: idx,
-                  label: `#${a.index} ${a.account_nick || a.account_uid?.slice(0, 8) || 'account'} (${a.transport_error ? 'ERR' : a.status || '?'})`,
-                }))}
-              />
-            </Space>
-          )}
 
           {curAttempt && (
             <>
@@ -893,11 +896,13 @@ function EntryDetail({ id }: { id: number }) {
                 </div>
               </div>
 
-              <UpstreamResponseView att={curAttempt} />
             </>
           )}
         </>
       )}
+      </div>
+      {curAttempt && <UpstreamResponseView att={curAttempt} />}
+      </DetailSearchContext.Provider>
     </div>
   )
 }
@@ -908,7 +913,16 @@ export function DebugLogsPage() {
   const [realm, setRealm] = useState('')
   const [search, setSearch] = useState('')
   const [paused, setPaused] = useState(false)
-  const [openIds, setOpenIds] = useState<Record<number, boolean>>({})
+  const [active, setActive] = useState<DebugLogSummary | null>(null)
+  const [draft, setDraft] = useState<string | null>(null)
+  const saveKeywords = useMutation({
+    mutationFn: (keywords: string) => put<{ capture_keywords: string[] }>('/api/v2/debug-logs/keywords', { keywords }),
+    onSuccess: (saved) => {
+      qc.setQueriesData<DebugLogList>({ queryKey: ['debug-logs'] }, old => old && ({ ...old, ...saved }))
+      void qc.invalidateQueries({ queryKey: ['debug-logs'] })
+      setDraft(null)
+    },
+  })
 
   const params = useMemo(() => {
     const p = new URLSearchParams()
@@ -928,7 +942,7 @@ export function DebugLogsPage() {
   const clearMut = useMutation({
     mutationFn: () => del('/api/v2/debug-logs'),
     onSuccess: () => {
-      setOpenIds({})
+      setActive(null)
       void qc.invalidateQueries({ queryKey: ['debug-logs'] })
     },
   })
@@ -937,9 +951,7 @@ export function DebugLogsPage() {
   const entries: DebugLogSummary[] = data?.entries ?? []
   const debugKeys = data?.debug_keys ?? []
 
-  const toggleOpen = (id: number) => {
-    setOpenIds((cur) => ({ ...cur, [id]: !cur[id] }))
-  }
+  const keywords = data?.capture_keywords ?? []
 
   return (
     <div className="page">
@@ -1013,6 +1025,16 @@ export function DebugLogsPage() {
 
       {/* Filter toolbar */}
       <Card styles={{ body: { padding: 12 } }} style={{ marginBottom: 12 }}>
+        <Space wrap><Typography.Text strong>新请求捕捉</Typography.Text>{keywords.length ? keywords.map(k => <Tag color="gold" key={k}>{k}</Tag>) : <Typography.Text type="secondary">记录调试 Key 的全部请求</Typography.Text>}
+          <Button size="small" disabled={!data} onClick={() => {saveKeywords.reset(); setDraft(keywords.join('\n'))}}>配置捕捉关键词</Button>
+        </Space>
+      </Card>
+      <Modal title="配置捕捉关键词" open={draft !== null} okText="保存规则" cancelText="取消" confirmLoading={saveKeywords.isPending} onCancel={() => setDraft(null)} onOk={() => saveKeywords.mutate(draft ?? '')}>
+        <p>每行一个词，忽略大小写。客户端原始请求正文命中任一词才记录；留空恢复全部捕捉。仅影响已开启调试的 Key 的新请求。</p>
+        <Input.TextArea aria-label="请求捕捉关键词" placeholder={'例如：\n阅卷老师\nconfidence'} rows={5} value={draft ?? ''} onChange={e => setDraft(e.target.value)} />
+        {saveKeywords.isError && <Alert type="error" message={String(saveKeywords.error)} />}
+      </Modal>
+      <Card styles={{ body: { padding: 12 } }} style={{ marginBottom: 12 }}>
         <Space wrap size={10}>
           <Select
             style={{ width: 180 }}
@@ -1057,15 +1079,15 @@ export function DebugLogsPage() {
         </Card>
       ) : entries.length === 0 ? (
         <Card>
-          <Empty description="暂无调试请求记录：开启某把 Key 的调试开关并发送一条请求后，这里会立刻展示完整分块详情。" />
+          <Empty description={keywords.length ? '暂无符合条件的记录。请使用已开启调试的 Key 发送包含捕捉关键词的请求。' : '暂无符合当前筛选条件的调试请求记录。'} />
         </Card>
       ) : (
         <div className="dbg-list">
           {entries.map((item) => {
-            const isOpen = !!openIds[item.id]
+            const isOpen = active?.id === item.id
             return (
               <div key={item.id} className={`dbg-req-card ${isOpen ? 'is-open' : ''}`}>
-                <div className="dbg-req-head" onClick={() => toggleOpen(item.id)}>
+                <button type="button" className="dbg-req-head" aria-label={`查看调试记录 #${item.id}`} onClick={() => setActive(item)}>
                   <Space wrap size={8}>
                     {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                     <Typography.Text className="mono" type="secondary" style={{ fontSize: 12 }}>
@@ -1105,13 +1127,15 @@ export function DebugLogsPage() {
                       ↑{fmtBytes(item.client_bytes)} / ↓{fmtBytes(item.response_bytes)} · {item.elapsed_ms} ms
                     </Typography.Text>
                   </Space>
-                </div>
-                {isOpen && <EntryDetail id={item.id} />}
+                </button>
               </div>
             )
           })}
         </div>
       )}
+      <Drawer open={active !== null} size="100%" title={active ? `调试记录 #${active.id} · ${active.model || active.endpoint}` : '调试记录'} onClose={() => setActive(null)} styles={{ body: { padding: 0 } }}>
+        {active && <EntryDetail key={active.id} id={active.id} />}
+      </Drawer>
     </div>
   )
 }
