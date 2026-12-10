@@ -122,3 +122,19 @@ func TestFinalFailureErrorsSanitized(t *testing.T) {
 		}
 	}
 }
+
+// OpenDesign diagnostics may quote private request data. Only structured,
+// explicitly recognized values may be returned to clients or the ledger.
+func TestOpenDesignStructuredErrorFields(t *testing.T) {
+	const id = "01a25dcd7c037fc2a8e8b18b522d9b10"
+	for _, tc := range []struct{ body, code, detail string }{
+		{`{"error":{"code":"unsupported_parameter","param":"messages[4].content","message":"PRIVATE"},"request_id":"` + id + `"}`, "unsupported_parameter", "field: messages[4].content; upstream request_id: " + id},
+		{`{"error":{"code":"PRIVATE","param":"tools[0].function.parameters.PRIVATE"},"request_id":"PRIVATE","error_code":"PRIVATE"}`, "", ""},
+		{`{"error":{"message":"unknown PRIVATE"}}`, "", ""},
+	} {
+		code, detail := openDesignErrorFields([]byte(tc.body))
+		if code != tc.code || detail != tc.detail {
+			t.Errorf("got %q %q", code, detail)
+		}
+	}
+}

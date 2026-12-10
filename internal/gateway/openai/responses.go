@@ -74,6 +74,10 @@ func (rh *Responses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.openDesignAttachments(r, key, payload, "input"); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
+		return
+	}
 	opt := responses.Options{PreserveContract: preserveContract(),
 		Logf: func(f string, a ...any) { h.logger().Info(fmt.Sprintf(f, a...)) }}
 	if h.Catalog != nil {
@@ -102,7 +106,11 @@ func (rh *Responses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.responsesWhole(q, acc, cancel, idle, body, q.viewModel(), info)
 		}
 	}
-	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream,
+	var format *jsonx.Obj
+	if text, ok := payload.Obj("text"); ok {
+		format, _ = text.Obj("format")
+	}
+	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream, responsesFormat: format,
 		sessionKey: extractSessionKey(r, payload), sink: sink, rawBody: body})
 }
 

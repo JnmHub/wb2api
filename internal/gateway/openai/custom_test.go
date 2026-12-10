@@ -249,6 +249,105 @@ func TestOpenDesignReasoningStreamAndJSON(t *testing.T) {
 	}
 }
 
+func TestOpenDesignResponsesPreservesCodexSchemaAndStream(t *testing.T) {
+	t.Setenv("WB_PRESERVE_REQUEST_CONTRACT", "0")
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	const model = "deepseek-v4.1-flash-eco"
+	const schema = `{"type":"object","properties":{"marker":{"type":"string"}},"required":["marker"],"additionalProperties":false}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wire struct {
+			Model         string
+			Stream        bool
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+			Format struct {
+				Type       string
+				JSONSchema struct {
+					Name   string
+					Strict bool
+					Schema json.RawMessage
+				} `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			t.Error(err)
+		}
+		format := wire.Format
+		if wire.Model != model || !wire.Stream || !wire.StreamOptions.IncludeUsage || format.Type != "json_schema" || format.JSONSchema.Name != "codex_output_schema" || !format.JSONSchema.Strict || string(format.JSONSchema.Schema) != schema {
+			t.Errorf("unexpected OpenDesign request: %+v", wire)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"marker\\\":\\\"ECO42\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer up.Close()
+	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", AccessToken: "test", Enabled: true, Weight: 1}, up.URL)
+	h := &Handler{Pool: pool.New([]*accounts.Record{rec}), Settings: st, Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign"}
+	body := `{"model":"` + model + `","stream":true,"input":"Use ECO42 as the marker.","text":{"format":{"type":"json_schema","name":"codex_output_schema","strict":true,"schema":` + schema + `}}}`
+	w := httptest.NewRecorder()
+	(&Responses{Chat: h}).ServeHTTP(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ECO42") || !strings.Contains(w.Body.String(), "event: response.completed") {
+		t.Fatalf("unexpected client response: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOpenDesignEcoAttachmentsAndParameterErrors(t *testing.T) {
+	t.Setenv("WB_ENABLE_ANTHROPIC_MESSAGES", "1")
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(b, []byte("RUBY_483")) {
+			t.Error("attachment missing from outgoing chat")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"RUBY_483"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
+	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign"}
+	mux := http.NewServeMux()
+	mux.Handle("/responses", &Responses{Chat: h})
+	mux.Handle("/messages", &Messages{Chat: h})
+	mux.Handle("/chat", h)
+	const model = `"model":"deepseek-v4.1-flash-eco"`
+	for _, tc := range []struct{ path, field, part, want string }{
+		{"/responses", "input", `{"type":"input_file","file_data":"data:text/plain;base64,UlVCWV80ODM="}`, ""},
+		{"/responses", "input", `{"type":"input_file","file_id":"private"}`, "unsupported input_file"},
+		{"/responses", "input", `{"type":"input_image","file_id":"private"}`, "unsupported input_image"},
+		{"/messages", "messages", `{"type":"document","source":{"type":"text","data":"RUBY_483"}}`, ""},
+		{"/messages", "messages", `{"type":"document","source":{"type":"url","url":"private"}}`, "unsupported document"},
+	} {
+		for _, extra := range []string{"", `,{"type":"text","text":"What is the marker?"}`} {
+			body := `{` + model + `,"` + tc.field + `":[{"role":"user","content":[` + tc.part + extra + `]}]}`
+			before := calls.Load()
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("POST", tc.path, strings.NewReader(body)))
+			if tc.want == "" {
+				if w.Code != 200 || calls.Load() != before+1 || !strings.Contains(w.Body.String(), "RUBY_483") {
+					t.Fatalf("%s success: %d %s", tc.path, w.Code, w.Body.String())
+				}
+			} else if w.Code != 400 || calls.Load() != before || !strings.Contains(w.Body.String(), tc.want) || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("%s rejection: %d %s", tc.path, w.Code, w.Body.String())
+			}
+		}
+	}
+	for _, tc := range []struct{ params, content, field string }{{`"logprobs":true,`, "Hi", "logprobs"}, {`"n":2,`, "Hi", "n:"}, {`"response_format":{"type":"json_object"},`, "Reply OK.", "response_format.type"}, {"", "", "messages[0].content"}} {
+		before := calls.Load()
+		body := `{` + model + `,` + tc.params + `"messages":[{"role":"user","content":"` + tc.content + `"},{"role":"user","content":"Reply OK."}]}`
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/chat", strings.NewReader(body)))
+		if w.Code != 400 || calls.Load() != before || !strings.Contains(w.Body.String(), tc.field) {
+			t.Fatalf("%s: %d %s", tc.field, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestOpenDesignUpstreamErrorsStayInScope(t *testing.T) {
 	st := settings.Open(t.TempDir())
 	st.SyncCustomChannels()

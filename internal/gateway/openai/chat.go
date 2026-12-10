@@ -639,12 +639,13 @@ type sinkFunc func(q *request, acc *pool.Account, cancel context.CancelFunc, idl
 // failover, identity, error handling) with its own request translation and
 // response rendering.
 type runOpts struct {
-	forceStream bool
-	stream      bool
-	sessionKey  string
-	sink        sinkFunc
-	anthropic   bool // report errors in the Anthropic envelope
-	rawBody     []byte
+	forceStream     bool
+	stream          bool
+	sessionKey      string
+	sink            sinkFunc
+	anthropic       bool       // report errors in the Anthropic envelope
+	responsesFormat *jsonx.Obj // original Responses text.format for OpenDesign
+	rawBody         []byte
 }
 
 func (h *Handler) emit(ev UsageEvent) {

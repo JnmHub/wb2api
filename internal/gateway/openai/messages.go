@@ -112,6 +112,10 @@ func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "request body must be a JSON object")
 		return
 	}
+	if err := h.openDesignAttachments(r, key, payload, "messages"); err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	opt := anthropic.Options{}
 	if h.Catalog != nil {
 		opt.MaxOutputTokens = h.Catalog.MaxOutputTokens

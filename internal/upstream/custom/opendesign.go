@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -384,25 +385,101 @@ func odMedia(out *jsonx.Obj, maxImages, remaining int) {
 
 // Count serialized UTF-8 bytes (conservative for byte-based tokenizers) plus
 // framing. Image tokens are model-specific; base64 is transport, not text.
-func odMessageCost(v any) (int, error) {
+func odMessageCost(v any, estimateText bool) (int, error) {
 	m := odObject(v)
 	if m == nil {
 		return 0, errors.New("invalid OpenDesign message")
 	}
 	reserve := 16
+	savings := 0
+	if s, ok := m.Str("content"); ok && estimateText {
+		savings = odTextSavings(s)
+	}
 	if parts, ok := m.Arr("content"); ok {
 		cp := append([]any(nil), parts...)
 		for j, raw := range cp {
-			if b := odObject(raw); b != nil && b.Get("type") == "image_url" {
+			b := odObject(raw)
+			if b == nil {
+				continue
+			}
+			if b.Get("type") == "image_url" {
 				cp[j] = nil
 				reserve += odImageReserve
+			} else if estimateText && b.Get("type") == "text" {
+				s, _ := b.Str("text")
+				savings += odTextSavings(s)
 			}
 		}
 		m = m.Clone()
 		m.Set("content", cp)
 	}
 	b, err := jsonx.Marshal(m)
-	return len(b) + reserve, err
+	return len(b) + reserve - savings, err
+}
+
+// Estimate at least one token per two ASCII letters within a word. Count
+// punctuation, non-ASCII bytes and the entire message envelope conservatively.
+// The separate full-window check still uses one token per serialized byte.
+func odTextSavings(s string) int {
+	savings, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			run++
+			if run%2 == 0 {
+				savings++
+			}
+		} else {
+			run = 0
+		}
+	}
+	return savings
+}
+
+// ParameterError contains only a gateway-generated field path and reason.
+type ParameterError struct{ Field, Reason string }
+
+func (e *ParameterError) Error() string { return e.Field + ": " + e.Reason }
+
+func odValidateEco(out *jsonx.Obj) error {
+	if out.Get("logprobs") == true {
+		return &ParameterError{"logprobs", "token probabilities are not supported by this model"}
+	}
+	if n, ok := anyFloat(out.Get("n")); ok && n > 1 {
+		return &ParameterError{"n", "this model returns only one choice"}
+	}
+	format := odObject(out.Get("response_format"))
+	needsJSON := format != nil && format.Get("type") == "json_object"
+	messages, _ := out.Arr("messages")
+	for i, raw := range messages {
+		m := odObject(raw)
+		if m == nil {
+			continue
+		}
+		if s, ok := m.Str("content"); ok {
+			if s == "" && m.Get("role") == "user" {
+				return &ParameterError{fmt.Sprintf("messages[%d].content", i), "user message must not be empty"}
+			}
+			if needsJSON && strings.Contains(strings.ToLower(s), "json") {
+				needsJSON = false
+			}
+		}
+		if parts, ok := m.Arr("content"); ok && needsJSON {
+			for _, rawPart := range parts {
+				if part := odObject(rawPart); part != nil && part.Get("type") == "text" {
+					s, _ := part.Str("text")
+					if strings.Contains(strings.ToLower(s), "json") {
+						needsJSON = false
+						break
+					}
+				}
+			}
+		}
+	}
+	if needsJSON {
+		return &ParameterError{"response_format.type", "json_object requires a message requesting JSON"}
+	}
+	return nil
 }
 
 func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits, info Model) ([]byte, int, error) {
@@ -417,6 +494,12 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 	window := odLimit(info.ContextWindow, 32768)
 	input := odLimit(info.InputBudget, min(window, 32768))
 	maxOutput := min(odLimit(info.MaxOutput, 4096), max(1, window/2))
+	eco := strings.EqualFold(model, "deepseek-v4.1-flash-eco")
+	if eco {
+		if err := odValidateEco(out); err != nil {
+			return nil, 0, err
+		}
+	}
 	output := odOptions(out, maxOutput)
 	budget := min(input, window-output)
 	if maxImages <= 0 {
@@ -437,9 +520,19 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 		inline = min(inline, max(0, limits.Bytes-len(fixed)-1024))
 	}
 	odMedia(out, min(maxImages, odImageLimit, max(0, (budget-512)/odImageReserve)), inline)
-	delta, err := chathistory.FitMessages(out, budget, odMessageCost)
+	delta, err := chathistory.FitMessages(out, budget, func(v any) (int, error) { return odMessageCost(v, true) })
 	if err != nil {
 		return nil, 0, err
+	}
+	// The estimate discounts at most half the bytes. Only run the more
+	// conservative window check when the input allowance could exceed it.
+	windowBudget := window - output - len(fixed) - 256
+	if int64(budget)*2 > int64(windowBudget) {
+		more, e := chathistory.FitMessages(out, windowBudget, func(v any) (int, error) { return odMessageCost(v, false) })
+		if e != nil {
+			return nil, 0, e
+		}
+		delta += more
 	}
 	wire, err := jsonx.Marshal(out)
 	if err == nil && limits.Bytes > 0 && len(wire) > limits.Bytes {
@@ -452,5 +545,11 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 		delta += more
 		wire, err = jsonx.Marshal(out)
 	}
-	return wire, delta, err
+	if eco && delta > 0 && err == nil {
+		err = odValidateEco(out)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return wire, delta, nil
 }

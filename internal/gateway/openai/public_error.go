@@ -1,13 +1,51 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"wb2api/internal/gateway/ratelimit"
 )
+
+var odSafeField = regexp.MustCompile(`^(?:model|logprobs|top_logprobs|n|response_format(?:\.type)?|max_tokens|temperature|top_p|tool_choice|messages\[[0-9]{1,6}\]\.(?:role|content(?:\[[0-9]{1,6}\]\.(?:type|text|image_url))?|tool_call_id)|tools\[[0-9]{1,6}\]\.function\.(?:name|parameters))$`)
+var odRequestID = regexp.MustCompile(`^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$`)
+var odVendorCode = regexp.MustCompile(`^(?:[0-9]{1,12}|(?:InferHub|TM|APIG)\.[0-9.]{1,32}|invalid_request_error|invalid_parameter|unsupported_parameter|context_length_exceeded)$`)
+
+func openDesignErrorFields(body []byte) (code, diagnostic string) {
+	var doc struct {
+		Error struct {
+			Param string
+			Code  json.RawMessage
+		}
+		Code json.RawMessage `json:"error_code"`
+		ID   string          `json:"request_id"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return "", ""
+	}
+	for _, raw := range []json.RawMessage{doc.Error.Code, doc.Code} {
+		candidate := string(raw)
+		if len(raw) > 0 && raw[0] == '"' {
+			_ = json.Unmarshal(raw, &candidate)
+		}
+		if odVendorCode.MatchString(candidate) {
+			code = candidate
+			break
+		}
+	}
+	var fields []string
+	if odSafeField.MatchString(doc.Error.Param) {
+		fields = append(fields, "field: "+doc.Error.Param)
+	}
+	if odRequestID.MatchString(doc.ID) {
+		fields = append(fields, "upstream request_id: "+doc.ID)
+	}
+	return code, strings.Join(fields, "; ")
+}
 
 // publicUpstreamDetail classifies untrusted upstream diagnostics into fixed
 // public phrases. Redacting known token patterns is not sufficient: a server

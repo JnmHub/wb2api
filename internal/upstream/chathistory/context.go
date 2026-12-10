@@ -73,33 +73,21 @@ func FitMessages(out *jsonx.Obj, budget int, cost func(any) (int, error)) (int, 
 			if err != nil {
 				return 0, err
 			}
-			excess := used - budget
-			switch content := m.Get("content").(type) {
-			case string:
-				m.Set("content", shortenText(content, excess))
-			case []any:
-				parts := append([]any(nil), content...)
-				for j, b := range parts {
-					if excess <= 0 {
-						break
-					}
-					if typ, _ := objStr(b, "type"); typ != "text" {
-						continue
-					}
-					s, _ := objStr(b, "text")
-					p := copyObject(b)
-					short := shortenText(s, excess)
-					p.Set("text", short)
-					parts[j] = p
-					excess -= len(s) - len(short)
+			content := m.Get("content")
+			n := old
+			// The budget may be in estimated tokens. Removing one byte per
+			// excess unit need not suffice; measure again before accepting.
+			cutBytes := used - budget
+			for {
+				m.Set("content", shortenContent(content, cutBytes))
+				n, err = cost(m)
+				if err != nil {
+					return 0, err
 				}
-				m.Set("content", parts)
-			default:
-				continue
-			}
-			n, err := cost(m)
-			if err != nil {
-				return 0, err
+				if used-old+n <= budget || old == n || cutBytes >= 2*old {
+					break
+				}
+				cutBytes += max(used-old+n-budget, cutBytes/2)
 			}
 			used -= old - n
 			removed += messageTokens(msg, nil) - messageTokens(m, nil)
@@ -111,6 +99,31 @@ func FitMessages(out *jsonx.Obj, budget int, cost func(any) (int, error)) (int, 
 	}
 	out.Set("messages", kept)
 	return removed, nil
+}
+
+func shortenContent(content any, excess int) any {
+	switch c := content.(type) {
+	case string:
+		return shortenText(c, excess)
+	case []any:
+		parts := append([]any(nil), c...)
+		for i, block := range c {
+			if excess <= 0 {
+				break
+			}
+			if typ, _ := objStr(block, "type"); typ != "text" {
+				continue
+			}
+			s, _ := objStr(block, "text")
+			part := copyObject(block)
+			short := shortenText(s, excess)
+			part.Set("text", short)
+			parts[i] = part
+			excess -= len(s) - len(short)
+		}
+		return parts
+	}
+	return content
 }
 
 func shortenText(s string, excess int) string {

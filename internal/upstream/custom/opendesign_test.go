@@ -2,6 +2,7 @@ package custom
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"image"
@@ -12,6 +13,34 @@ import (
 	"wb2api/internal/jsonx"
 	"wb2api/internal/upstream/chathistory"
 )
+
+func TestOpenDesignEcoLongInputRetainsEveryMessage(t *testing.T) {
+	left := "START " + strings.Repeat("apple ", 30000)
+	right := "MID " + strings.Repeat("apple ", 30000) + "END"
+	const model = "deepseek-v4.1-flash-eco"
+	for _, texts := range [][]string{{left + right}, {left, right}} {
+		var messages []any
+		for _, text := range texts {
+			messages = append(messages, map[string]any{"role": "user", "content": text})
+		}
+		p := jsonx.NewObj()
+		p.Set("messages", messages)
+		p.Set("max_tokens", 512)
+		wire, removed, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{}, Model{ContextWindow: 1048000, InputBudget: 328000, MaxOutput: 128000})
+		if err != nil || removed != 0 {
+			t.Fatalf("removed=%d error=%v", removed, err)
+		}
+		var got struct{ Messages []struct{ Content string } }
+		if err := json.Unmarshal(wire, &got); err != nil || len(got.Messages) != len(texts) {
+			t.Fatalf("messages=%d error=%v", len(got.Messages), err)
+		}
+		for i, text := range texts {
+			if sha256.Sum256([]byte(text)) != sha256.Sum256([]byte(got.Messages[i].Content)) {
+				t.Fatalf("message %d changed", i)
+			}
+		}
+	}
+}
 
 func TestOpenDesignNormalizeAndBoundImages(t *testing.T) {
 	models, err := ParseModelsBody([]byte(`{"data":[{"id":"vision","architecture":{"input_modalities":["text","image"]},"metadata":{"context_limit":1048000,"context_budget":232000,"output_budget":32000}}]}`))

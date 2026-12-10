@@ -160,14 +160,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			return
 		}
 	}
-	switch explicit := requestRealm(r, key); {
-	case explicit != "":
-		q.realm = explicit
-	case pinned != nil:
-		q.realm = pinned.Realm
-	default:
-		q.realm = h.activeRealm()
-	}
+	q.realm = h.targetRealm(r, key)
 	// Mistral and custom channels are plain OpenAI endpoints too: the WorkBuddy
 	// "background" hint and system-prompt shaping below must not touch them.
 	if !realm.IsRaccoon(q.realm) && !realm.IsMistral(q.realm) && !realm.IsCustom(q.realm) {
@@ -239,11 +232,21 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		}
 	}
 	if realm.IsCustom(q.realm) {
-		if ch, ok := h.customChannel(q.realm); ok && !ch.Enabled {
+		ch, ok := h.customChannel(q.realm)
+		if ok && !ch.Enabled {
 			q.httpErr(http.StatusServiceUnavailable,
 				fmt.Sprintf("自定义渠道 %s 已停用。", ch.Name),
 				"invalid_request_error")
 			return
+		}
+		if ok && ch.PlatformType == custom.PlatformOpenDesign && opts.forceStream {
+			payload.Set("stream", q.stream)
+			if q.stream {
+				payload.Set("stream_options", map[string]any{"include_usage": true})
+			}
+			if opts.responsesFormat != nil && !payload.Has("response_format") {
+				payload.Set("response_format", opts.responsesFormat)
+			}
 		}
 	}
 	if realm.IsMistral(q.realm) {
@@ -683,6 +686,17 @@ func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 	code := upstreamCodeOf(body)
 	msg := withUpstreamCode(fmt.Sprintf("upstream %d: %s", res.status, detail), code)
 	diagnostic := ""
+	if q.openDesign && (res.status == http.StatusBadRequest || res.status == http.StatusUnprocessableEntity) {
+		code, diagnostic = openDesignErrorFields(body)
+		msg = withUpstreamCode(fmt.Sprintf("upstream %d: %s", res.status, detail), code)
+		if diagnostic != "" {
+			msg += "; " + diagnostic
+		}
+		if res.paramError != nil {
+			msg = res.paramError.Error()
+			diagnostic = msg
+		}
+	}
 	if realm.IsCodeArts(acc.Realm) && res.status == http.StatusBadRequest {
 		if fault := codearts.ParseChatError(body); fault != nil && fault.Code == codearts.ModelArtsInvalidRequestCode {
 			code, diagnostic = fault.Code, fault.Diagnostic
@@ -717,9 +731,10 @@ const (
 )
 
 type result struct {
-	kind   resultKind
-	status int
-	body   []byte
+	kind       resultKind
+	status     int
+	body       []byte
+	paramError *custom.ParameterError
 }
 
 func (h *Handler) chatURL(acc *pool.Account, product string) string {
@@ -760,7 +775,9 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	product := identity.NormalizeProduct(rec.Product)
 	out := h.buildOutbound(q, rec, product)
 	if out.err != nil {
-		return result{kind: stop, status: http.StatusBadRequest, body: publicRequestError(out.err.Error())}
+		var param *custom.ParameterError
+		errors.As(out.err, &param)
+		return result{kind: stop, status: http.StatusBadRequest, body: publicRequestError(out.err.Error()), paramError: param}
 	}
 
 	if isCodeArts {
