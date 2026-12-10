@@ -683,6 +683,8 @@ export interface DebugAttempt {
 export interface DebugLogEntry {
   capture_keywords?: string[]
   matched_passages?: string[]
+  removed_empty_user_count?: number
+  removed_empty_user_indices?: number[]
   id: number
   request_id?: string
   at: number

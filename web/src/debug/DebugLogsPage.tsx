@@ -807,6 +807,11 @@ function EntryDetail({ id }: { id: number }) {
       <DetailSearchContext.Provider value={term.trim()}>
       {!!e.matched_passages?.length && <section className="dbg-capture-hits"><Typography.Text strong>请求关键词命中片段</Typography.Text>{e.matched_passages.map((text, index) => <pre key={index}><Highlight text={text} words={e.capture_keywords ?? []} /></pre>)}</section>}
       {/* Prompt resolution diagnostic banner */}
+      {!!e.removed_empty_user_count && (
+        <Typography.Text type="secondary">
+          已移除 {e.removed_empty_user_count} 条历史空 user 消息。原始 messages 索引（从 0 起）：{e.removed_empty_user_indices?.join(', ')}
+        </Typography.Text>
+      )}
       {e.prompt && (
         <div className="dbg-prompt-banner">
           <Typography.Text strong>提示词处理诊断：</Typography.Text>

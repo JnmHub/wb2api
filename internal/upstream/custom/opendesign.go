@@ -329,6 +329,65 @@ func odImageURL(s string, remaining int) (string, int) {
 	return "data:" + mime + ";base64," + data, len(data)
 }
 
+// RemoveOpenDesignEmptyUserHistory repairs parsed Chat input before message
+// normalization can turn null into "". Indices refer to the original array.
+func RemoveOpenDesignEmptyUserHistory(payload *jsonx.Obj) []int {
+	messages, _ := payload.Arr("messages")
+	var candidates []int
+	confirmed := 0
+	for i, raw := range messages {
+		msg, ok := raw.(*jsonx.Obj)
+		if !ok || msg.Get("role") != "user" {
+			continue
+		}
+		if msg.Len() == 2 && msg.Get("content") == "" {
+			candidates = append(candidates, i)
+		} else if len(candidates) > confirmed && odHasUserInput(msg) {
+			confirmed = len(candidates)
+		}
+	}
+	if confirmed == 0 {
+		return nil
+	}
+	removed := candidates[:confirmed]
+	kept := make([]any, 0, len(messages)-confirmed)
+	start := 0
+	for _, i := range removed {
+		kept = append(kept, messages[start:i]...)
+		start = i + 1
+	}
+	payload.Set("messages", append(kept, messages[start:]...))
+	return removed
+}
+
+func odHasUserInput(msg *jsonx.Obj) bool {
+	if text, ok := msg.Str("content"); ok {
+		return text != ""
+	}
+	parts, _ := msg.Arr("content")
+	for _, raw := range parts {
+		p, ok := raw.(*jsonx.Obj)
+		if !ok {
+			continue
+		}
+		switch p.Get("type") {
+		case "text":
+			if s, _ := p.Str("text"); s != "" {
+				return true
+			}
+		case "image_url", "input_image":
+			rawURL, _ := p.Str("image_url")
+			if image, ok := p.Obj("image_url"); ok {
+				rawURL, _ = image.Str("url")
+			}
+			if url, _ := odImageURL(rawURL, odInlineBudget); url != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func odMedia(out *jsonx.Obj, maxImages, remaining int) {
 	msgs, _ := out.Arr("messages")
 	next := append([]any(nil), msgs...)

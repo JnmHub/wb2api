@@ -7,12 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"wb2api/internal/debuglog"
 	"wb2api/internal/pool"
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
@@ -337,14 +340,91 @@ func TestOpenDesignEcoAttachmentsAndParameterErrors(t *testing.T) {
 			}
 		}
 	}
-	for _, tc := range []struct{ params, content, field string }{{`"logprobs":true,`, "Hi", "logprobs"}, {`"n":2,`, "Hi", "n:"}, {`"response_format":{"type":"json_object"},`, "Reply OK.", "response_format.type"}, {"", "", "messages[0].content"}} {
+	for _, tc := range []struct{ params, content, field string }{{`"logprobs":true,`, "Hi", "logprobs"}, {`"n":2,`, "Hi", "n:"}, {`"response_format":{"type":"json_object"},`, "Reply OK.", "response_format.type"}, {"", "", "messages[1].content"}} {
 		before := calls.Load()
-		body := `{` + model + `,` + tc.params + `"messages":[{"role":"user","content":"` + tc.content + `"},{"role":"user","content":"Reply OK."}]}`
+		body := `{` + model + `,` + tc.params + `"messages":[{"role":"user","content":"Reply OK."},{"role":"user","content":"` + tc.content + `"}]}`
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest("POST", "/chat", strings.NewReader(body)))
 		if w.Code != 400 || calls.Load() != before || !strings.Contains(w.Body.String(), tc.field) {
 			t.Fatalf("%s: %d %s", tc.field, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestOpenDesignChatEmptyUserHistory(t *testing.T) {
+	const empty = `{"role":"user","content":""}`
+	const question = `{"role":"user","content":"current question"}`
+	const call = `{"role":"assistant","content":null,"tool_calls":[{"id":"call42","type":"function","function":{"name":"read","arguments":"{}"}}]}`
+	const result = `{"role":"tool","tool_call_id":"call42","content":""}`
+	const image = `{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/input.png"}}]}`
+	const space = `{"role":"user","content":" "}`
+	const array = `{"role":"user","content":[]}`
+	const textParts = `{"role":"user","content":[{"type":"text","text":"hello"}]}`
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	secret, debug := "local-test-key", true
+	if _, err := st.CreateKey(settings.KeyInput{Key: &secret, Debug: &debug}); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
+	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", DebugLog: debuglog.New(20)}
+	const system = `{"role":"system","content":"instructions"}`
+	for _, tc := range []struct {
+		name, input, wire, errField string
+		indices                     []int
+	}{
+		{"483", system + "," + strings.Repeat(empty+",", 11) + question, system + "," + question, "", []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}},
+		{"only empty", empty, "", "messages[0].content", nil},
+		{"trailing empty", empty + "," + question + "," + empty, "", "messages[1].content", []int{0}},
+		{"tool history", empty + "," + call + "," + result + "," + question, strings.Replace(call, "null", `""`, 1) + "," + result + "," + question, "", []int{0}}, // existing upstream adapter normalizes assistant null
+		{"extra field", `{"role":"user","content":"","name":"client"},` + question, "", "messages[0].content", nil},
+		{"null", `{"role":"user","content":null},` + question, "", "messages[0].content", nil},
+		{"array and space", array + "," + space + "," + question, array + "," + space + "," + question, "", nil},
+		{"image", empty + "," + image, image, "", []int{0}},
+		{"text blocks", empty + "," + textParts, textParts, "", []int{0}},
+		{"invalid image", empty + `,` + `{"role":"user","content":[{"type":"image_url","image_url":{"url":"not-an-image-url"}}]}`, "", "messages[0].content", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"deepseek-v4.1-flash-eco","messages":[` + tc.input + `]}`
+			r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+secret)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			list, _ := h.DebugLog.List(debuglog.Query{Limit: 1})
+			if len(list) != 1 {
+				t.Fatal("missing debug record")
+			}
+			entry, _ := h.DebugLog.Get(list[0].ID)
+			if entry.ClientBody != body || entry.RemovedEmptyUserCount != len(tc.indices) || !slices.Equal(entry.RemovedEmptyUserIndices, tc.indices) {
+				t.Fatalf("unexpected debug record: count=%d indices=%v", entry.RemovedEmptyUserCount, entry.RemovedEmptyUserIndices)
+			}
+			if tc.errField != "" {
+				if w.Code != 400 || !strings.Contains(w.Body.String(), tc.errField+": user message must not be empty") || len(entry.Attempts) != 0 {
+					t.Fatalf("status=%d body=%s attempts=%d", w.Code, w.Body.String(), len(entry.Attempts))
+				}
+				return
+			}
+			if w.Code != 200 || len(entry.Attempts) != 1 {
+				t.Fatalf("status=%d attempts=%d: %s", w.Code, len(entry.Attempts), w.Body.String())
+			}
+			var sent struct{ Messages []any }
+			if err := json.Unmarshal([]byte(entry.Attempts[0].RequestBody), &sent); err != nil {
+				t.Fatal(err)
+			}
+			var want []any
+			if err := json.Unmarshal([]byte("["+tc.wire+"]"), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(sent.Messages, want) {
+				t.Fatalf("unexpected outbound messages: %v", sent.Messages)
+			}
+		})
 	}
 }
 

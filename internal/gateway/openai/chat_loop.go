@@ -239,6 +239,13 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 				"invalid_request_error")
 			return
 		}
+		if ok && ch.PlatformType == custom.PlatformOpenDesign && opts.sink == nil {
+			removed := custom.RemoveOpenDesignEmptyUserHistory(payload)
+			if q.debug != nil {
+				q.debug.entry.RemovedEmptyUserCount = len(removed)
+				q.debug.entry.RemovedEmptyUserIndices = removed
+			}
+		}
 		if ok && ch.PlatformType == custom.PlatformOpenDesign && opts.forceStream {
 			payload.Set("stream", q.stream)
 			if q.stream {

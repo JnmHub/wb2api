@@ -53,6 +53,9 @@ type Attempt struct {
 
 // Entry is the complete debug record of one client request.
 type Entry struct {
+	RemovedEmptyUserCount   int   `json:"removed_empty_user_count,omitempty"`
+	RemovedEmptyUserIndices []int `json:"removed_empty_user_indices,omitempty"`
+
 	CaptureKeywords     []string          `json:"capture_keywords,omitempty"`
 	MatchedPassages     []string          `json:"matched_passages,omitempty"`
 	ID                  int64             `json:"id"`
