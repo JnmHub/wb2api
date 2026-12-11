@@ -803,7 +803,7 @@ func egressKey(rawURL, proxy string) string {
 }
 
 // try performs one upstream attempt with acc.
-func (h *Handler) try(q *request, acc *pool.Account) result {
+func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 	rec := acc.Record()
 	if realm.IsRaccoon(rec.Realm) && !raccoon.AllowsModel(rec, q.model) {
 		// Discovery can change after selection. This attempt never reached the
@@ -923,6 +923,15 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		}
 	}
 	dbgAttempt := q.debug.beginAttempt(acc, rec, product, target, hdrs, out)
+	if out.singleAttempt {
+		// Transport and first-output failures may normally rotate accounts.
+		// Once dispatched, never replay this unverified near-limit payload.
+		defer func() {
+			if res.kind == retry || res.kind == retrySame {
+				res.kind = abort
+			}
+		}()
+	}
 	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, wireReq)
 	if traceTimings {
 		h.logger().Info("trace", "pre_ms", tDo.Sub(q.start).Milliseconds(), "upstream_headers_ms", time.Since(tDo).Milliseconds())
@@ -951,6 +960,9 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 		eb := readUpstreamErrorBody(body, cancel, 2*time.Second)
 		dbgAttempt.setErrorResponse(resp.StatusCode, resp.Header, eb)
 		res := h.classify(q, acc, resp.StatusCode, eb, egressKey(target, acc.Proxy()), rec)
+		if out.singleAttempt {
+			res = result{kind: stop, status: resp.StatusCode, body: eb}
+		}
 		res.providerResponse = true
 		return res
 	}
@@ -1054,6 +1066,7 @@ type outbound struct {
 	names               *codearts.ToolNameMap
 	maxTokens           int64
 	removedPromptTokens int
+	singleAttempt       bool
 	err                 error
 }
 
@@ -1112,8 +1125,8 @@ func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product
 						break
 					}
 				}
-				body, removed, err := custom.PrepareOpenDesign(payload, q.model, maxImages, limits, budget)
-				return outbound{body: body, removedPromptTokens: removed, err: err}
+				body, admission, err := custom.PrepareOpenDesign(payload, q.model, maxImages, limits, budget)
+				return outbound{body: body, removedPromptTokens: admission.RemovedTokens, singleAttempt: admission.SingleAttempt, err: err}
 			}
 		}
 		body, removed, err := custom.PrepareLimited(payload, q.model, maxImages, limits)

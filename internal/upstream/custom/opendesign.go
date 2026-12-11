@@ -9,7 +9,6 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
-	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -471,13 +470,13 @@ func odMessageCost(v any) (int, error) {
 		m.Set("content", cp)
 	}
 	b, err := jsonx.Marshal(m)
-	return odEstimatedTokens(b) + reserve, err
+	return odJSONTokenEstimate(b) + reserve, err
 }
 
 // Estimate one token per two ASCII letters within a word and two per Han
 // character. Charge remaining bytes individually. This is an admission
 // estimate, not reported usage; apply it equally to tool and message JSON.
-func odEstimatedTokens(s []byte) int {
+func odJSONTokenEstimate(s []byte) int {
 	savings, run := 0, 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -498,6 +497,24 @@ func odEstimatedTokens(s []byte) int {
 		}
 	}
 	return len(s) - savings
+}
+
+// Count the final normalized request, including tool definitions in the
+// envelope. Eco's provider-side rendering and visual token count are unknown.
+func odEstimatedTokens(fixed []byte, out *jsonx.Obj) (int, error) {
+	messages, _ := out.Arr("messages")
+	if len(messages) == 0 {
+		return 0, errors.New("at least one message is required")
+	}
+	total := odJSONTokenEstimate(fixed)
+	for _, m := range messages {
+		n, err := odMessageCost(m)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // ParameterError contains only a gateway-generated field path and reason.
@@ -546,14 +563,20 @@ func odValidateEco(out *jsonx.Obj) error {
 	return nil
 }
 
-func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits, info Model) ([]byte, int, error) {
+type OpenDesignAdmission struct {
+	RemovedTokens int
+	SingleAttempt bool
+}
+
+func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits, info Model) ([]byte, OpenDesignAdmission, error) {
+	var admission OpenDesignAdmission
 	if payload == nil {
-		return nil, 0, errors.New("empty OpenDesign request")
+		return nil, admission, errors.New("empty OpenDesign request")
 	}
 	out := payload.Clone()
 	out.Set("model", model)
 	if err := odNormalizeMessages(out); err != nil {
-		return nil, 0, err
+		return nil, admission, err
 	}
 	window := odLimit(info.ContextWindow, 32768)
 	input := odLimit(info.InputBudget, min(window, 32768))
@@ -561,7 +584,7 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 	eco := strings.EqualFold(model, "deepseek-v4.1-flash-eco")
 	if eco {
 		if err := odValidateEco(out); err != nil {
-			return nil, 0, err
+			return nil, admission, err
 		}
 	}
 	output := odOptions(out, maxOutput)
@@ -579,15 +602,10 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 	envelope.Set("messages", []any{})
 	fixed, err := jsonx.Marshal(envelope)
 	if err != nil {
-		return nil, 0, err
+		return nil, admission, err
 	}
 	images := odMedia(out, min(maxImages, odImageLimit), odInlineBudget)
-	fixedTokens := odEstimatedTokens(fixed) + max(256, int(math.Ceil(float64(budget)*0.02)))
-	fit, err := chathistory.FitMessages(out, budget-fixedTokens, odMessageCost)
-	if err != nil {
-		return nil, 0, odBudgetError(err, out, kind, budget, fixedTokens, images, 0)
-	}
-	delta := fit.RemovedTokens
+	byteTurns := 0
 	wire, err := jsonx.Marshal(out)
 	if err == nil && limits.Bytes > 0 && len(wire) > limits.Bytes {
 		byteCost := func(v any) (int, error) { b, e := jsonx.Marshal(v); return len(b) + 1, e }
@@ -595,39 +613,76 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 		fixedBytes := len(fixed) - 1
 		more, e := chathistory.FitMessages(out, limits.Bytes-fixedBytes, byteCost)
 		if e != nil {
-			return nil, 0, odBudgetError(e, out, "request_bytes", limits.Bytes, fixedBytes, images, fit.RemovedTurns)
+			return nil, admission, odByteBudgetError(e, out, limits.Bytes, fixedBytes, images)
 		}
-		delta += more.RemovedTokens
+		admission.RemovedTokens = more.RemovedTokens
+		byteTurns = more.RemovedTurns
 		wire, err = jsonx.Marshal(out)
 	}
-	if eco && delta > 0 && err == nil {
+	if eco && admission.RemovedTokens > 0 && err == nil {
 		err = odValidateEco(out)
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, admission, err
 	}
-	return wire, delta, nil
+	estimate, err := odEstimatedTokens(fixed, out)
+	if err != nil {
+		return nil, admission, err
+	}
+	// The uncertainty margin selects one dispatch; it consumes no budget.
+	threshold := budget - max(256, (budget+49)/50)
+	admission.SingleAttempt = estimate >= threshold
+	if !eco || !admission.SingleAttempt {
+		return wire, admission, nil
+	}
+	count := func(doc *jsonx.Obj) (int, bool) { return odEcoPromptTokens(doc, len(wire)) }
+	counted, ok := count(out)
+	if !ok {
+		return wire, admission, nil
+	}
+	if counted <= budget {
+		admission.SingleAttempt = false
+		return wire, admission, nil
+	}
+	fit, verified, exceeded := chathistory.FitCountedMessages(out, budget, counted, count)
+	if !verified {
+		return wire, admission, nil
+	}
+	if exceeded != nil {
+		fixed, ok := count(envelope)
+		noTools := envelope.Clone()
+		noTools.Delete("tools")
+		bare, bareOK := count(noTools)
+		if !ok || !bareOK {
+			return wire, admission, nil
+		}
+		exceeded.BudgetType = kind
+		exceeded.FixedCost = fixed
+		exceeded.ToolCost = max(0, fixed-bare)
+		exceeded.ProtectedCost -= fixed
+		exceeded.RemovedTurns += byteTurns
+		return nil, admission, exceeded
+	}
+	admission.SingleAttempt = false
+	admission.RemovedTokens += fit.RemovedTokens
+	wire, err = jsonx.Marshal(out)
+	return wire, admission, err
 }
 
-func odBudgetError(err error, out *jsonx.Obj, kind string, limit, fixed, images, previousTurns int) error {
+func odByteBudgetError(err error, out *jsonx.Obj, limit, fixed, images int) error {
 	var exceeded *chathistory.BudgetError
 	if !errors.As(err, &exceeded) {
 		return err
 	}
-	exceeded.BudgetType, exceeded.Budget, exceeded.FixedCost = kind, limit, fixed
+	exceeded.BudgetType, exceeded.Budget, exceeded.FixedCost = "request_bytes", limit, fixed
 	exceeded.Images = images
-	exceeded.RemovedTurns += previousTurns
 	for _, key := range []string{"tools", "functions"} {
 		if v, ok := out.Lookup(key); ok {
 			b, e := jsonx.Marshal(v)
 			if e != nil {
 				return e
 			}
-			if kind == "request_bytes" {
-				exceeded.ToolCost += len(b)
-			} else {
-				exceeded.ToolCost += odEstimatedTokens(b)
-			}
+			exceeded.ToolCost += len(b)
 		}
 	}
 	return exceeded

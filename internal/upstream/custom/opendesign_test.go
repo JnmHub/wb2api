@@ -28,8 +28,8 @@ func TestOpenDesignEcoLongInputRetainsEveryMessage(t *testing.T) {
 		p.Set("messages", messages)
 		p.Set("max_tokens", 512)
 		wire, removed, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{}, Model{ContextWindow: 1048000, InputBudget: 328000, MaxOutput: 128000})
-		if err != nil || removed != 0 {
-			t.Fatalf("removed=%d error=%v", removed, err)
+		if err != nil || removed.RemovedTokens != 0 {
+			t.Fatalf("admission=%+v error=%v", removed, err)
 		}
 		var got struct{ Messages []struct{ Content string } }
 		if err := json.Unmarshal(wire, &got); err != nil || len(got.Messages) != len(texts) {
@@ -98,8 +98,8 @@ func TestOpenDesignContextProtectsCurrentToolRound(t *testing.T) {
 	msgs[1].(*jsonx.Obj).Set("content", strings.Repeat("OLD", 2000))
 	info := Model{ContextWindow: 2048, InputBudget: 1800, MaxOutput: 512}
 	wire, removed, err := PrepareOpenDesign(p, "m", 8, chathistory.Limits{Bytes: 1500, Tokens: 1500}, info)
-	if err != nil || removed == 0 || len(wire) > 1500 {
-		t.Fatalf("wire=%d removed=%d err=%v", len(wire), removed, err)
+	if err != nil || removed.RemovedTokens == 0 || len(wire) > 1500 {
+		t.Fatalf("wire=%d admission=%+v err=%v", len(wire), removed, err)
 	}
 	for _, s := range []string{"policy", "current question", "tool_call_id", "tool_calls", "call1", "tool_choice", `"content":"result"`} {
 		if !bytes.Contains(wire, []byte(s)) {
@@ -110,7 +110,7 @@ func TestOpenDesignContextProtectsCurrentToolRound(t *testing.T) {
 		t.Fatal("old turn survived")
 	}
 	msgs[5].(*jsonx.Obj).Set("content", strings.Repeat("工具結果", 3000))
-	wire, _, err = PrepareOpenDesign(p, "m", 8, chathistory.Limits{}, info)
+	wire, _, err = PrepareOpenDesign(p, "m", 8, chathistory.Limits{Bytes: 1500}, info)
 	var exceeded *chathistory.BudgetError
 	if !errors.As(err, &exceeded) || wire != nil || exceeded.RemovedTurns != 1 || exceeded.ProtectedCost <= int(info.InputBudget) {
 		t.Fatalf("oversize current tool result: %v", err)
@@ -129,25 +129,121 @@ func TestOpenDesignLargeToolsAndExactByteLimit(t *testing.T) {
 	fn.Set("description", desc)
 	info := Model{ContextWindow: 1048000, InputBudget: 328000, MaxOutput: 128000}
 	wire, removed, err := PrepareOpenDesign(p, model, 8, chathistory.Limits{}, info)
-	if err != nil || removed != 0 || len(wire) <= 328000 || !bytes.Contains(wire, []byte(desc)) {
-		t.Fatalf("large tools: bytes=%d removed=%d err=%v", len(wire), removed, err)
+	if err != nil || removed.RemovedTokens != 0 || removed.SingleAttempt || len(wire) <= 328000 || !bytes.Contains(wire, []byte(desc)) {
+		t.Fatalf("large tools: bytes=%d admission=%+v err=%v", len(wire), removed, err)
 	}
 	if _, _, err = PrepareOpenDesign(p, model, 8, chathistory.Limits{Bytes: len(wire)}, info); err != nil {
 		t.Fatalf("exact byte ceiling: %v", err)
 	}
-	for _, tc := range []struct {
-		limits chathistory.Limits
-		kind   string
-		limit  int
-	}{{chathistory.Limits{Bytes: len(wire) - 1}, "request_bytes", len(wire) - 1}, {chathistory.Limits{Tokens: 1000}, "history_tokens", 1000}} {
-		_, _, err := PrepareOpenDesign(p, model, 8, tc.limits, info)
-		var exceeded *chathistory.BudgetError
-		if !errors.As(err, &exceeded) || exceeded.BudgetType != tc.kind || exceeded.Budget != tc.limit || exceeded.ToolCost == 0 || exceeded.ProtectedCost == 0 || exceeded.FixedCost+exceeded.ProtectedCost <= tc.limit {
-			t.Fatalf("wrong rejection: %+v", exceeded)
-		}
-		if tc.kind == "request_bytes" && exceeded.FixedCost+exceeded.ProtectedCost != len(wire) {
-			t.Fatal("byte accounting differs from wire length")
-		}
+	limit := len(wire) - 1
+	_, _, err = PrepareOpenDesign(p, model, 8, chathistory.Limits{Bytes: limit}, info)
+	var exceeded *chathistory.BudgetError
+	if !errors.As(err, &exceeded) || exceeded.BudgetType != "request_bytes" || exceeded.Budget != limit || exceeded.ToolCost == 0 || exceeded.ProtectedCost == 0 || exceeded.FixedCost+exceeded.ProtectedCost != len(wire) {
+		t.Fatalf("wrong byte rejection: %+v", exceeded)
+	}
+}
+
+func TestOpenDesignEcoRecountsBeforeTrimming(t *testing.T) {
+	const model = "deepseek-v4.1-flash-eco"
+	const budget = 328000
+	info := Model{ContextWindow: 1048000, InputBudget: budget, MaxOutput: 128000}
+	for _, shape := range []string{"old_margin_plus_650", "budget_plus_650", "protected_messages", "tools_alone"} {
+		t.Run(shape, func(t *testing.T) {
+			p, err := jsonx.UnmarshalObj([]byte(`{"max_tokens":128,"messages":[{"role":"system","content":"Follow the project policy."},{"role":"user","content":"Read the log."},{"role":"assistant","content":"Ready."},{"role":"user","content":"Find the final timestamp."}],"tools":[{"type":"function","function":{"name":"lookup","description":"Find matching timestamps.","parameters":{"type":"object","properties":{"timestamp":{"type":"integer"}}}}}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs, _ := p.Arr("messages")
+			question := msgs[3].(*jsonx.Obj)
+			tools, _ := p.Arr("tools")
+			fn, _ := tools[0].(*jsonx.Obj).Obj("function")
+			switch shape {
+			case "old_margin_plus_650", "budget_plus_650":
+				wire, _, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{}, info)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base, err := jsonx.UnmarshalObj(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				envelope := base.Clone()
+				envelope.Set("messages", []any{})
+				fixed, err := jsonx.Marshal(envelope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, err := odEstimatedTokens(fixed, base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				target := budget + 650
+				if shape == "old_margin_plus_650" {
+					target -= 6560
+				}
+				log := strings.Repeat("1700000000,", (target-n)/11) + strings.Repeat("0", (target-n)%11)
+				question.Set("content", "Find the final timestamp."+log)
+			case "protected_messages":
+				question.Set("content", strings.Repeat("Review log entry 1700000000; ", 20000)+"Which entry was last?")
+			case "tools_alone":
+				fn.Set("description", strings.Repeat("Timestamp format: 1700000000; ", 20000))
+			}
+			wire, admission, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{Bytes: 2 << 20}, info)
+			if err != nil || admission.SingleAttempt || admission.RemovedTokens != 0 {
+				t.Fatalf("admission=%+v err=%v", admission, err)
+			}
+			got, err := jsonx.UnmarshalObj(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"messages", "tools"} {
+				want, _ := jsonx.Marshal(p.Get(key))
+				sent, _ := jsonx.Marshal(got.Get(key))
+				if !bytes.Equal(want, sent) {
+					t.Fatalf("%s changed", key)
+				}
+			}
+			if want := map[string]int{"protected_messages": 180301, "tools_alone": 200296}[shape]; want != 0 {
+				n, ok := odEcoPromptTokens(got, len(wire))
+				if !ok || n != want {
+					t.Fatalf("provider=%d reference=%d", want, n)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenDesignEcoTokenizerAgainstProviderUsage(t *testing.T) {
+	p := jsonx.NewObj()
+	p.Set("messages", []any{map[string]any{"role": "user", "content": "Do not use tools. Reply OK."}})
+	if n, ok := odEcoPromptTokens(p, 200); !ok || n != 38 {
+		t.Fatalf("plain prompt tokens=%d supported=%t", n, ok)
+	}
+	p.Set("tools", []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup_config", "description": strings.Repeat("Find the matching configuration and return its normalized path. ", 80), "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}}}}})
+	if n, ok := odEcoPromptTokens(p, 6000); !ok || n != 1085 {
+		t.Fatalf("tool prompt tokens=%d supported=%t", n, ok)
+	}
+	const model = "deepseek-v4.1-flash-eco"
+	if _, a, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{Tokens: 1085}, Model{}); err != nil || a.SingleAttempt || a.RemovedTokens != 0 {
+		t.Fatalf("exact limit: admission=%+v err=%v", a, err)
+	}
+	wire, _, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{Tokens: 1084}, Model{})
+	var budget *chathistory.BudgetError
+	if wire != nil || !errors.As(err, &budget) || budget.BudgetType != "history_tokens" || budget.FixedCost+budget.ProtectedCost != 1085 || budget.ToolCost == 0 || budget.ProtectedCost <= 0 {
+		t.Fatalf("confirmed tool overage: %+v", budget)
+	}
+	current, _ := p.Arr("messages")
+	p.Set("messages", append([]any{map[string]any{"role": "user", "content": strings.Repeat("old data ", 500)}, map[string]any{"role": "assistant", "content": "finished"}}, current...))
+	wire, a, err := PrepareOpenDesign(p, model, 0, chathistory.Limits{Tokens: 1085}, Model{})
+	if err != nil || a.RemovedTokens == 0 || a.SingleAttempt || bytes.Contains(wire, []byte("old data")) {
+		t.Fatalf("confirmed history cut: admission=%+v err=%v", a, err)
+	}
+	got, err := jsonx.UnmarshalObj(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := odEcoPromptTokens(got, len(wire)); !ok || n != 1085 {
+		t.Fatalf("retained prompt tokens=%d", n)
 	}
 }
 

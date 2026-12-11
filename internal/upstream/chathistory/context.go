@@ -25,6 +25,61 @@ func (e *BudgetError) Error() string {
 
 type FitResult struct{ RemovedTokens, RemovedTurns int }
 
+// FitCountedMessages fits whole prompts: tool scaffolding and message framing
+// need not have additive per-message costs. Call only after a verified overage.
+// If verification becomes unavailable, leave the payload intact for dispatch.
+func FitCountedMessages(out *jsonx.Obj, budget, total int, count func(*jsonx.Obj) (int, bool)) (FitResult, bool, *BudgetError) {
+	msgs, _ := out.Arr("messages")
+	turns, crossing := historyBoundaries(msgs, nil)
+	type cut struct{ boundary, turns int }
+	cuts := []cut{{}}
+	for i, b := range turns {
+		if i > 0 && crossing[b] == 0 {
+			cuts = append(cuts, cut{b, i})
+		}
+	}
+	candidate := func(c cut) *jsonx.Obj {
+		kept := make([]any, 0, len(msgs))
+		for i, msg := range msgs {
+			role, _ := objStr(msg, "role")
+			if i >= c.boundary || role == "system" || role == "developer" {
+				kept = append(kept, msg)
+			}
+		}
+		doc := out.Clone()
+		doc.Set("messages", kept)
+		return doc
+	}
+	// Find the earliest safe cut whose actual rendered prompt fits. Keep the
+	// verified candidate; never commit a cut based on the search index alone.
+	var kept *jsonx.Obj
+	var fit FitResult
+	protected := total
+	for lo, hi := 1, len(cuts)-1; lo <= hi; {
+		mid := lo + (hi-lo)/2
+		doc := candidate(cuts[mid])
+		n, ok := count(doc)
+		if !ok {
+			return FitResult{}, false, nil
+		}
+		if mid == len(cuts)-1 {
+			protected = n
+		}
+		if n <= budget {
+			kept = doc
+			fit = FitResult{RemovedTurns: cuts[mid].turns, RemovedTokens: total - n}
+			hi = mid - 1
+		} else {
+			lo = mid + 1
+		}
+	}
+	if kept == nil {
+		return FitResult{}, true, &BudgetError{Budget: budget, ProtectedCost: protected, RemovedTurns: cuts[len(cuts)-1].turns}
+	}
+	out.Set("messages", kept.Get("messages"))
+	return fit, true, nil
+}
+
 // FitMessages may remove complete old turns, never instructions or part of
 // the current turn. On failure the original message array is left intact.
 func FitMessages(out *jsonx.Obj, budget int, cost func(any) (int, error)) (FitResult, error) {

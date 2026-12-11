@@ -433,7 +433,7 @@ func TestOpenDesignPrepareFailureOrigin(t *testing.T) {
 	st.SyncCustomChannels()
 	t.Cleanup(func() { realm.SetCustomChannels(nil) })
 	if err := st.Update(func(d settings.Doc) error {
-		d["upstream"] = map[string]any{"opendesign_history_limit_tokens": 12000}
+		d["upstream"] = map[string]any{"opendesign_history_limit_tokens": 12000, "opendesign_history_limit_mib": 0.0625}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -443,27 +443,33 @@ func TestOpenDesignPrepareFailureOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
+	var replyStatus atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		w.WriteHeader(400)
+		w.WriteHeader(int(replyStatus.Load()))
 		fmt.Fprint(w, `{"error":{"code":"invalid_parameter","param":"temperature"}}`)
 	}))
 	defer up.Close()
 	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
 	var ev UsageEvent
-	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", DebugLog: debuglog.New(5), OnUsage: func(e UsageEvent) { ev = e }}
+	second := *rec
+	second.UID = "eco-2"
+	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec, &second}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", DebugLog: debuglog.New(5), OnUsage: func(e UsageEvent) { ev = e }}
 	const model = "deepseek-v4.1-flash-eco"
 	for _, tc := range []struct {
 		desc, origin, code string
 		calls              int32
-	}{{strings.Repeat("PRIVATE-schema ", 2100), "local", "context_length_exceeded", 0}, {"small", "provider", "invalid_parameter", 1}} {
+		status             int
+	}{{strings.Repeat("PRIVATE-schema ", 5000), "local", "context_length_exceeded", 0, 400}, {strings.Repeat("PRIVATE-schema ", 2100), "provider", "invalid_parameter", 1, 400}, {strings.Repeat("PRIVATE-schema ", 2100), "provider", "", 1, 429}} {
+		calls.Store(0)
+		replyStatus.Store(int32(tc.status))
 		body := `{"model":"` + model + `","tools":[{"type":"function","function":{"name":"lookup","description":"` + tc.desc + `","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/test.png"}}]}]}`
 		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+secret)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		id := w.Header().Get("X-Request-Id")
-		if w.Code != 400 || calls.Load() != tc.calls || ev.RequestID != id || id == "" || ev.Failure == nil || ev.Failure.ErrorOrigin != tc.origin {
+		if w.Code != tc.status || calls.Load() != tc.calls || ev.RequestID != id || id == "" || ev.Failure == nil || ev.Failure.ErrorOrigin != tc.origin {
 			t.Fatalf("status=%d calls=%d event=%+v", w.Code, calls.Load(), ev)
 		}
 		list, _ := h.DebugLog.List(debuglog.Query{Limit: 1})
@@ -488,7 +494,7 @@ func TestOpenDesignPrepareFailureOrigin(t *testing.T) {
 			continue
 		}
 		b := ev.Failure.Budget
-		if doc.Error.Code != tc.code || doc.Error.UpstreamCode != "" || strings.Contains(doc.Error.Message, "upstream") || strings.Contains(doc.Error.Message, "PRIVATE") || ev.Failure.Stage != "prepare_opendesign" || b == nil || b.BudgetType != "history_tokens" || b.Budget != 12000 || b.ToolCost == 0 || b.ProtectedCost == 0 || b.Images != 1 || b.RemovedTurns != 1 {
+		if doc.Error.Code != tc.code || doc.Error.UpstreamCode != "" || strings.Contains(doc.Error.Message, "upstream") || strings.Contains(doc.Error.Message, "PRIVATE") || ev.Failure.Stage != "prepare_opendesign" || b == nil || b.BudgetType != "request_bytes" || b.Budget != 65536 || b.ToolCost == 0 || b.ProtectedCost == 0 || b.Images != 1 || b.RemovedTurns != 1 {
 			t.Fatalf("local response=%s budget=%+v", w.Body.String(), b)
 		}
 	}
