@@ -529,6 +529,23 @@ func odValidateEco(out *jsonx.Obj) error {
 	if n, ok := anyFloat(out.Get("n")); ok && n > 1 {
 		return &ParameterError{"n", "this model returns only one choice"}
 	}
+	tools, _ := out.Arr("tools")
+	for i, raw := range tools {
+		tool := odObject(raw)
+		if tool == nil || tool.Get("type") != "function" {
+			continue
+		}
+		fn, field := tool, "parameters.type"
+		if tool.Has("function") {
+			fn, field = odObject(tool.Get("function")), "function.parameters.type"
+			if fn == nil {
+				continue
+			}
+		}
+		if params := odObject(fn.Get("parameters")); params != nil && params.Get("type") == "array" {
+			return &ParameterError{fmt.Sprintf("tools[%d].%s", i, field), "array is not supported at the parameter root; put the array in a property of an object schema"}
+		}
+	}
 	format := odObject(out.Get("response_format"))
 	needsJSON := format != nil && format.Get("type") == "json_object"
 	messages, _ := out.Arr("messages")
@@ -545,13 +562,19 @@ func odValidateEco(out *jsonx.Obj) error {
 				needsJSON = false
 			}
 		}
-		if parts, ok := m.Arr("content"); ok && needsJSON {
-			for _, rawPart := range parts {
-				if part := odObject(rawPart); part != nil && part.Get("type") == "text" {
+		if parts, ok := m.Arr("content"); ok {
+			for j, rawPart := range parts {
+				part := odObject(rawPart)
+				if part == nil {
+					continue
+				}
+				if part.Get("type") == "file" {
+					return &ParameterError{fmt.Sprintf("messages[%d].content[%d].type", i, j), "file blocks are not supported by this model; send text file contents in a text block"}
+				}
+				if needsJSON && part.Get("type") == "text" {
 					s, _ := part.Str("text")
 					if strings.Contains(strings.ToLower(s), "json") {
 						needsJSON = false
-						break
 					}
 				}
 			}

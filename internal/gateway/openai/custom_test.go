@@ -430,6 +430,66 @@ func TestOpenDesignEcoAttachmentsAndParameterErrors(t *testing.T) {
 	}
 }
 
+func TestOpenDesignEcoArrayToolAndFileBlock(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var doc struct {
+			Tools []struct {
+				Function struct{ Parameters map[string]any }
+			}
+			Messages []struct{ Content json.RawMessage }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
+			t.Error(err)
+		} else if len(doc.Tools) > 0 {
+			want := map[string]any{"type": "object", "properties": map[string]any{"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}}
+			if len(doc.Tools) != 2 || !reflect.DeepEqual(doc.Tools[1].Function.Parameters, want) {
+				t.Error("nested array schema changed before dispatch")
+			}
+		} else {
+			var parts []struct{ Type, Text string }
+			if len(doc.Messages) != 2 || json.Unmarshal(doc.Messages[1].Content, &parts) != nil || len(parts) != 2 || parts[1].Type != "text" || parts[1].Text != "FILE_TEST" {
+				t.Error("text file contents missing before dispatch")
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
+	var ev UsageEvent
+	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", OnUsage: func(e UsageEvent) { ev = e }}
+	const array = `{"type":"array","items":{"type":"string"}}`
+	const toolRequest = `"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"first"}},{"type":"function","function":{"name":"second","parameters":%s}}]`
+	const fileRequest = `"response_format":{"type":"json_object"},"messages":[{"role":"system","content":"Read the attachment."},{"role":"user","content":[{"type":"text","text":"Reply in JSON"},%s]}]`
+	for _, tc := range []struct{ name, fields, path string }{
+		{"array_root", fmt.Sprintf(toolRequest, array), "tools[1].function.parameters.type"},
+		{"array_property", fmt.Sprintf(toolRequest, `{"type":"object","properties":{"items":`+array+`}}`), ""},
+		{"file_block", fmt.Sprintf(fileRequest, `{"type":"file","file":{"filename":"test.txt","file_data":"data:text/plain;base64,RklMRV9URVNU"}}`), "messages[1].content[1].type"},
+		{"text_block", fmt.Sprintf(fileRequest, `{"type":"text","text":"FILE_TEST"}`), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls.Load()
+			w := httptest.NewRecorder()
+			body := `{"model":"deepseek-v4.1-flash-eco",` + tc.fields + `}`
+			h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+			if tc.path == "" {
+				if w.Code != 200 || calls.Load() != before+1 || !strings.Contains(w.Body.String(), `"content":"OK"`) {
+					t.Fatalf("control: HTTP %d %s", w.Code, w.Body.String())
+				}
+				return
+			}
+			if w.Code != 400 || calls.Load() != before || ev.Failure == nil || ev.Failure.ErrorOrigin != "local" || !strings.Contains(w.Body.String(), tc.path+":") || strings.Contains(w.Body.String(), "upstream 400") {
+				t.Fatalf("local rejection: HTTP %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestOpenDesignChatEmptyUserHistory(t *testing.T) {
 	const empty = `{"role":"user","content":""}`
 	const question = `{"role":"user","content":"current question"}`
