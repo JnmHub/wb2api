@@ -143,7 +143,7 @@ func (m *streamMeta) chunk(delta any, finish *string) []byte {
 	return b
 }
 
-func (m *streamMeta) codeArtsUsage(usage json.RawMessage) []byte {
+func (m *streamMeta) usageChunk(usage json.RawMessage) []byte {
 	b, _ := marshalNoEscape(map[string]any{
 		"id": m.id, "object": "chat.completion.chunk", "created": m.created,
 		"model": m.model, "choices": []any{}, "usage": usage,
@@ -151,7 +151,7 @@ func (m *streamMeta) codeArtsUsage(usage json.RawMessage) []byte {
 	return b
 }
 
-func (m *streamMeta) codeArtsEnvelope(top rawObj, start time.Time) {
+func (m *streamMeta) setChunkEnvelope(top rawObj, start time.Time) {
 	if m.id == "" {
 		m.id = "chatcmpl-wb"
 	}
@@ -190,7 +190,11 @@ func (h *Handler) pipeStream(w http.ResponseWriter, r *http.Request, cancelUp fu
 	acc *pool.Account, model, keyID, effort string, start time.Time, maxTPS float64, names *codearts.ToolNameMap, shape *RequestShape, usageOpt ...bool) {
 	isCodeArts := realm.IsCodeArts(acc.Realm)
 	isMistral := realm.IsMistral(acc.Realm)
-	includeUsage := isCodeArts && len(usageOpt) > 0 && usageOpt[0]
+	// CodeArts and OpenDesign use the client's option to control a single
+	// terminal usage frame. Other channels retain their upstream framing.
+	isOpenDesign := !isCodeArts && len(usageOpt) > 0
+	manageUsage := isCodeArts || isOpenDesign
+	includeUsage := len(usageOpt) > 0 && usageOpt[0]
 	removedPromptTokens := removedPromptTokensFrom(r.Context())
 
 	hdr := w.Header()
@@ -367,9 +371,9 @@ loop:
 					if u := c.usage(); u != nil && (lastUsage == nil || usageTotal(u) >= usageTotal(lastUsage)) {
 						lastUsage = append(json.RawMessage(nil), u...)
 					}
-					if isCodeArts {
+					if manageUsage {
 						delete(c.top, "usage")
-						meta.codeArtsEnvelope(c.top, start)
+						meta.setChunkEnvelope(c.top, start)
 					} else if u := c.usage(); u != nil && removedPromptTokens > 0 {
 						c.top["usage"] = usageview.WithOriginalPrompt(u, removedPromptTokens)
 					}
@@ -405,7 +409,7 @@ loop:
 							pendingFin = fr
 						}
 					}
-					if (!isCodeArts || len(c.choices) > 0) && c.clean() {
+					if (!manageUsage || len(c.choices) > 0) && c.clean() {
 						enc, eerr := c.encodeTracked()
 						if eerr == nil {
 							if werr := writeChunk(enc); werr != nil {
@@ -488,7 +492,11 @@ loop:
 				}
 			} else if !reasoningOnly {
 				if includeUsage && lastUsage != nil {
-					clientClosed = writeData(meta.codeArtsUsage(usageview.WithOriginalPrompt(lastUsage, removedPromptTokens))) != nil
+					usage := lastUsage
+					if isCodeArts {
+						usage = usageview.WithOriginalPrompt(usage, removedPromptTokens)
+					}
+					clientClosed = writeData(meta.usageChunk(usage)) != nil
 				}
 				if !clientClosed {
 					_, err := bw.WriteString("data: [DONE]\n\n")
@@ -522,7 +530,9 @@ loop:
 		ev.TTFT = firstAt.Sub(start)
 		ev.Gen = lastAt.Sub(firstAt)
 	}
-	if (lastUsage == nil || usageTotal(lastUsage) == 0) && est.tokens() > 0 {
+	// For OpenDesign the terminal frame and ledger use the same provider
+	// object, including when total_tokens is zero or absent.
+	if (lastUsage == nil || (!isOpenDesign && usageTotal(lastUsage) == 0)) && est.tokens() > 0 {
 		n := est.tokens()
 		// Estimated numbers are flagged so pricing/limits can ignore them; the
 		// prompt side is unknown and left at zero rather than invented.

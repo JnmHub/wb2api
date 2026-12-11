@@ -1033,7 +1033,7 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 		q.codeArtsSessionID = sessionID
 		q.sink(q, acc, cancel, idle, body)
 	} else if q.stream {
-		if isCodeArts {
+		if isCodeArts || q.openDesign {
 			h.pipeStream(q.w, q.r, cancel, idle, body, acc, q.viewModel(), q.keyID, q.effort(h), q.start, q.maxTPS, q.toolNames, q.shape, codearts.IncludeUsage(q.payload))
 		} else {
 			h.pipeStream(q.w, q.r, cancel, idle, body, acc, q.viewModel(), q.keyID, q.effort(h), q.start, q.maxTPS, q.toolNames, q.shape)

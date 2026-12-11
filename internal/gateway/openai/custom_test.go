@@ -252,6 +252,85 @@ func TestOpenDesignReasoningStreamAndJSON(t *testing.T) {
 	}
 }
 
+func TestOpenDesignChatStreamStopUsage(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	const usage = `{"prompt_tokens":34,"completion_tokens":14,"total_tokens":48,"prompt_tokens_details":{"cached_tokens":16},"completion_tokens_details":{"reasoning_tokens":9}}`
+	for _, tc := range []struct {
+		name    string
+		include bool
+		usage   string
+		repeat  bool
+	}{
+		{"attached_to_stop", true, usage, false},
+		{"repeated_as_usage_only", true, usage, true},
+		{"opted_out", false, usage, true},
+		{"provider_omitted_usage", true, "null", false},
+		{"provider_omitted_total", true, `{"prompt_tokens":34,"completion_tokens":14}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					StreamOptions struct {
+						Include *bool `json:"include_usage"`
+					} `json:"stream_options"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.StreamOptions.Include == nil || *body.StreamOptions.Include != tc.include {
+					t.Errorf("upstream stream_options: %+v (%v)", body, err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"id":"od-1","created":42,"choices":[{"delta":{"content":"OK"},"finish_reason":null}],"usage":null}`+"\n\n")
+				fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":%s}\n\n", tc.usage)
+				if tc.repeat {
+					fmt.Fprintf(w, "data: {\"choices\":[],\"usage\":%s}\n\n", tc.usage)
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer up.Close()
+			rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
+			var ev UsageEvent
+			h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", OnUsage: func(e UsageEvent) { ev = e }}
+			w := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"model":"deepseek-v4.1-flash-eco","stream":true,"stream_options":{"include_usage":%t},"messages":[{"role":"user","content":"ping"}]}`, tc.include)
+			h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+			frames := chatSSEPayloads(t, w.Body.Bytes())
+			want := 3
+			hasUsage := tc.usage != "null"
+			if tc.include && hasUsage {
+				want++
+			}
+			if w.Code != 200 || len(frames) != want || string(frames[want-1]) != "[DONE]" || !bytes.Contains(frames[0], []byte(`"content":"OK"`)) || !bytes.Contains(frames[1], []byte(`"finish_reason":"stop"`)) {
+				t.Fatalf("unexpected downstream sequence: %s", w.Body.String())
+			}
+			for _, raw := range frames[:2] {
+				var frame rawObj
+				if err := json.Unmarshal(raw, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if u := frame["usage"]; u != nil && string(u) != "null" {
+					t.Fatalf("ordinary frame carried usage: %s", raw)
+				}
+			}
+			if ev.Outcome != "completed" || ev.Estimated != !hasUsage {
+				t.Fatalf("unexpected usage event: %+v", ev)
+			}
+			if hasUsage && string(ev.Usage) != tc.usage {
+				t.Fatalf("ledger usage: %s", ev.Usage)
+			}
+			if want == 4 {
+				var frame rawObj
+				if err := json.Unmarshal(frames[2], &frame); err != nil {
+					t.Fatal(err)
+				}
+				if string(frame["choices"]) != "[]" || !bytes.Equal(frame["usage"], ev.Usage) {
+					t.Fatalf("client/ledger mismatch: %s vs %s", frames[2], ev.Usage)
+				}
+			}
+		})
+	}
+}
+
 func TestOpenDesignResponsesPreservesCodexSchemaAndStream(t *testing.T) {
 	t.Setenv("WB_PRESERVE_REQUEST_CONTRACT", "0")
 	st := settings.Open(t.TempDir())
