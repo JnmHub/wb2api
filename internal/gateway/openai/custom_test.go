@@ -428,6 +428,72 @@ func TestOpenDesignChatEmptyUserHistory(t *testing.T) {
 	}
 }
 
+func TestOpenDesignPrepareFailureOrigin(t *testing.T) {
+	st := settings.Open(t.TempDir())
+	st.SyncCustomChannels()
+	t.Cleanup(func() { realm.SetCustomChannels(nil) })
+	if err := st.Update(func(d settings.Doc) error {
+		d["upstream"] = map[string]any{"opendesign_history_limit_tokens": 12000}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secret, debug := "local-test-key", true
+	if _, err := st.CreateKey(settings.KeyInput{Key: &secret, Debug: &debug}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":{"code":"invalid_parameter","param":"temperature"}}`)
+	}))
+	defer up.Close()
+	rec := custom.WithBaseURL(&accounts.Record{UID: "eco", Realm: "opendesign", Enabled: true, Weight: 1, AccessToken: "test"}, up.URL)
+	var ev UsageEvent
+	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", DebugLog: debuglog.New(5), OnUsage: func(e UsageEvent) { ev = e }}
+	const model = "deepseek-v4.1-flash-eco"
+	for _, tc := range []struct {
+		desc, origin, code string
+		calls              int32
+	}{{strings.Repeat("PRIVATE-schema ", 2100), "local", "context_length_exceeded", 0}, {"small", "provider", "invalid_parameter", 1}} {
+		body := `{"model":"` + model + `","tools":[{"type":"function","function":{"name":"lookup","description":"` + tc.desc + `","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/test.png"}}]}]}`
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+secret)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		id := w.Header().Get("X-Request-Id")
+		if w.Code != 400 || calls.Load() != tc.calls || ev.RequestID != id || id == "" || ev.Failure == nil || ev.Failure.ErrorOrigin != tc.origin {
+			t.Fatalf("status=%d calls=%d event=%+v", w.Code, calls.Load(), ev)
+		}
+		list, _ := h.DebugLog.List(debuglog.Query{Limit: 1})
+		entry, _ := h.DebugLog.Get(list[0].ID)
+		if entry.RequestID != id || entry.ErrorOrigin != tc.origin || len(entry.Attempts) != int(tc.calls) {
+			t.Fatalf("debug origin=%s attempts=%d", entry.ErrorOrigin, len(entry.Attempts))
+		}
+		var doc struct {
+			Error struct {
+				Code         any
+				Message      string
+				UpstreamCode string `json:"upstream_code"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if tc.origin == "provider" {
+			if doc.Error.UpstreamCode != tc.code || ev.Failure.Budget != nil {
+				t.Fatalf("provider: %s", w.Body.String())
+			}
+			continue
+		}
+		b := ev.Failure.Budget
+		if doc.Error.Code != tc.code || doc.Error.UpstreamCode != "" || strings.Contains(doc.Error.Message, "upstream") || strings.Contains(doc.Error.Message, "PRIVATE") || ev.Failure.Stage != "prepare_opendesign" || b == nil || b.BudgetType != "history_tokens" || b.Budget != 12000 || b.ToolCost == 0 || b.ProtectedCost == 0 || b.Images != 1 || b.RemovedTurns != 1 {
+			t.Fatalf("local response=%s budget=%+v", w.Body.String(), b)
+		}
+	}
+}
+
 func TestOpenDesignUpstreamErrorsStayInScope(t *testing.T) {
 	st := settings.Open(t.TempDir())
 	st.SyncCustomChannels()

@@ -230,7 +230,7 @@ func (h *Handler) degrade() *shape.DegradeGate {
 type apiError struct {
 	Message     string `json:"message"`
 	Type        string `json:"type"`
-	Code        int    `json:"code,omitempty"`
+	Code        any    `json:"code,omitempty"`
 	GatewayHint string `json:"gateway_hint,omitempty"`
 	// RequestID is the gateway's own id for this call. It is the only reliable
 	// way to find the matching usage record: the client sees it here and in the
@@ -249,13 +249,17 @@ func writeError(w http.ResponseWriter, status int, msg, typ string) {
 // business code, so a client-side failure can be found in the usage ledger and
 // told apart from other failures that share the same HTTP status.
 func writeErrorFields(w http.ResponseWriter, status int, msg, typ, requestID, upstreamCode string) {
+	writeCodedError(w, status, msg, typ, requestID, upstreamCode, status)
+}
+
+func writeCodedError(w http.ResponseWriter, status int, msg, typ, requestID, upstreamCode string, code any) {
 	w.Header().Set("Content-Type", "application/json")
 	if requestID != "" {
 		w.Header().Set("X-Request-Id", requestID)
 	}
 	w.WriteHeader(status)
 	b, _ := marshalNoEscape(map[string]apiError{"error": {
-		Message: msg, Type: typ, Code: status, GatewayHint: gatewayHint(status, msg),
+		Message: msg, Type: typ, Code: code, GatewayHint: gatewayHint(status, msg),
 		RequestID: requestID, UpstreamCode: upstreamCode,
 	}})
 	_, _ = w.Write(append(b, '\n'))

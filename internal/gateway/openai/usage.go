@@ -3,6 +3,8 @@ package openai
 import (
 	"encoding/json"
 	"time"
+
+	"wb2api/internal/debuglog"
 )
 
 // UsageEvent describes one finished request (success or failure).
@@ -35,6 +37,8 @@ type UsageEvent struct {
 	UpstreamCode string
 	// UpstreamDiagnostic is an allowlisted CodeArts rejection, never the raw body.
 	UpstreamDiagnostic string
+	Failure            *debuglog.FailureTrace
+	LocalDiagnostic    string
 	// RequestID is what the client got back in X-Request-Id / error.request_id.
 	RequestID string
 	// Shape describes the outbound body structurally (no content) so a rejected

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"strings"
@@ -95,13 +96,12 @@ func TestOpenDesignContextProtectsCurrentToolRound(t *testing.T) {
 	}
 	msgs, _ := p.Arr("messages")
 	msgs[1].(*jsonx.Obj).Set("content", strings.Repeat("OLD", 2000))
-	msgs[5].(*jsonx.Obj).Set("content", strings.Repeat("工具結果", 3000))
 	info := Model{ContextWindow: 2048, InputBudget: 1800, MaxOutput: 512}
 	wire, removed, err := PrepareOpenDesign(p, "m", 8, chathistory.Limits{Bytes: 1500, Tokens: 1500}, info)
 	if err != nil || removed == 0 || len(wire) > 1500 {
 		t.Fatalf("wire=%d removed=%d err=%v", len(wire), removed, err)
 	}
-	for _, s := range []string{"policy", "current question", "tool_call_id", "tool_calls", "call1", "tool_choice", "[truncated]"} {
+	for _, s := range []string{"policy", "current question", "tool_call_id", "tool_calls", "call1", "tool_choice", `"content":"result"`} {
 		if !bytes.Contains(wire, []byte(s)) {
 			t.Fatalf("lost %s", s)
 		}
@@ -109,9 +109,45 @@ func TestOpenDesignContextProtectsCurrentToolRound(t *testing.T) {
 	if bytes.Contains(wire, []byte("OLD")) {
 		t.Fatal("old turn survived")
 	}
-	msgs[0].(*jsonx.Obj).Set("content", strings.Repeat("protected", 3000))
-	if wire, _, err := PrepareOpenDesign(p, "m", 8, chathistory.Limits{}, info); err == nil || wire != nil {
-		t.Fatal("oversize protected payload must not be forwarded")
+	msgs[5].(*jsonx.Obj).Set("content", strings.Repeat("工具結果", 3000))
+	wire, _, err = PrepareOpenDesign(p, "m", 8, chathistory.Limits{}, info)
+	var exceeded *chathistory.BudgetError
+	if !errors.As(err, &exceeded) || wire != nil || exceeded.RemovedTurns != 1 || exceeded.ProtectedCost <= int(info.InputBudget) {
+		t.Fatalf("oversize current tool result: %v", err)
+	}
+}
+
+func TestOpenDesignLargeToolsAndExactByteLimit(t *testing.T) {
+	const model = "deepseek-v4.1-flash-eco"
+	p, err := jsonx.UnmarshalObj([]byte(`{"max_tokens":128,"messages":[{"role":"system","content":"policy"},{"role":"user","content":"question"}],"tools":[{"type":"function","function":{"name":"example","parameters":{"type":"object"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := p.Arr("tools")
+	fn, _ := tools[0].(*jsonx.Obj).Obj("function")
+	desc := strings.Repeat("Inspect configuration. ", 17000)
+	fn.Set("description", desc)
+	info := Model{ContextWindow: 1048000, InputBudget: 328000, MaxOutput: 128000}
+	wire, removed, err := PrepareOpenDesign(p, model, 8, chathistory.Limits{}, info)
+	if err != nil || removed != 0 || len(wire) <= 328000 || !bytes.Contains(wire, []byte(desc)) {
+		t.Fatalf("large tools: bytes=%d removed=%d err=%v", len(wire), removed, err)
+	}
+	if _, _, err = PrepareOpenDesign(p, model, 8, chathistory.Limits{Bytes: len(wire)}, info); err != nil {
+		t.Fatalf("exact byte ceiling: %v", err)
+	}
+	for _, tc := range []struct {
+		limits chathistory.Limits
+		kind   string
+		limit  int
+	}{{chathistory.Limits{Bytes: len(wire) - 1}, "request_bytes", len(wire) - 1}, {chathistory.Limits{Tokens: 1000}, "history_tokens", 1000}} {
+		_, _, err := PrepareOpenDesign(p, model, 8, tc.limits, info)
+		var exceeded *chathistory.BudgetError
+		if !errors.As(err, &exceeded) || exceeded.BudgetType != tc.kind || exceeded.Budget != tc.limit || exceeded.ToolCost == 0 || exceeded.ProtectedCost == 0 || exceeded.FixedCost+exceeded.ProtectedCost <= tc.limit {
+			t.Fatalf("wrong rejection: %+v", exceeded)
+		}
+		if tc.kind == "request_bytes" && exceeded.FixedCost+exceeded.ProtectedCost != len(wire) {
+			t.Fatal("byte accounting differs from wire length")
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"wb2api/internal/debuglog"
 	"wb2api/internal/gateway/openai"
 	"wb2api/internal/pool"
 	"wb2api/internal/pricing"
@@ -50,13 +51,16 @@ func EventFromGateway(ev openai.UsageEvent, realmOf func(uid string) string) usa
 	latency.KeyWaitMs = durationMillis(ev.KeyWait)
 	latency.CancelLatencyMs = durationMillis(ev.CancelLatency)
 	latency.RequestID = ev.RequestID
+	latency.FailureTrace = ev.Failure
 	latency.UpstreamCode = ev.UpstreamCode
 	latency.RequestShape = ev.Shape
 	latency.CodeArtsAttempts = ev.CodeArtsAttempts
 	if b, err := json.Marshal(latency); err == nil && string(b) != "{}" {
 		e.Extra = b
 	}
-	if ev.UpstreamDiagnostic != "" && (ev.Outcome == "failed" || ev.Outcome == "upstream_aborted") {
+	if ev.LocalDiagnostic != "" && ev.Outcome == "failed" {
+		e.Error = ev.LocalDiagnostic
+	} else if ev.UpstreamDiagnostic != "" && (ev.Outcome == "failed" || ev.Outcome == "upstream_aborted") {
 		e.Error = ev.UpstreamDiagnostic
 	} else if ev.Outcome == "failed" && ev.Status >= 400 {
 		// The upstream business code is what tells two 400s apart; without it
@@ -73,6 +77,7 @@ func EventFromGateway(ev openai.UsageEvent, realmOf func(uid string) string) usa
 // gatewayLatencyExtra is an explicit allowlist, never arbitrary upstream or
 // imported Extra metadata. ClientTTFT means downstream Flush, not browser arrival.
 type gatewayLatencyExtra struct {
+	*debuglog.FailureTrace
 	UpstreamTTFTMs  float64 `json:"upstream_ttft_ms,omitempty"`
 	ClientTTFTMs    float64 `json:"client_ttft_ms,omitempty"`
 	QueueWaitMs     float64 `json:"queue_wait_ms,omitempty"`
@@ -103,6 +108,16 @@ func addLatencyExtra(dst map[string]any, extra json.RawMessage) {
 	}
 	if latency.RequestID != "" {
 		dst["request_id"] = latency.RequestID
+	}
+	if f := latency.FailureTrace; f != nil {
+		dst["error_origin"] = f.ErrorOrigin
+		dst["stage"] = f.Stage
+		if f.LocalCode != "" {
+			dst["local_error_code"] = f.LocalCode
+		}
+		if f.Budget != nil {
+			dst["budget"] = f.Budget
+		}
 	}
 	if latency.UpstreamCode != "" {
 		dst["upstream_code"] = latency.UpstreamCode

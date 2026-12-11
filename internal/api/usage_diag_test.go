@@ -5,8 +5,21 @@ import (
 	"net/http"
 	"testing"
 
+	"wb2api/internal/debuglog"
 	"wb2api/internal/gateway/openai"
+	"wb2api/internal/upstream/chathistory"
 )
+
+func TestLocalPrepareFailureUsageDetail(t *testing.T) {
+	b := &chathistory.BudgetError{BudgetType: "request_bytes", Budget: 1234, FixedCost: 1120, ToolCost: 1020, ProtectedCost: 200, Images: 1, RemovedTurns: 2}
+	row := EventFromGateway(openai.UsageEvent{RequestID: "req-1", Status: 400, Outcome: "failed", LocalDiagnostic: b.Error(), Failure: &debuglog.FailureTrace{ErrorOrigin: "local", Stage: "prepare_opendesign", LocalCode: "context_length_exceeded", Budget: b}}, nil)
+	fields := map[string]any{}
+	addLatencyExtra(fields, row.Extra)
+	budget, ok := fields["budget"].(*chathistory.BudgetError)
+	if row.Error != b.Error() || fields["request_id"] != "req-1" || fields["error_origin"] != "local" || fields["stage"] != "prepare_opendesign" || fields["local_error_code"] != "context_length_exceeded" || fields["upstream_code"] != nil || !ok || *budget != *b {
+		t.Fatalf("usage detail=%v", fields)
+	}
+}
 
 // A failed row must keep the vendor code, not just "Bad Request": two 400s with
 // different causes were indistinguishable before.

@@ -22,7 +22,16 @@ import (
 )
 
 func writeAnthropicError(w http.ResponseWriter, status int, msg string) {
-	b, _ := jsonx.Marshal(anthropic.ErrorObj(status, msg, ""))
+	writeAnthropicCodedError(w, status, msg, "")
+}
+
+func writeAnthropicCodedError(w http.ResponseWriter, status int, msg, code string) {
+	doc := anthropic.ErrorObj(status, msg, "")
+	if code != "" {
+		detail, _ := doc.Obj("error")
+		detail.Set("code", code)
+	}
+	b, _ := jsonx.Marshal(doc)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(append(b, '\n'))

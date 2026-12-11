@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"wb2api/internal/codeartsync"
+	"wb2api/internal/debuglog"
 	"wb2api/internal/gateway/ratelimit"
 	"wb2api/internal/jsonx"
 	"wb2api/internal/pool"
@@ -596,6 +597,9 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			case stop:
 				h.finishError(q, acc, res)
 				return
+			case prepareFailed:
+				h.finishPrepareError(q, acc, res.prepareErr)
+				return
 			case abort:
 				aborted = true
 			}
@@ -680,6 +684,36 @@ func (h *Handler) AccountScore(a *pool.Account, _ string) int64 {
 	return score
 }
 
+func (h *Handler) finishPrepareError(q *request, acc *pool.Account, err error) {
+	trace := &debuglog.FailureTrace{ErrorOrigin: "local", Stage: "prepare_outbound", LocalCode: "invalid_request_error"}
+	if q.openDesign {
+		trace.Stage = "prepare_opendesign"
+	}
+	msg := "local request preparation failed"
+	var param *custom.ParameterError
+	switch {
+	case errors.As(err, &trace.Budget):
+		trace.LocalCode = "context_length_exceeded"
+		msg = trace.Budget.Error()
+	case errors.As(err, &param):
+		msg = param.Error()
+	}
+	if q.debug != nil {
+		q.debug.entry.FailureTrace = trace
+		q.debug.setFinalError(http.StatusBadRequest, msg)
+	}
+	h.emitWithLatency(q.r.Context(), UsageEvent{
+		At: q.start, Model: q.model, Account: acc.UID, KeyID: q.keyID, Stream: q.stream,
+		Outcome: "failed", Status: http.StatusBadRequest, Elapsed: time.Since(q.start),
+		RequestID: q.requestID, Failure: trace, LocalDiagnostic: msg,
+	})
+	if q.anth {
+		writeAnthropicCodedError(q.w, http.StatusBadRequest, msg, trace.LocalCode)
+		return
+	}
+	writeCodedError(q.w, http.StatusBadRequest, msg, "invalid_request_error", q.requestID, "", trace.LocalCode)
+}
+
 // finishError relays an upstream error that must not be retried elsewhere.
 func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 	// Mask credentials before the body is turned into client-facing text: an
@@ -699,10 +733,6 @@ func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 		if diagnostic != "" {
 			msg += "; " + diagnostic
 		}
-		if res.paramError != nil {
-			msg = res.paramError.Error()
-			diagnostic = msg
-		}
 	}
 	if realm.IsCodeArts(acc.Realm) && res.status == http.StatusBadRequest {
 		if fault := codearts.ParseChatError(body); fault != nil && fault.Code == codearts.ModelArtsInvalidRequestCode {
@@ -714,9 +744,16 @@ func (h *Handler) finishError(q *request, acc *pool.Account, res result) {
 		}
 	}
 	q.upstreamCode = code
+	var failure *debuglog.FailureTrace
+	if res.providerResponse {
+		failure = &debuglog.FailureTrace{ErrorOrigin: "provider", Stage: "upstream_response"}
+		if q.debug != nil {
+			q.debug.entry.FailureTrace = failure
+		}
+	}
 	h.emitWithLatency(q.r.Context(), UsageEvent{At: q.start, Model: q.model, Account: acc.UID, KeyID: q.keyID, Stream: q.stream,
 		Outcome: "failed", Status: res.status, Elapsed: time.Since(q.start),
-		UpstreamCode: code, UpstreamDiagnostic: diagnostic, RequestID: q.requestID, Shape: q.shape})
+		UpstreamCode: code, UpstreamDiagnostic: diagnostic, RequestID: q.requestID, Shape: q.shape, Failure: failure})
 	q.httpErr(res.status, msg, typ)
 }
 
@@ -730,18 +767,20 @@ func truncate(s string, n int) string {
 type resultKind int
 
 const (
-	done      resultKind = iota // response fully handled
-	retry                       // try another account
-	retrySame                   // try the same account again (token refreshed / prompt degraded)
-	stop                        // hand this upstream error to the client, no more attempts
-	abort                       // give up and report from the recorded failure state
+	done          resultKind = iota // response fully handled
+	retry                           // try another account
+	retrySame                       // try the same account again (token refreshed / prompt degraded)
+	stop                            // hand this upstream error to the client, no more attempts
+	abort                           // give up and report from the recorded failure state
+	prepareFailed                   // locally rejected before upstream dispatch
 )
 
 type result struct {
-	kind       resultKind
-	status     int
-	body       []byte
-	paramError *custom.ParameterError
+	kind             resultKind
+	status           int
+	body             []byte
+	prepareErr       error
+	providerResponse bool
 }
 
 func (h *Handler) chatURL(acc *pool.Account, product string) string {
@@ -782,9 +821,7 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	product := identity.NormalizeProduct(rec.Product)
 	out := h.buildOutbound(q, rec, product)
 	if out.err != nil {
-		var param *custom.ParameterError
-		errors.As(out.err, &param)
-		return result{kind: stop, status: http.StatusBadRequest, body: publicRequestError(out.err.Error()), paramError: param}
+		return result{kind: prepareFailed, status: http.StatusBadRequest, prepareErr: out.err}
 	}
 
 	if isCodeArts {
@@ -913,7 +950,9 @@ func (h *Handler) try(q *request, acc *pool.Account) result {
 	if resp.StatusCode != http.StatusOK {
 		eb := readUpstreamErrorBody(body, cancel, 2*time.Second)
 		dbgAttempt.setErrorResponse(resp.StatusCode, resp.Header, eb)
-		return h.classify(q, acc, resp.StatusCode, eb, egressKey(target, acc.Proxy()), rec)
+		res := h.classify(q, acc, resp.StatusCode, eb, egressKey(target, acc.Proxy()), rec)
+		res.providerResponse = true
+		return res
 	}
 	var dbgTap *debugResponseTap
 	if dbgAttempt != nil {

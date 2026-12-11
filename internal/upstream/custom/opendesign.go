@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	_ "golang.org/x/image/webp"
 
@@ -388,7 +390,8 @@ func odHasUserInput(msg *jsonx.Obj) bool {
 	return false
 }
 
-func odMedia(out *jsonx.Obj, maxImages, remaining int) {
+func odMedia(out *jsonx.Obj, maxImages, remaining int) int {
+	images := 0
 	msgs, _ := out.Arr("messages")
 	next := append([]any(nil), msgs...)
 	for i := len(next) - 1; i >= 0; i-- {
@@ -428,6 +431,7 @@ func odMedia(out *jsonx.Obj, maxImages, remaining int) {
 					cp[j] = map[string]any{"type": "image_url", "image_url": urlPart}
 					remaining -= n
 					maxImages--
+					images++
 					continue
 				}
 			}
@@ -440,20 +444,17 @@ func odMedia(out *jsonx.Obj, maxImages, remaining int) {
 		}
 	}
 	out.Set("messages", next)
+	return images
 }
 
-// Count serialized UTF-8 bytes (conservative for byte-based tokenizers) plus
-// framing. Image tokens are model-specific; base64 is transport, not text.
-func odMessageCost(v any, estimateText bool) (int, error) {
+// Estimate message JSON plus framing. Image tokens are model-specific;
+// base64 is transport, not text.
+func odMessageCost(v any) (int, error) {
 	m := odObject(v)
 	if m == nil {
 		return 0, errors.New("invalid OpenDesign message")
 	}
 	reserve := 16
-	savings := 0
-	if s, ok := m.Str("content"); ok && estimateText {
-		savings = odTextSavings(s)
-	}
 	if parts, ok := m.Arr("content"); ok {
 		cp := append([]any(nil), parts...)
 		for j, raw := range cp {
@@ -464,22 +465,19 @@ func odMessageCost(v any, estimateText bool) (int, error) {
 			if b.Get("type") == "image_url" {
 				cp[j] = nil
 				reserve += odImageReserve
-			} else if estimateText && b.Get("type") == "text" {
-				s, _ := b.Str("text")
-				savings += odTextSavings(s)
 			}
 		}
 		m = m.Clone()
 		m.Set("content", cp)
 	}
 	b, err := jsonx.Marshal(m)
-	return len(b) + reserve - savings, err
+	return odEstimatedTokens(b) + reserve, err
 }
 
-// Estimate at least one token per two ASCII letters within a word. Count
-// punctuation, non-ASCII bytes and the entire message envelope conservatively.
-// The separate full-window check still uses one token per serialized byte.
-func odTextSavings(s string) int {
+// Estimate one token per two ASCII letters within a word and two per Han
+// character. Charge remaining bytes individually. This is an admission
+// estimate, not reported usage; apply it equally to tool and message JSON.
+func odEstimatedTokens(s []byte) int {
 	savings, run := 0, 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -488,11 +486,18 @@ func odTextSavings(s string) int {
 			if run%2 == 0 {
 				savings++
 			}
+		} else if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRune(s[i:])
+			if unicode.Is(unicode.Han, r) {
+				savings += size - 2
+			}
+			i += size - 1
+			run = 0
 		} else {
 			run = 0
 		}
 	}
-	return savings
+	return len(s) - savings
 }
 
 // ParameterError contains only a gateway-generated field path and reason.
@@ -560,48 +565,39 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 		}
 	}
 	output := odOptions(out, maxOutput)
-	budget := min(input, window-output)
+	budget, kind := input, "input_tokens"
+	if window-output < budget {
+		budget, kind = window-output, "context_window_input_tokens"
+	}
+	if limits.Tokens > 0 && limits.Tokens < budget {
+		budget, kind = limits.Tokens, "history_tokens"
+	}
 	if maxImages <= 0 {
 		maxImages = odImageLimit
 	}
 	envelope := out.Clone()
-	envelope.Delete("messages")
+	envelope.Set("messages", []any{})
 	fixed, err := jsonx.Marshal(envelope)
 	if err != nil {
 		return nil, 0, err
 	}
-	if limits.Tokens > 0 {
-		budget = min(budget, limits.Tokens)
-	}
-	budget -= len(fixed) + max(256, int(math.Ceil(float64(budget)*0.02)))
-	inline := odInlineBudget
-	if limits.Bytes > 0 {
-		inline = min(inline, max(0, limits.Bytes-len(fixed)-1024))
-	}
-	odMedia(out, min(maxImages, odImageLimit, max(0, (budget-512)/odImageReserve)), inline)
-	delta, err := chathistory.FitMessages(out, budget, func(v any) (int, error) { return odMessageCost(v, true) })
+	images := odMedia(out, min(maxImages, odImageLimit), odInlineBudget)
+	fixedTokens := odEstimatedTokens(fixed) + max(256, int(math.Ceil(float64(budget)*0.02)))
+	fit, err := chathistory.FitMessages(out, budget-fixedTokens, odMessageCost)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, odBudgetError(err, out, kind, budget, fixedTokens, images, 0)
 	}
-	// The estimate discounts at most half the bytes. Only run the more
-	// conservative window check when the input allowance could exceed it.
-	windowBudget := window - output - len(fixed) - 256
-	if int64(budget)*2 > int64(windowBudget) {
-		more, e := chathistory.FitMessages(out, windowBudget, func(v any) (int, error) { return odMessageCost(v, false) })
-		if e != nil {
-			return nil, 0, e
-		}
-		delta += more
-	}
+	delta := fit.RemovedTokens
 	wire, err := jsonx.Marshal(out)
 	if err == nil && limits.Bytes > 0 && len(wire) > limits.Bytes {
 		byteCost := func(v any) (int, error) { b, e := jsonx.Marshal(v); return len(b) + 1, e }
-		// The retained array adds ,"messages":[] to the message-less envelope.
-		more, e := chathistory.FitMessages(out, limits.Bytes-len(fixed)-len(`,"messages":[]`), byteCost)
+		// Each message cost includes one comma; the first has no separator.
+		fixedBytes := len(fixed) - 1
+		more, e := chathistory.FitMessages(out, limits.Bytes-fixedBytes, byteCost)
 		if e != nil {
-			return nil, 0, e
+			return nil, 0, odBudgetError(e, out, "request_bytes", limits.Bytes, fixedBytes, images, fit.RemovedTurns)
 		}
-		delta += more
+		delta += more.RemovedTokens
 		wire, err = jsonx.Marshal(out)
 	}
 	if eco && delta > 0 && err == nil {
@@ -611,4 +607,28 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 		return nil, 0, err
 	}
 	return wire, delta, nil
+}
+
+func odBudgetError(err error, out *jsonx.Obj, kind string, limit, fixed, images, previousTurns int) error {
+	var exceeded *chathistory.BudgetError
+	if !errors.As(err, &exceeded) {
+		return err
+	}
+	exceeded.BudgetType, exceeded.Budget, exceeded.FixedCost = kind, limit, fixed
+	exceeded.Images = images
+	exceeded.RemovedTurns += previousTurns
+	for _, key := range []string{"tools", "functions"} {
+		if v, ok := out.Lookup(key); ok {
+			b, e := jsonx.Marshal(v)
+			if e != nil {
+				return e
+			}
+			if kind == "request_bytes" {
+				exceeded.ToolCost += len(b)
+			} else {
+				exceeded.ToolCost += odEstimatedTokens(b)
+			}
+		}
+	}
+	return exceeded
 }

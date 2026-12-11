@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"wb2api/internal/upstream/chathistory"
 )
 
 const (
@@ -51,8 +53,17 @@ type Attempt struct {
 	DurationMs        int64             `json:"duration_ms"`
 }
 
+// FailureTrace is shared by the debug capture and durable usage diagnostics.
+type FailureTrace struct {
+	ErrorOrigin string                   `json:"error_origin"`
+	Stage       string                   `json:"stage"`
+	LocalCode   string                   `json:"local_error_code,omitempty"`
+	Budget      *chathistory.BudgetError `json:"budget,omitempty"`
+}
+
 // Entry is the complete debug record of one client request.
 type Entry struct {
+	*FailureTrace
 	RemovedEmptyUserCount   int   `json:"removed_empty_user_count,omitempty"`
 	RemovedEmptyUserIndices []int `json:"removed_empty_user_indices,omitempty"`
 
