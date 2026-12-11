@@ -438,17 +438,38 @@ func TestOpenDesignEcoArrayToolAndFileBlock(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var doc struct {
-			Tools []struct {
+			Stream bool
+			Tools  []struct {
 				Function struct{ Parameters map[string]any }
 			}
-			Messages []struct{ Content json.RawMessage }
+			Messages []struct {
+				Content   json.RawMessage
+				ToolCalls []struct{ Function struct{ Arguments string } } `json:"tool_calls"`
+			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
 			t.Error(err)
 		} else if len(doc.Tools) > 0 {
 			want := map[string]any{"type": "object", "properties": map[string]any{"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}}
+			if len(doc.Messages) > 1 {
+				want["required"] = []any{"items"}
+				want["additionalProperties"] = false
+				if len(doc.Messages[1].ToolCalls) != 1 || doc.Messages[1].ToolCalls[0].Function.Arguments != `{"items":["old"]}` {
+					t.Error("array arguments lost in tool history")
+				}
+			}
 			if len(doc.Tools) != 2 || !reflect.DeepEqual(doc.Tools[1].Function.Parameters, want) {
 				t.Error("nested array schema changed before dispatch")
+			}
+			if len(doc.Messages) > 1 {
+				if doc.Stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"second","arguments":"{\"items\":["}}]}}]}`+"\n\n"+`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a}b\"]}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"second","arguments":"{\"items\":[\"a}b\"]}"}}]},"finish_reason":"tool_calls"}]}`)
+				}
+				return
 			}
 		} else {
 			var parts []struct{ Type, Text string }
@@ -465,11 +486,16 @@ func TestOpenDesignEcoArrayToolAndFileBlock(t *testing.T) {
 	h := &Handler{Settings: st, Pool: pool.New([]*accounts.Record{rec}), Up: upstream.NewManager(upstream.DefaultTimeouts()), DefaultRealm: "opendesign", OnUsage: func(e UsageEvent) { ev = e }}
 	const array = `{"type":"array","items":{"type":"string"}}`
 	const toolRequest = `"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"first"}},{"type":"function","function":{"name":"second","parameters":%s}}]`
+	arrayRequest := strings.Replace(fmt.Sprintf(toolRequest, array), `"content":"Hi"}]`, `"content":"Hi"},{"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"second","arguments":"[\"old\"]"}}]},{"role":"tool","tool_call_id":"old","content":"ok"}]`, 1)
 	const fileRequest = `"response_format":{"type":"json_object"},"messages":[{"role":"system","content":"Read the attachment."},{"role":"user","content":[{"type":"text","text":"Reply in JSON"},%s]}]`
 	for _, tc := range []struct{ name, fields, path string }{
-		{"array_root", fmt.Sprintf(toolRequest, array), "tools[1].function.parameters.type"},
+		{"array_root", arrayRequest, ""},
+		{"array_root_stream", `"stream":true,` + arrayRequest, ""},
 		{"array_property", fmt.Sprintf(toolRequest, `{"type":"object","properties":{"items":`+array+`}}`), ""},
-		{"file_block", fmt.Sprintf(fileRequest, `{"type":"file","file":{"filename":"test.txt","file_data":"data:text/plain;base64,RklMRV9URVNU"}}`), "messages[1].content[1].type"},
+		{"file_block", fmt.Sprintf(fileRequest, `{"type":"file","file":{"filename":"test.txt","file_data":"data:text/plain;base64,RklMRV9URVNU"}}`), ""},
+		{"raw_base64_txt", fmt.Sprintf(fileRequest, `{"type":"file","file":{"filename":"test.txt","file_data":"RklMRV9URVNU"}}`), ""},
+		{"invalid_utf8", fmt.Sprintf(fileRequest, `{"type":"file","file":{"filename":"test.txt","file_data":"/w=="}}`), "messages[1].content[1].type"},
+		{"file_id", fmt.Sprintf(fileRequest, `{"type":"file","file":{"file_id":"not-inline"}}`), "messages[1].content[1].type"},
 		{"text_block", fmt.Sprintf(fileRequest, `{"type":"text","text":"FILE_TEST"}`), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -478,7 +504,11 @@ func TestOpenDesignEcoArrayToolAndFileBlock(t *testing.T) {
 			body := `{"model":"deepseek-v4.1-flash-eco",` + tc.fields + `}`
 			h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
 			if tc.path == "" {
-				if w.Code != 200 || calls.Load() != before+1 || !strings.Contains(w.Body.String(), `"content":"OK"`) {
+				want := `"content":"OK"`
+				if strings.HasPrefix(tc.name, "array_root") {
+					want = `"arguments":"[\"a}b\"]"`
+				}
+				if w.Code != 200 || calls.Load() != before+1 || !strings.Contains(w.Body.String(), want) {
 					t.Fatalf("control: HTTP %d %s", w.Code, w.Body.String())
 				}
 				return

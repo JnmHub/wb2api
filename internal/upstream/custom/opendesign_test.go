@@ -267,3 +267,28 @@ func TestOpenDesignFlatToolsSchemaAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenDesignEcoCompatibilityDoesNotMutateReplay(t *testing.T) {
+	p, err := jsonx.UnmarshalObj([]byte(`{"tools":[{"type":"function","name":"read","parameters":{"type":"array","minItems":2,"items":{"$ref":"#/$defs/path"},"$defs":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"x.txt","file_data":"aGk="}}]},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":[1,9007199254740993]}}]},{"role":"tool","tool_call_id":"c","content":"ok"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := jsonx.Marshal(p)
+	wire, a, err := PrepareOpenDesign(p, "deepseek-v4.1-flash-eco", 8, chathistory.Limits{}, Model{})
+	if err != nil || !a.ArrayTools["read"] {
+		t.Fatalf("admission=%+v err=%v", a, err)
+	}
+	for _, s := range []string{`"text":"hi"`, `"minItems":2`, `"$ref":"#/$defs/path"`, `"$defs":{"path":{"type":"string"}}`, `"arguments":"{\"items\":[1,9007199254740993]}"`} {
+		if !bytes.Contains(wire, []byte(s)) {
+			t.Fatalf("not retained: %s", s)
+		}
+	}
+	after, _ := jsonx.Marshal(p)
+	if !bytes.Equal(before, after) {
+		t.Fatal("compatibility mutated input")
+	}
+	wire, a, err = PrepareOpenDesign(p, "another-model", 8, chathistory.Limits{}, Model{})
+	if err != nil || len(a.ArrayTools) != 0 || !bytes.Contains(wire, []byte(`"type":"file"`)) || !bytes.Contains(wire, []byte(`"parameters":{"type":"array"`)) {
+		t.Fatalf("unexpected conversion for other model: %v", err)
+	}
+}

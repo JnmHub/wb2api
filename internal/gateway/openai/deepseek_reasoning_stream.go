@@ -26,10 +26,12 @@ func deepSeekReasoningBody(q *request, body io.Reader) io.Reader {
 		reader: bufio.NewReaderSize(body, sseReadBlock), observe: upstreamObserver(q.r.Context()),
 		choices:    make(map[int]*codeArtsInlineReasoning),
 		openDesign: q.openDesign, inline: deepSeekModel(q.model),
+		arrays: ecoArrayStream{names: q.arrayTools},
 	}
 }
 
 type deepSeekReasoningStream struct {
+	arrays     ecoArrayStream
 	openDesign bool
 	inline     bool
 	reader     *bufio.Reader
@@ -69,7 +71,10 @@ func (s *deepSeekReasoningStream) Read(p []byte) (int, error) {
 			s.observe(line)
 			s.frame = s.rewrite(line)
 		}
-		if err == io.EOF && len(s.choices) > 0 {
+		if err == io.EOF && s.arrays.buffered > 0 {
+			s.readErr = errEcoArrayArguments
+		}
+		if s.readErr == io.EOF && len(s.choices) > 0 {
 			if tail := s.finishChoices(); len(tail) > 0 {
 				if len(s.frame) > 0 && !bytes.HasSuffix(s.frame, []byte("\n")) {
 					s.frame = append(s.frame, '\n')
@@ -84,6 +89,10 @@ func (s *deepSeekReasoningStream) Read(p []byte) (int, error) {
 func (s *deepSeekReasoningStream) rewrite(line []byte) []byte {
 	data := sseData(line)
 	if bytes.Equal(data, []byte("[DONE]")) {
+		if s.arrays.buffered > 0 {
+			s.readErr = errEcoArrayArguments
+			return nil
+		}
 		if tail := s.finishChoices(); len(tail) > 0 {
 			return append(tail, line...)
 		}
@@ -111,6 +120,12 @@ func (s *deepSeekReasoningStream) rewrite(line []byte) []byte {
 			}
 		}
 		parser := s.choices[idx]
+		toolChanged, err := s.arrays.rewrite(idx, c.deltas[i])
+		if err != nil {
+			s.readErr = err
+			return nil
+		}
+		changed = changed || toolChanged
 		if s.openDesign && normalizeOpenDesignReasoning(c.deltas[i]) {
 			changed = true
 		}

@@ -1,12 +1,9 @@
 package openai
 
 import (
-	"encoding/base64"
 	"fmt"
-	"mime"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 
 	"wb2api/internal/jsonx"
 	"wb2api/internal/store/settings"
@@ -76,9 +73,9 @@ func normalizeAttachmentBlocks(item *jsonx.Obj, field, path string) error {
 			data, _ := block.Str("file_data")
 			header, encoded, found := strings.Cut(data, ",")
 			if found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
-				text, supported = decodeTextAttachment(strings.TrimSuffix(strings.TrimPrefix(header, "data:"), ";base64"), encoded)
+				text, supported = custom.DecodeTextAttachment(strings.TrimSuffix(strings.TrimPrefix(header, "data:"), ";base64"), encoded)
 			} else if name, _ := block.Str("filename"); !found && strings.HasSuffix(strings.ToLower(name), ".txt") {
-				text, supported = decodeTextAttachment("text/plain", data)
+				text, supported = custom.DecodeTextAttachment("text/plain", data)
 			}
 		case "input_image":
 			if jsonx.Truthy(block.Get("image_url")) || jsonx.Truthy(block.Get("url")) || jsonx.Truthy(block.Get("data")) {
@@ -94,7 +91,7 @@ func normalizeAttachmentBlocks(item *jsonx.Obj, field, path string) error {
 				case "base64":
 					media, _ := source.Str("media_type")
 					data, _ := source.Str("data")
-					text, supported = decodeTextAttachment(media, data)
+					text, supported = custom.DecodeTextAttachment(media, data)
 				case "content":
 					parts, _ := source.Arr("content")
 					var buf strings.Builder
@@ -140,16 +137,4 @@ func normalizeAttachmentBlocks(item *jsonx.Obj, field, path string) error {
 		blocks[i] = part
 	}
 	return nil
-}
-
-func decodeTextAttachment(media, encoded string) (string, bool) {
-	typ, params, err := mime.ParseMediaType(media)
-	if err != nil || typ != "text/plain" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
-		return "", false
-	}
-	b, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(b) == 0 || !utf8.Valid(b) {
-		return "", false
-	}
-	return string(b), true
 }

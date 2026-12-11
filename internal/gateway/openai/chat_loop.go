@@ -1108,6 +1108,7 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 
 func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product string, limits chathistory.Limits) outbound {
 	q.openDesign = false
+	q.arrayTools = nil
 	if realm.IsCustom(rec.Realm) {
 		if strings.TrimSpace(q.model) == "" {
 			return outbound{err: fmt.Errorf("model is required on custom channel %s", rec.Realm)}
@@ -1126,6 +1127,7 @@ func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product
 					}
 				}
 				body, admission, err := custom.PrepareOpenDesign(payload, q.model, maxImages, limits, budget)
+				q.arrayTools = admission.ArrayTools
 				return outbound{body: body, removedPromptTokens: admission.RemovedTokens, singleAttempt: admission.SingleAttempt, err: err}
 			}
 		}

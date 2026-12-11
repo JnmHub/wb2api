@@ -3,12 +3,14 @@ package custom
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -236,7 +238,7 @@ func odFunctionName(tool *jsonx.Obj) string {
 
 // Clients may send structured tool results and decoded function arguments.
 // OpenDesign needs their JSON string representation when replaying a turn.
-func odNormalizeMessages(out *jsonx.Obj) error {
+func odNormalizeMessages(out *jsonx.Obj, eco bool, arrayTools map[string]bool) error {
 	messages, _ := out.Arr("messages")
 	next := append([]any(nil), messages...)
 	for i, raw := range messages {
@@ -246,8 +248,29 @@ func odNormalizeMessages(out *jsonx.Obj) error {
 		}
 		updated := msg.Clone()
 		content := msg.Get("content")
-		switch content.(type) {
-		case string, []any:
+		switch content := content.(type) {
+		case string:
+		case []any:
+			if eco {
+				var converted []any
+				for j, rawPart := range content {
+					part := odObject(rawPart)
+					if part == nil || part.Get("type") != "file" {
+						continue
+					}
+					text, ok := odFileText(part)
+					if !ok || strings.IndexByte(text, 0) >= 0 {
+						return &ParameterError{fmt.Sprintf("messages[%d].content[%d].type", i, j), "file requires inline base64-encoded UTF-8 text"}
+					}
+					if converted == nil {
+						converted = append([]any(nil), content...)
+					}
+					converted[j] = map[string]any{"type": "text", "text": text}
+				}
+				if converted != nil {
+					updated.Set("content", converted)
+				}
+			}
 		case nil:
 			updated.Set("content", "")
 		default:
@@ -269,16 +292,22 @@ func odNormalizeMessages(out *jsonx.Obj) error {
 					continue
 				}
 				args := fn.Get("arguments")
-				if _, ok := args.(string); ok {
+				wire, isString := args.(string)
+				name, _ := fn.Str("name")
+				if isString && !arrayTools[name] {
 					continue
 				}
-				wire := "{}"
-				if args != nil {
+				if !isString && args == nil {
+					wire = "{}"
+				} else if !isString {
 					b, err := jsonx.Marshal(args)
 					if err != nil {
 						return err
 					}
 					wire = string(b)
+				}
+				if trimmed := strings.TrimSpace(wire); arrayTools[name] && strings.HasPrefix(trimmed, "[") && json.Valid([]byte(trimmed)) {
+					wire = `{"items":` + trimmed + `}`
 				}
 				fn = fn.Clone()
 				fn.Set("arguments", wire)
@@ -292,6 +321,36 @@ func odNormalizeMessages(out *jsonx.Obj) error {
 	}
 	out.Set("messages", next)
 	return nil
+}
+
+// DecodeTextAttachment decodes inline text/plain without substituting invalid UTF-8.
+func DecodeTextAttachment(media, encoded string) (string, bool) {
+	typ, params, err := mime.ParseMediaType(media)
+	if err != nil || typ != "text/plain" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
+		return "", false
+	}
+	b, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(b) == 0 || !utf8.Valid(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
+func odFileText(part *jsonx.Obj) (string, bool) {
+	f := odObject(part.Get("file"))
+	if f == nil {
+		return "", false
+	}
+	data, _ := f.Str("file_data")
+	header, encoded, found := strings.Cut(data, ",")
+	if found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
+		return DecodeTextAttachment(strings.TrimSuffix(strings.TrimPrefix(header, "data:"), ";base64"), encoded)
+	}
+	name, _ := f.Str("filename")
+	if !found && strings.HasSuffix(strings.ToLower(name), ".txt") {
+		return DecodeTextAttachment("text/plain", data)
+	}
+	return "", false
 }
 
 func odImageURL(s string, remaining int) (string, int) {
@@ -529,23 +588,6 @@ func odValidateEco(out *jsonx.Obj) error {
 	if n, ok := anyFloat(out.Get("n")); ok && n > 1 {
 		return &ParameterError{"n", "this model returns only one choice"}
 	}
-	tools, _ := out.Arr("tools")
-	for i, raw := range tools {
-		tool := odObject(raw)
-		if tool == nil || tool.Get("type") != "function" {
-			continue
-		}
-		fn, field := tool, "parameters.type"
-		if tool.Has("function") {
-			fn, field = odObject(tool.Get("function")), "function.parameters.type"
-			if fn == nil {
-				continue
-			}
-		}
-		if params := odObject(fn.Get("parameters")); params != nil && params.Get("type") == "array" {
-			return &ParameterError{fmt.Sprintf("tools[%d].%s", i, field), "array is not supported at the parameter root; put the array in a property of an object schema"}
-		}
-	}
 	format := odObject(out.Get("response_format"))
 	needsJSON := format != nil && format.Get("type") == "json_object"
 	messages, _ := out.Arr("messages")
@@ -563,13 +605,10 @@ func odValidateEco(out *jsonx.Obj) error {
 			}
 		}
 		if parts, ok := m.Arr("content"); ok {
-			for j, rawPart := range parts {
+			for _, rawPart := range parts {
 				part := odObject(rawPart)
 				if part == nil {
 					continue
-				}
-				if part.Get("type") == "file" {
-					return &ParameterError{fmt.Sprintf("messages[%d].content[%d].type", i, j), "file blocks are not supported by this model; send text file contents in a text block"}
 				}
 				if needsJSON && part.Get("type") == "text" {
 					s, _ := part.Str("text")
@@ -587,8 +626,80 @@ func odValidateEco(out *jsonx.Obj) error {
 }
 
 type OpenDesignAdmission struct {
+	ArrayTools    map[string]bool
 	RemovedTokens int
 	SingleAttempt bool
+}
+
+func odWrapArrayTools(out *jsonx.Obj) map[string]bool {
+	tools, _ := out.Arr("tools")
+	var names map[string]bool
+	var converted []any
+	for i, raw := range tools {
+		tool := odObject(raw)
+		if tool == nil || tool.Get("type") != "function" {
+			continue
+		}
+		name := odFunctionName(tool)
+		if name == "" {
+			continue
+		}
+		fn := tool
+		if tool.Has("function") {
+			fn = odObject(tool.Get("function"))
+		}
+		params := odObject(fn.Get("parameters"))
+		if params == nil || params.Get("type") != "array" {
+			continue
+		}
+		if names == nil {
+			names = make(map[string]bool)
+			converted = append([]any(nil), tools...)
+		}
+		names[name] = true
+		// Keep the original schema as a resource when it uses references:
+		// #, #/items and #/$defs/... must resolve inside the array schema.
+		if !params.Has("$id") && odHasSchemaRef(params) {
+			params = params.Clone()
+			params.Set("$id", "array-input-"+url.PathEscape(name))
+		}
+		wrapper := map[string]any{"type": "object", "properties": map[string]any{"items": params}, "required": []any{"items"}, "additionalProperties": false}
+		if dialect, ok := params.Lookup("$schema"); ok {
+			wrapper["$schema"] = dialect
+		}
+		fn = fn.Clone()
+		fn.Set("parameters", wrapper)
+		if tool.Has("function") {
+			tool = tool.Clone()
+			tool.Set("function", fn)
+			converted[i] = tool
+		} else {
+			converted[i] = fn
+		}
+	}
+	if converted != nil {
+		out.Set("tools", converted)
+	}
+	return names
+}
+
+func odHasSchemaRef(value any) bool {
+	if a, ok := value.([]any); ok {
+		for _, item := range a {
+			if odHasSchemaRef(item) {
+				return true
+			}
+		}
+		return false
+	}
+	if o := odObject(value); o != nil {
+		for _, key := range o.Keys() {
+			if key == "$ref" || key == "$dynamicRef" || key == "$recursiveRef" || odHasSchemaRef(o.Get(key)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits chathistory.Limits, info Model) ([]byte, OpenDesignAdmission, error) {
@@ -598,13 +709,16 @@ func PrepareOpenDesign(payload *jsonx.Obj, model string, maxImages int, limits c
 	}
 	out := payload.Clone()
 	out.Set("model", model)
-	if err := odNormalizeMessages(out); err != nil {
+	eco := strings.EqualFold(model, "deepseek-v4.1-flash-eco")
+	if eco {
+		admission.ArrayTools = odWrapArrayTools(out)
+	}
+	if err := odNormalizeMessages(out, eco, admission.ArrayTools); err != nil {
 		return nil, admission, err
 	}
 	window := odLimit(info.ContextWindow, 32768)
 	input := odLimit(info.InputBudget, min(window, 32768))
 	maxOutput := min(odLimit(info.MaxOutput, 4096), max(1, window/2))
-	eco := strings.EqualFold(model, "deepseek-v4.1-flash-eco")
 	if eco {
 		if err := odValidateEco(out); err != nil {
 			return nil, admission, err
