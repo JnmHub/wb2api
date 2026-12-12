@@ -70,6 +70,7 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/updates"
 	"wb2api/internal/upstream"
+	"wb2api/internal/upstream/mistralvibe"
 	"wb2api/internal/usagedb"
 	"wb2api/internal/usageest"
 	"wb2api/internal/webui"
@@ -118,6 +119,7 @@ func envFloat(name string, def float64) float64 {
 }
 
 func main() {
+	defer mistralvibe.Close()
 	host := flag.String("host", envOr("HOST", "127.0.0.1"), "listen host")
 	port := flag.Int("port", func() int { p, _ := strconv.Atoi(envOr("PORT", "8788")); return p }(), "listen port")
 	lan := flag.Bool("lan", false, "listen on all interfaces")

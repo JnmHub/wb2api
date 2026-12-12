@@ -20,6 +20,7 @@ import (
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/googleai"
 	"wb2api/internal/upstream/identity"
 	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/raccoon"
@@ -36,11 +37,20 @@ const TestModelDefault = "deepseek-v4.1-flash"
 // about the account. So an unusable name is replaced by the channel's own first
 // catalogued model.
 func probeModel(rec *accounts.Record, model string) string {
+	if rec != nil && rec.Realm == realm.MistralVibe && (model == "" || model == TestModelDefault) {
+		return "mistral-medium-3.5"
+	}
 	if rec != nil && realm.IsCustom(rec.Realm) {
 		if model != "" && model != TestModelDefault {
 			return model
 		}
 		return model
+	}
+	if rec != nil && realm.IsGoogleAIPlan(rec.Realm) {
+		if googleai.AllowsModel(model) {
+			return googleai.CanonicalModel(model)
+		}
+		return googleai.ProbeModel
 	}
 	if rec != nil && realm.IsMistral(rec.Realm) {
 		// Mistral refuses an unknown id with a 400 that says nothing about the
@@ -143,9 +153,13 @@ func (h *Handler) ProbeModel(ctx context.Context, acc *pool.Account, model strin
 	if realm.IsMistral(rec.Realm) && h.Settings != nil {
 		h.Up.SetStandardH2Shards(h.Settings.UpstreamConfig().EffectiveMistralH2Shards())
 	}
-	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
+	wire := h.Up.Wire(acc.UID, acc.Proxy())
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		wire.SetStandardH2Shards(0)
+	}
+	resp, err := dispatchChat(cctx, acc, q, wire, upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
-		StandardHTTP: realm.IsMistral(rec.Realm),
+		StandardHTTP: realm.IsMistral(rec.Realm) || realm.IsGoogleAIPlan(rec.Realm),
 	})
 	if err != nil {
 		return false, time.Time{}, truncate(err.Error(), 200)
@@ -254,9 +268,13 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 	if realm.IsMistral(rec.Realm) && h.Settings != nil {
 		h.Up.SetStandardH2Shards(h.Settings.UpstreamConfig().EffectiveMistralH2Shards())
 	}
-	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(cctx, upstream.Request{
+	wire := h.Up.Wire(acc.UID, acc.Proxy())
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		wire.SetStandardH2Shards(0)
+	}
+	resp, err := dispatchChat(cctx, acc, q, wire, upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
-		StandardHTTP: realm.IsMistral(rec.Realm),
+		StandardHTTP: realm.IsMistral(rec.Realm) || realm.IsGoogleAIPlan(rec.Realm),
 	})
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
@@ -277,11 +295,27 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 		return res
 	}
 	defer resp.Body.Close()
+	var probeBody io.Reader = resp.Body
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		decoded, decodeErr := googleai.DecodeBody(resp.Body, resp.Header.Get("Content-Encoding"))
+		if decodeErr != nil {
+			res.Error = truncate(decodeErr.Error(), 200)
+			return res
+		}
+		if resp.StatusCode == http.StatusOK {
+			decoded = continueGoogleAIStream(cctx, wire, target, hdrs, out.body, decoded)
+		}
+		defer decoded.Close()
+		probeBody = decoded
+	}
 	if resp.StatusCode != http.StatusOK {
-		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
+		eb, _ := io.ReadAll(io.LimitReader(probeBody, 400))
 		detail := string(redactBody(eb, rec))
 		res.Status = resp.StatusCode
 		res.Error = "HTTP " + itoa(resp.StatusCode) + ": " + truncate(detail, 150)
+		if rec.Realm == realm.MistralVibe && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+			return res
+		}
 		if realm.IsMistral(rec.Realm) && resp.StatusCode == http.StatusUnauthorized {
 			h.markMistralKeyDead(acc, rec, res.Error, time.Now())
 			res.Restricted = true
@@ -301,7 +335,11 @@ func (h *Handler) Probe(ctx context.Context, acc *pool.Account, model string) Pr
 		_, _, res.Fails, _ = acc.Streaks()
 		return res
 	}
-	probeBody := customResponseBody(q, resp.Body)
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		probeBody = googleai.NewStreamAdapter(probeBody, model)
+	} else {
+		probeBody = customResponseBody(q, resp.Body)
+	}
 	col := h.collect(q.r, cancel, 30*time.Second, probeBody, model, true)
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	if col.err != nil {

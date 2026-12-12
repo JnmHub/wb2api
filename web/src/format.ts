@@ -73,10 +73,12 @@ export const realmLabel: Record<string, string> = {
   codearts: '华为 CodeArts',
   raccoon: '小浣熊',
   mistral: 'Mistral',
+  'google-ai-plan': 'Google AI Ultra',
+  'mistral-vibe': 'Mistral Vibe (ACP)',
 }
 
 /** The short badge an account row shows in its avatar slot. */
-export const realmBadge: Record<string, string> = { intl: 'GL', cn: 'CN', codearts: 'HW', raccoon: 'RC', mistral: 'MS' }
+export const realmBadge: Record<string, string> = { intl: 'GL', cn: 'CN', codearts: 'HW', raccoon: 'RC', mistral: 'MS', 'google-ai-plan': 'GA', 'mistral-vibe': 'MV' }
 
 /** Ant Design tag colour per channel, so one channel reads the same everywhere. */
 export const realmColor: Record<string, string> = {
@@ -85,6 +87,8 @@ export const realmColor: Record<string, string> = {
   codearts: 'gold',
   raccoon: 'purple',
   mistral: 'orange',
+  'google-ai-plan': 'blue',
+  'mistral-vibe': 'orange',
 }
 
 /** Every built-in channel the panel can bind a key or an exit to, in menu order. */
@@ -94,9 +98,11 @@ export const realmOptions = [
   { value: 'codearts', label: '华为 CodeArts' },
   { value: 'raccoon', label: '小浣熊' },
   { value: 'mistral', label: 'Mistral' },
+  { value: 'google-ai-plan', label: 'Google AI Ultra' },
+  { value: 'mistral-vibe', label: 'Mistral Vibe (ACP)' },
 ]
 
-export const BUILTIN_REALMS = new Set(['intl', 'cn', 'codearts', 'raccoon', 'mistral'])
+export const BUILTIN_REALMS = new Set(['intl', 'cn', 'codearts', 'raccoon', 'mistral', 'google-ai-plan', 'mistral-vibe'])
 
 export function isBuiltInRealm(r: string): boolean {
   return BUILTIN_REALMS.has(r)

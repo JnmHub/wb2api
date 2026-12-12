@@ -18,6 +18,12 @@ func (m *Manager) LeaseHTTPClient(uid, proxy string) *http.Client {
 	return m.Wire(uid, proxy).leaseHTTPClient()
 }
 
+// LeaseHTTP1Client returns an account-bound HTTP/1.1 client for runtimes whose
+// fetch implementation does not negotiate HTTP/2.
+func (m *Manager) LeaseHTTP1Client(uid, proxy string) *http.Client {
+	return m.Wire(uid, proxy).leaseHTTP1Client()
+}
+
 // Timeouts are the layered limits applied to every upstream call. There is no
 // total-duration cap: a healthy stream may run for minutes.
 type Timeouts struct {

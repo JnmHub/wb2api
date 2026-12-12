@@ -16,6 +16,7 @@ import (
 	"wb2api/internal/realm"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/mistralvibe"
 )
 
 // Info serves the read-only gateway endpoints: /v1/models (and /models),
@@ -137,6 +138,47 @@ func (i *Info) models(w http.ResponseWriter, r *http.Request) {
 		// mistral.ai models are its own catalogue: the shipped presets plus
 		// every id discovered for a pool key.
 		data, meta = i.mistralModels()
+	} else if rl == realm.MistralVibe {
+		acc := PinnedFrom(r.Context())
+		if acc != nil && (acc.Realm != rl || !acc.Enabled() || (boundKey != nil && !boundKey.AllowsAccount(acc.UID))) {
+			writeError(w, http.StatusForbidden, "account unavailable for Mistral Vibe", "permission_error")
+			return
+		}
+		if acc == nil && i.Chat != nil && i.Chat.Pool != nil {
+			for _, a := range i.Chat.Pool.All() {
+				if a.Realm == rl && a.Enabled() && (boundKey == nil || boundKey.AllowsAccount(a.UID)) {
+					acc = a
+					break
+				}
+			}
+		}
+		key := ""
+		if acc != nil {
+			key = acc.Record().AccessToken
+		}
+		models, err := mistralvibe.Models(r.Context(), key, false)
+		if err != nil {
+			writeError(w, 502, err.Error(), "server_error")
+			return
+		}
+		for _, m := range models {
+			e := jsonx.NewObj()
+			e.Set("id", m.ID)
+			e.Set("name", m.Name)
+			e.Set("object", "model")
+			e.Set("owned_by", rl)
+			e.Set("context_length", m.Limit.Context)
+			e.Set("max_output_tokens", m.Limit.Output)
+			e.Set("capabilities", m.Capabilities)
+			if m.Reasoning {
+				e.Set("reasoning", true)
+				e.Set("variants", m.Variants)
+			}
+			data = append(data, e)
+		}
+		meta = catalog.Meta{Source: rl}
+	} else if realm.IsGoogleAIPlan(rl) {
+		data, meta = i.googleAIModels()
 	} else if realm.IsCustom(rl) {
 		data, meta = i.customModels(rl)
 	} else {

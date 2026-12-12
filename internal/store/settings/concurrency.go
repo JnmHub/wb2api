@@ -130,6 +130,10 @@ func BuiltInDefaultInflight(r string, fallbackGlobal int) int {
 		return realm.RaccoonInflight()
 	case realm.Mistral:
 		return realm.MistralInflight()
+	case realm.GoogleAIPlan:
+		return realm.GoogleAIPlanInflight()
+	case realm.MistralVibe:
+		return 8
 	default:
 		if c, ok := realm.CustomChannel(r); ok {
 			return c.DefaultInflight

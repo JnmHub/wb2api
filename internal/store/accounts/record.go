@@ -226,6 +226,8 @@ func FromMap(data map[string]any, path string, now time.Time) *Record {
 	r.Realm = pyStrOrEmpty(data["realm"])
 	if strings.EqualFold(strings.TrimSpace(r.Realm), realm.Raccoon) {
 		r.Realm = realm.Raccoon
+	} else if strings.EqualFold(strings.TrimSpace(r.Realm), realm.GoogleAIPlan) {
+		r.Realm = realm.GoogleAIPlan
 	}
 	if r.Realm == "" {
 		r.Realm = realm.Detect(token, r.Domain)

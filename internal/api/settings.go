@@ -21,7 +21,9 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/googleai"
 	"wb2api/internal/upstream/mistral"
+	"wb2api/internal/upstream/mistralvibe"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -231,6 +233,9 @@ func (s *Settings) snapshot() map[string]any {
 		status = append(status, catalog.Status{
 			Realm: realm.Mistral, Source: source, FetchedAt: float64(fetched), Count: len(models),
 		})
+		status = append(status, catalog.Status{
+			Realm: realm.GoogleAIPlan, Source: realm.GoogleAIPlan, FetchedAt: 0, Count: len(googleai.ReleaseModels),
+		})
 		for _, ch := range customChannels {
 			src := "custom"
 			if ch.ModelsFetchedAt == 0 && len(ch.Models) == 0 {
@@ -288,6 +293,25 @@ func (s *Settings) models(w http.ResponseWriter, r *http.Request) {
 		s.attachModelPrices(models)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"realm": realmName, "source": "mistral", "fetched_at": fetched, "models": models,
+			"accounts": s.channelAccounts(realmName),
+		})
+		return
+	case realmName == realm.MistralVibe:
+		s.vibeModels(w, r, false)
+		return
+	case realm.IsGoogleAIPlan(realmName):
+		models := make([]any, 0, len(googleai.ReleaseModels))
+		for _, m := range googleai.ReleaseModels {
+			models = append(models, map[string]any{
+				"id":       m.ID,
+				"object":   "model",
+				"name":     m.DisplayName,
+				"owned_by": realm.GoogleAIPlan,
+			})
+		}
+		s.attachModelPrices(models)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"realm": realmName, "source": realm.GoogleAIPlan, "fetched_at": 0, "models": models,
 			"accounts": s.channelAccounts(realmName),
 		})
 		return
@@ -933,6 +957,24 @@ func (s *Settings) putSlots(w http.ResponseWriter, r *http.Request) {
 
 // ----------------------------------------------------------------- catalog
 
+func (s *Settings) vibeModels(w http.ResponseWriter, r *http.Request, refresh bool) {
+	key := ""
+	if s.Pool != nil {
+		for _, acc := range s.Pool.All() {
+			if acc.Realm == realm.MistralVibe && acc.Enabled() {
+				key = acc.Record().AccessToken
+				break
+			}
+		}
+	}
+	models, err := mistralvibe.Models(r.Context(), key, refresh)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "realm": realm.MistralVibe, "source": realm.MistralVibe, "models": models, "accounts": s.channelAccounts(realm.MistralVibe), "count": len(models)})
+}
+
 func (s *Settings) refreshCatalog(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Realm string `json:"realm"`
@@ -947,6 +989,17 @@ func (s *Settings) refreshCatalog(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": false, "realm": realm.Mistral,
 			"msg": "Mistral 的模型目录来自每把 Key 自己的 /v1/models，请在模型页点「重新发现」",
+		})
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(in.Realm), realm.MistralVibe) {
+		s.vibeModels(w, r, true)
+		return
+	}
+	if realm.IsGoogleAIPlan(strings.ToLower(strings.TrimSpace(in.Realm))) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "realm": realm.GoogleAIPlan,
+			"msg": "Google AI Ultra 套餐使用固定的官方 per-user quota 模型列表（无需刷新）",
 		})
 		return
 	}

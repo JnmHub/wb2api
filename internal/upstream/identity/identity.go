@@ -115,6 +115,9 @@ func Endpoint(r, product string) (base, domain string) {
 	if r == realm.Mistral {
 		return realm.MistralLLMBase(), ""
 	}
+	if r == realm.GoogleAIPlan {
+		return realm.GoogleAIPlanBase(), ""
+	}
 	if r == realm.CN {
 		cnBase, _ := realm.CNChatBase()
 		if product == ProductVSCode {

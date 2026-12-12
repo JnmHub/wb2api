@@ -44,7 +44,7 @@ function CatalogSection({ s }: { s: SettingsView }) {
             <span className="dim">{c.fetched_at ? new Date(c.fetched_at * 1000).toLocaleString() : ''}</span>
             <span className="spacer" />
             {msg[c.realm] && <span className="dim">{msg[c.realm]}</span>}
-            {c.realm === 'mistral' || !isBuiltInRealm(c.realm) ? (
+            {c.realm === 'mistral' || c.realm === 'google-ai-plan' || !isBuiltInRealm(c.realm) ? (
               <Button size="small" href="/#/models" title="去模型页刷新或获取模型">
                 去模型页
               </Button>

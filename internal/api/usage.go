@@ -369,6 +369,10 @@ func realmLabelFor(r string) string {
 		return "小浣熊"
 	case realm.Mistral:
 		return "Mistral"
+	case realm.MistralVibe:
+		return "Mistral Vibe (ACP)"
+	case realm.GoogleAIPlan:
+		return "Google AI Ultra"
 	case "":
 		return "未知渠道"
 	}

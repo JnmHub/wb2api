@@ -3,7 +3,7 @@ import { Button, Card, Col, Input, InputNumber, Row, Space, Switch, Typography }
 import type { SettingsView } from '../api'
 import { useSaveSettings } from './hooks'
 
-const builtIns: Record<string, string> = { intl: 'WorkBuddy 国际版', cn: 'WorkBuddy 国内版', codearts: 'CodeArts', raccoon: '小浣熊', mistral: 'Mistral' }
+const builtIns: Record<string, string> = { intl: 'WorkBuddy 国际版', cn: 'WorkBuddy 国内版', codearts: 'CodeArts', raccoon: '小浣熊', mistral: 'Mistral', 'google-ai-plan': 'Google AI Ultra', 'mistral-vibe': 'Mistral Vibe (ACP)' }
 
 function validTokens(value: string) {
   return /^\d+k?$/i.test(value) && Number(value.replace(/k$/i, '000')) <= 2147483647

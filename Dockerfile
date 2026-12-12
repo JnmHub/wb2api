@@ -21,10 +21,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
       -o /out/wb2api ./cmd/hub
 
 # ---- runtime --------------------------------------------------------------
-FROM alpine:3.22
-RUN apk add --no-cache ca-certificates tzdata \
- && addgroup -S -g 10001 wb2api \
- && adduser -S -D -H -u 10001 -G wb2api wb2api \
+FROM node:22-bookworm-slim
+ENV XDG_DATA_HOME=/data
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libarchive-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 wb2api \
+ && useradd --uid 10001 --gid wb2api --no-create-home wb2api \
  && mkdir -p /data /outbox \
  && chown -R wb2api:wb2api /data /outbox
 COPY --from=build /out/wb2api /usr/local/bin/wb2api

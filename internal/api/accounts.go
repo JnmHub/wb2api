@@ -26,6 +26,7 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/custom"
+	"wb2api/internal/upstream/googleai"
 	"wb2api/internal/upstream/mistral"
 )
 
@@ -747,6 +748,17 @@ func (a *Accounts) remove(w http.ResponseWriter, r *http.Request) {
 	if !a.Pool.Remove(uid) {
 		writeErr(w, http.StatusNotFound, "no such account")
 		return
+	}
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		if rt := strings.TrimSpace(rec.RefreshToken); rt != "" {
+			var hc *http.Client
+			if a.Up != nil {
+				hc = a.Up.LeaseHTTP1Client(rec.UID, acc.Proxy())
+			}
+			go func() {
+				_ = googleai.RevokeToken(context.Background(), hc, "", rt)
+			}()
+		}
 	}
 	if a.Delete != nil {
 		if err := a.Delete(rec); err != nil {

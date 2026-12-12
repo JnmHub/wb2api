@@ -27,6 +27,7 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/mistral"
+	"wb2api/internal/upstream/mistralvibe"
 )
 
 // Prober tests an account with a real request.
@@ -67,8 +68,24 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 			}
 		}
 		return a.Gate.Do(ctx, func() error {
+			if acc.Realm == realm.MistralVibe && b.Action != "refresh_credits" && b.Action != "test" {
+				return errors.New("operation unavailable for Mistral Vibe")
+			}
 			switch b.Action {
 			case "refresh_credits":
+				if acc.Realm == realm.MistralVibe {
+					var usage map[string]any
+					if err := mistralvibe.JSON(ctx, "usage", acc.Record().AccessToken, nil, &usage); err != nil {
+						return err
+					}
+					if msg, _ := usage["error"].(string); msg != "" {
+						return errors.New(msg)
+					}
+					return nil
+				}
+				if realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("Google AI Ultra 套餐不提供余额查询接口")
+				}
 				if realm.IsCustom(acc.Record().Realm) {
 					_, err := RefreshCustomAccountBalance(ctx, a.Store, a.Pool, a.Up, a.Persist, acc)
 					return err
@@ -93,8 +110,8 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 				}
 				return resultErr(a.Ops.FetchCredits(ctx, acc))
 			case "checkin":
-				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持签到")
+				if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("当前渠道不支持签到")
 				}
 				// The three channels have unrelated check-in APIs: Huawei
 				// claims credit campaigns, raccoon triggers the desktop grant
@@ -117,23 +134,23 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 				}
 				return resultErr(a.Ops.Checkin(ctx, acc, "manual"))
 			case "daily_chat":
-				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持每日活跃")
+				if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("当前渠道不支持每日活跃")
 				}
 				return resultErr(a.Ops.DailyChat(ctx, acc, "manual"))
 			case "daily_chat_web":
-				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持网页活跃")
+				if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("当前渠道不支持网页活跃")
 				}
 				return resultErr(a.Ops.DailyChatWeb(ctx, acc))
 			case "report_activity":
-				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持活跃上报")
+				if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("当前渠道不支持活跃上报")
 				}
 				return resultErr(a.Ops.ReportActivity(ctx, acc, "manual"))
 			case "sync_profile":
-				if realm.IsCustom(acc.Record().Realm) {
-					return errors.New("自定义渠道不支持同步昵称")
+				if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+					return errors.New("当前渠道不支持同步昵称")
 				}
 				return resultErr(syncAccountProfile(ctx, acc, a.Ops, a.Raccoon))
 			case "test":
@@ -252,6 +269,8 @@ type Operations struct {
 	// CodeArtsSTSBase overrides the STS root used for the code exchange and the
 	// refresh chain (tests, mock).
 	CodeArtsSTSBase string
+	// GoogleAITokenURL overrides Google's OAuth token endpoint (tests, mock).
+	GoogleAITokenURL string
 
 	// Push handles POST /api/v2/accounts/push (nil = disabled).
 	Push http.HandlerFunc
@@ -260,6 +279,8 @@ type Operations struct {
 	codeartsLogins codeartsLogins
 	// raccoonLogins holds in-flight raccoon sign-ins (state -> attempt).
 	raccoonLogins raccoonLogins
+	// googleAILogins holds in-flight Google AI Ultra OAuth sign-ins.
+	googleAILogins googleAILogins
 }
 
 func (o *Operations) account(w http.ResponseWriter, r *http.Request) *pool.Account {
@@ -289,6 +310,10 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var res any
 	name := r.PathValue("name")
+	if acc.Realm == realm.MistralVibe && name != "credits" && name != "test" {
+		writeErr(w, http.StatusBadRequest, "operation unavailable for Mistral Vibe")
+		return
+	}
 	if realm.IsRaccoon(acc.Realm) && (name == "checkin" || name == "credits" || name == "sync-profile") {
 		ctx = refresh.WithManualRaccoon(ctx, acc.UID)
 	}
@@ -326,6 +351,20 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		// Every channel reports credits through its own endpoint.
+		if acc.Realm == realm.MistralVibe {
+			var usage map[string]any
+			if err := mistralvibe.JSON(ctx, "usage", acc.Record().AccessToken, nil, &usage); err != nil {
+				res = map[string]any{"ok": false, "error": err.Error()}
+			} else {
+				usage["ok"] = usage["error"] == nil
+				res = usage
+			}
+			break
+		}
+		if realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "Google AI Ultra 套餐不提供余额查询接口", "msg": "Google AI Ultra 套餐不提供余额查询接口"}
+			break
+		}
 		if realm.IsMistral(acc.Record().Realm) {
 			res = o.mistralCredits(ctx, acc)
 			break
@@ -384,8 +423,8 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		}
 		res = o.Ops.FetchCredits(ctx, acc)
 	case "checkin":
-		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持签到", "msg": "自定义渠道不支持签到"}
+		if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "当前渠道不支持签到", "msg": "当前渠道不支持签到"}
 			break
 		}
 		// The three channels have unrelated check-in APIs: Huawei claims credit
@@ -461,20 +500,20 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		}
 		res = out
 	case "daily-chat":
-		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持每日活跃", "msg": "自定义渠道不支持每日活跃"}
+		if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "当前渠道不支持每日活跃", "msg": "当前渠道不支持每日活跃"}
 			break
 		}
 		res = o.Ops.DailyChat(ctx, acc, "manual")
 	case "daily-chat-web":
-		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持网页活跃", "msg": "自定义渠道不支持网页活跃"}
+		if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "当前渠道不支持网页活跃", "msg": "当前渠道不支持网页活跃"}
 			break
 		}
 		res = o.Ops.DailyChatWeb(ctx, acc)
 	case "report-activity":
-		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持活跃上报", "msg": "自定义渠道不支持活跃上报"}
+		if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "当前渠道不支持活跃上报", "msg": "当前渠道不支持活跃上报"}
 			break
 		}
 		res = o.Ops.ReportActivity(ctx, acc, "manual")
@@ -499,8 +538,8 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		out["msg"] = fmt.Sprintf("已同步 %d 个模型", len(models))
 		res = out
 	case "sync-profile":
-		if realm.IsCustom(acc.Record().Realm) {
-			res = map[string]any{"ok": false, "error": "自定义渠道不支持同步昵称", "msg": "自定义渠道不支持同步昵称"}
+		if realm.IsCustom(acc.Record().Realm) || realm.IsGoogleAIPlan(acc.Record().Realm) {
+			res = map[string]any{"ok": false, "error": "当前渠道不支持同步昵称", "msg": "当前渠道不支持同步昵称"}
 			break
 		}
 		res = syncAccountProfile(ctx, acc, o.Ops, o.Raccoon)
@@ -669,8 +708,21 @@ func (o *Operations) mistralCredits(ctx context.Context, acc *pool.Account) map[
 }
 
 func (o *Operations) loginStart(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Realm, Platform string }
+	var in struct {
+		Realm     string `json:"realm"`
+		Platform  string `json:"platform"`
+		ProxySlot string `json:"proxy_slot"`
+	}
 	if !decode(w, r, &in) {
+		return
+	}
+	if realm.IsGoogleAIPlan(in.Realm) {
+		res, err := o.startGoogleAILogin(r, in.ProxySlot)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	if realm.IsCodeArts(in.Realm) {
@@ -692,6 +744,10 @@ func (o *Operations) loginStart(w http.ResponseWriter, r *http.Request) {
 
 func (o *Operations) loginPoll(w http.ResponseWriter, r *http.Request) {
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	if _, ok := o.googleAILogins.get(state); ok {
+		writeJSON(w, http.StatusOK, o.pollGoogleAILogin(state))
+		return
+	}
 	if _, ok := o.codeartsLogins.get(state); ok {
 		writeJSON(w, http.StatusOK, o.pollCodeArtsLogin(context.WithoutCancel(r.Context()), state))
 		return
@@ -702,6 +758,11 @@ func (o *Operations) loginPoll(w http.ResponseWriter, r *http.Request) {
 func (o *Operations) loginCancel(w http.ResponseWriter, r *http.Request) {
 	var in struct{ State string }
 	if !decode(w, r, &in) {
+		return
+	}
+	if _, ok := o.googleAILogins.get(in.State); ok {
+		o.googleAILogins.drop(in.State)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	if _, ok := o.codeartsLogins.get(in.State); ok {
@@ -889,10 +950,18 @@ func (o *Operations) Register(mux *http.ServeMux, wrap func(http.Handler) http.H
 	// The mistral channel is one API key per account: no login, no callback,
 	// just a paste-a-key form that also records which budget it spends.
 	mux.Handle("POST /api/v2/mistral/accounts/import", h(o.mistralImportAccount))
+	for _, route := range []string{"POST /api/v2/mistral-vibe/accounts/import", "POST /api/v2/mistral-vibe/login/start", "GET /api/v2/mistral-vibe/login/poll", "POST /api/v2/mistral-vibe/login/cancel"} {
+		mux.Handle(route, h(o.vibeLogin))
+	}
 	mux.Handle("POST /api/v2/mistral/models/refresh", h(o.mistralModelsRefresh))
 	// Remote deployments cannot reach the loopback callback; the operator pastes
 	// the address bar back into the panel instead.
 	mux.Handle("POST /api/v2/codearts/login/complete", h(o.codeartsLoginComplete))
+	// Google AI Ultra plan OAuth (PKCE + DPoP).
+	mux.Handle("POST /api/v2/google-ai-plan/login/start", h(o.googleAILoginStart))
+	mux.Handle("GET /api/v2/google-ai-plan/login/poll", h(o.googleAILoginPoll))
+	mux.Handle("POST /api/v2/google-ai-plan/login/complete", h(o.googleAILoginComplete))
+	mux.Handle("POST /api/v2/google-ai-plan/login/cancel", h(o.googleAILoginCancel))
 	// The portal calls this back from the browser, without the panel session:
 	// it must stay unauthenticated.
 	mux.HandleFunc("/oauth/callback", o.codeartsCallback)

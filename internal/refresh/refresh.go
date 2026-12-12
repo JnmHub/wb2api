@@ -60,6 +60,9 @@ type Refresher struct {
 	LoadLatest      func(context.Context, string) (*accounts.Record, error)
 	WaitCodeArtsSTS func(context.Context, string) error
 
+	// Optional Google AI Ultra token endpoint override (tests).
+	GoogleAITokenURL string
+
 	// Lead is how long before expiry a token is renewed (default 15 min).
 	Lead time.Duration
 	// Tick is the scan interval (default 20 s).
@@ -187,7 +190,7 @@ func (r *Refresher) due(a *pool.Account, now time.Time) bool {
 	if rec == nil || !rec.IsEnabled() {
 		return false
 	}
-	if realm.IsMistral(rec.Realm) || realm.IsCustom(rec.Realm) {
+	if rec.Realm == realm.MistralVibe || realm.IsMistral(rec.Realm) || realm.IsCustom(rec.Realm) {
 		// An opaque API key has no refresh grant: nothing to renew here. A 401
 		// is repaired by importing a new key, never by this scanner.
 		return false
@@ -352,7 +355,7 @@ func (r *Refresher) refreshObserved(ctx context.Context, a *pool.Account, observ
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if realm.IsMistral(a.Realm) || realm.IsCustom(a.Realm) {
+	if a.Realm == realm.MistralVibe || realm.IsMistral(a.Realm) || realm.IsCustom(a.Realm) {
 		// There is no refresh grant for an opaque API key; the caller learns
 		// that the credential needs a human instead of a retry ladder.
 		return ErrNeedsLogin
@@ -416,6 +419,9 @@ func (r *Refresher) refreshObserved(ctx context.Context, a *pool.Account, observ
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	if realm.IsGoogleAIPlan(a.Realm) {
+		return r.complete(a, c, r.refreshGoogleAI(ctx, a))
 	}
 	return r.complete(a, c, r.doRefresh(ctx, a))
 }

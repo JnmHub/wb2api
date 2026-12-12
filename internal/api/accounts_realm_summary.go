@@ -76,13 +76,15 @@ func realmUnit(r string) string {
 		return "USD 额度"
 	case realm.IsCodeArts(r):
 		return "积分（签到）"
+	case realm.IsGoogleAIPlan(r), r == realm.MistralVibe:
+		return "订阅配额"
 	}
 	return "积分"
 }
 
 // realmOrder is the display order: the two WorkBuddy exits first, then the
 // channels that only appear when the operator has keys for them.
-var realmOrder = []string{realm.Intl, realm.CN, realm.CodeArts, realm.Raccoon, realm.Mistral}
+var realmOrder = []string{realm.Intl, realm.CN, realm.CodeArts, realm.Raccoon, realm.Mistral, realm.GoogleAIPlan, realm.MistralVibe}
 
 // buildRealmRows aggregates one row per channel that actually holds a key, so a
 // deployment without CodeArts keys does not grow an empty card.

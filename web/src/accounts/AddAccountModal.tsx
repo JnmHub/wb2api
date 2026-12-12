@@ -49,6 +49,10 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
         const res = await post<LoginStart>('/api/v2/raccoon/login/start', {})
         return { ...res, realm, platform }
       }
+      if (realm === 'google-ai-plan') {
+        return post<LoginStart>('/api/v2/google-ai-plan/login/start', {})
+      }
+      if (realm === 'mistral-vibe') return post<LoginStart>('/api/v2/mistral-vibe/login/start', {})
       return post<LoginStart>('/api/v2/accounts/login/start', { realm, platform })
     },
   })
@@ -59,7 +63,11 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
     enabled: !!state,
     queryFn: () =>
       get<LoginPoll>(
-        (attemptRealm === 'raccoon' ? '/api/v2/raccoon/login/poll?state=' : '/api/v2/accounts/login/poll?state=') +
+        (attemptRealm === 'raccoon'
+          ? '/api/v2/raccoon/login/poll?state='
+          : attemptRealm === 'google-ai-plan' || attemptRealm === 'mistral-vibe'
+            ? `/api/v2/${attemptRealm}/login/poll?state=`
+            : '/api/v2/accounts/login/poll?state=') +
           encodeURIComponent(state),
       ),
     refetchInterval: (q) => (q.state.data && q.state.data.status !== 'pending' ? false : 2000),
@@ -70,8 +78,12 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
   const complete = useMutation({
     mutationFn: () =>
       post<{ ok: boolean; uid: string; nickname?: string }>(
-        attemptRealm === 'raccoon' ? '/api/v2/raccoon/login/complete' : '/api/v2/codearts/login/complete',
         attemptRealm === 'raccoon'
+          ? '/api/v2/raccoon/login/complete'
+          : attemptRealm === 'google-ai-plan'
+            ? '/api/v2/google-ai-plan/login/complete'
+            : '/api/v2/codearts/login/complete',
+        attemptRealm === 'raccoon' || attemptRealm === 'google-ai-plan'
           ? { state, url: callbackURL }
           : { attempt: state, url: callbackURL },
       ),
@@ -91,7 +103,7 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
   const importMistral = useMutation({
     mutationFn: () =>
       post<{ ok: boolean; uid: string; nickname?: string; scope?: string; face_usd?: number }>(
-        '/api/v2/mistral/accounts/import',
+        `/api/v2/${realm}/accounts/import`,
         {
           key: mistralKey.trim(),
           scope: mistralScope,
@@ -102,7 +114,7 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
       setMistralKey('')
       void qc.invalidateQueries({ queryKey: ['accounts'] })
       void qc.invalidateQueries({ queryKey: ['accounts-summary'] })
-      void qc.invalidateQueries({ queryKey: ['models', 'mistral'] })
+      void qc.invalidateQueries({ queryKey: ['models', realm] })
     },
   })
   const [tokenText, setTokenText] = useState('')
@@ -128,7 +140,14 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
 
   const cancel = useMutation({
     mutationFn: () =>
-      post(attemptRealm === 'raccoon' ? '/api/v2/raccoon/login/cancel' : '/api/v2/accounts/login/cancel', { state }),
+      post(
+        attemptRealm === 'raccoon'
+          ? '/api/v2/raccoon/login/cancel'
+          : attemptRealm === 'google-ai-plan' || attemptRealm === 'mistral-vibe'
+            ? `/api/v2/${attemptRealm}/login/cancel`
+            : '/api/v2/accounts/login/cancel',
+        { state },
+      ),
   })
   const close = () => {
     if (state && status !== 'ok') cancel.mutate()
@@ -147,7 +166,11 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                   ? '小浣熊走网页授权或粘贴登录态。登录成功后网关会拉一次模型目录，并顺带领取新手奖励。'
                   : realm === 'mistral'
                     ? 'Mistral 没有登录流程：直接粘贴 API Key，并选择这把 Key 花哪一份月度额度。'
-                    : isCustom
+                    : realm === 'mistral-vibe'
+                      ? '在 Mistral 登录页面选择工作区，或粘贴已有的 Vibe 密钥。'
+                    : realm === 'google-ai-plan'
+                      ? '使用 Google AI Ultra 订阅的 OAuth（PKCE + DPoP，与 OpenCode 指纹一致）登录。本机部署自动回调，远程部署粘贴跳转后的 127.0.0.1 地址即可。'
+                      : isCustom
                       ? '自定义渠道使用 Base URL + API Key 添加账号；如需批量导入 URL----KEY 文本请使用「导入」按钮。'
                       : '用浏览器完成 WorkBuddy 登录后，账号会自动写进网关。国内版首次登录会顺带签到一次。'}
             </Typography.Paragraph>
@@ -226,6 +249,21 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                     <Typography.Text type="danger">{(addCustomAccount.error as Error).message}</Typography.Text>
                   )}
                 </Space>
+              </Space>
+            )}
+            {realm === 'mistral-vibe' && (
+              <Space wrap>
+                <Input.Password
+                  autoComplete="off"
+                  placeholder="Mistral Vibe key"
+                  value={mistralKey}
+                  onChange={(e) => setMistralKey(e.target.value)}
+                />
+                <Button disabled={!mistralKey.trim()} loading={importMistral.isPending} onClick={() => importMistral.mutate()}>
+                  导入密钥
+                </Button>
+                {importMistral.isError && <Typography.Text type="danger">{importMistral.error.message}</Typography.Text>}
+                {importMistral.isSuccess && <Typography.Text type="success">已添加</Typography.Text>}
               </Space>
             )}
             {realm === 'mistral' && (
@@ -318,7 +356,7 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                 </Space>
               </div>
             )}
-            {realm !== 'codearts' && realm !== 'raccoon' && realm !== 'mistral' && !isCustom && (
+            {realm !== 'codearts' && realm !== 'raccoon' && realm !== 'mistral' && realm !== 'mistral-vibe' && realm !== 'google-ai-plan' && !isCustom && (
               <div>
                 <Typography.Text type="secondary">登录身份</Typography.Text>
                 <Select
@@ -398,6 +436,39 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                         用这个地址完成登录
                       </Button>
                       {complete.data && <Typography.Text type="success">已登录：{complete.data.uid}</Typography.Text>}
+                      {complete.error && (
+                        <Typography.Text type="danger">{(complete.error as Error).message}</Typography.Text>
+                      )}
+                    </Space>
+                  </div>
+                )}
+                {realm === 'google-ai-plan' && (
+                  <div>
+                    {start.data?.notice && (
+                      <Alert type="info" showIcon message={start.data.notice} style={{ marginBottom: 8 }} />
+                    )}
+                    <Typography.Text type="secondary">
+                      部署在远程服务器时，浏览器完成 Google 授权后跳到 127.0.0.1 打不开属正常。把地址栏整条回调链接
+                      （<span className="mono">http://127.0.0.1:…/oauth2callback?state=…&amp;code=…</span>）粘到这里即可完成登录。
+                    </Typography.Text>
+                    <Input.TextArea
+                      className="mono"
+                      autoSize={{ minRows: 2, maxRows: 4 }}
+                      placeholder="http://127.0.0.1:52917/oauth2callback?state=…&code=…"
+                      value={callbackURL}
+                      onChange={(e) => setCallbackURL(e.target.value)}
+                    />
+                    <Space style={{ marginTop: 8 }}>
+                      <Button
+                        size="small"
+                        type="primary"
+                        disabled={!callbackURL.trim()}
+                        loading={complete.isPending}
+                        onClick={() => complete.mutate()}
+                      >
+                        用这个地址完成登录
+                      </Button>
+                      {complete.data && <Typography.Text type="success">已登录：{complete.data.nickname || complete.data.uid}</Typography.Text>}
                       {complete.error && (
                         <Typography.Text type="danger">{(complete.error as Error).message}</Typography.Text>
                       )}

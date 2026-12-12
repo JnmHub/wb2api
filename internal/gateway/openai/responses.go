@@ -23,6 +23,7 @@ import (
 	"wb2api/internal/realm"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/codearts"
+	"wb2api/internal/upstream/googleai"
 	"wb2api/internal/upstream/identity"
 	"wb2api/internal/webtools"
 )
@@ -307,6 +308,20 @@ type responseRound struct {
 	removedPromptTokens int
 }
 
+type multiCloser struct {
+	first  io.Closer
+	second io.Closer
+}
+
+func (c multiCloser) Close() error {
+	firstErr := c.first.Close()
+	secondErr := c.second.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	return secondErr
+}
+
 func (r *responseRound) close() {
 	r.once.Do(func() {
 		if closer, ok := r.Reader.(io.Closer); ok {
@@ -338,11 +353,20 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	if realm.IsMistral(acc.Realm) {
 		h.Up.SetStandardH2Shards(cfg.EffectiveMistralH2Shards())
 	}
-	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, upstream.Request{
-		Method: http.MethodPost, URL: h.chatURL(acc, product), Headers: hdrs, Body: out.body,
-		HeaderTimeout:   cfg.HeaderTimeout,
+	wire := h.Up.Wire(acc.UID, acc.Proxy())
+	if realm.IsGoogleAIPlan(acc.Realm) {
+		wire.SetStandardH2Shards(0)
+	}
+	headerTimeout := cfg.HeaderTimeout
+	if realm.IsGoogleAIPlan(acc.Realm) {
+		headerTimeout = googleai.StreamTimeout
+	}
+	target := h.chatURL(acc, product)
+	resp, err := dispatchChat(ctx, acc, &q2, wire, upstream.Request{
+		Method: http.MethodPost, URL: target, Headers: hdrs, Body: out.body,
+		HeaderTimeout:   headerTimeout,
 		FreshConnection: realm.IsCodeArts(acc.Realm) || realm.IsRaccoon(acc.Realm),
-		StandardHTTP:    realm.IsMistral(acc.Realm),
+		StandardHTTP:    realm.IsMistral(acc.Realm) || realm.IsGoogleAIPlan(acc.Realm),
 	})
 	if err != nil {
 		cancel()
@@ -352,6 +376,19 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	isCodeArts := realm.IsCodeArts(acc.Realm)
 	if isCodeArts {
 		body = codeArtsReplyBody(body, resp.Header.Get("Content-Encoding"))
+	} else if realm.IsGoogleAIPlan(acc.Realm) {
+		decoded, decodeErr := googleai.DecodeBody(resp.Body, resp.Header.Get("Content-Encoding"))
+		if decodeErr != nil {
+			resp.Body.Close()
+			cancel()
+			return nil, decodeErr
+		}
+		if resp.StatusCode == http.StatusOK {
+			body = continueGoogleAIStream(ctx, wire, target, hdrs, out.body, decoded)
+		} else {
+			defer decoded.Close()
+			body = decoded
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		b := readUpstreamErrorBody(body, cancel, 2*time.Second)
@@ -371,16 +408,22 @@ func (h *Handler) openFollowUp(q *request, acc *pool.Account, chat *jsonx.Obj) (
 	}
 	if isCodeArts {
 		body = codeArtsOutput(&q2, body)
+	} else if realm.IsGoogleAIPlan(acc.Realm) {
+		body = googleai.NewStreamAdapter(body, q2.viewModel())
 	} else {
 		body = deepSeekReasoningBody(&q2, customResponseBody(&q2, body))
 		// Same adapter the chat relay uses: typed content arrays and the "p"
 		// padding field would otherwise reach a strict client.
 		body = mistralStreamBody(&q2, body)
 	}
+	var streamCloser io.Closer = resp.Body
+	if closer, ok := body.(io.Closer); ok {
+		streamCloser = multiCloser{first: closer, second: resp.Body}
+	}
 	reader := &cancelOnCloseBody{ReadCloser: struct {
 		io.Reader
 		io.Closer
-	}{body, resp.Body}, cancel: cancel}
+	}{body, streamCloser}, cancel: cancel}
 	return &responseRound{Reader: reader, removedPromptTokens: out.removedPromptTokens}, nil
 }
 

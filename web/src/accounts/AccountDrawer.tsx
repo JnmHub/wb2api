@@ -88,6 +88,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
   const [savingKey, setSavingKey] = useState(false)
   const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; text: string } | null>(null)
   const isCustom = !!a && !isBuiltInRealm(a.realm)
+  const canEditProduct = a?.realm === 'intl' || a?.realm === 'cn'
 
   useEffect(() => {
     if (a && !dirty) {
@@ -115,7 +116,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
         note: form.note,
         disabled_models: form.models.split(/[,\s]+/).filter(Boolean),
         proxy_slot: form.proxySlot,
-        product: form.product,
+        ...(canEditProduct && form.product !== a?.product ? { product: form.product } : {}),
         ...(isCustom && form.baseUrl.trim() !== (a?.base_url ?? '') ? { base_url: form.baseUrl.trim() } : {}),
       }),
     onSuccess: (acc) => {
@@ -293,7 +294,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
               <Typography.Text type="secondary">代理槽</Typography.Text>
               <Input value={form.proxySlot} onChange={(e) => set('proxySlot', e.target.value)} />
             </div>
-            {a.realm !== 'codearts' && a.realm !== 'raccoon' && a.realm !== 'mistral' && !isCustom && (
+            {canEditProduct && (
               <div>
                 <Typography.Text type="secondary">出站身份</Typography.Text>
                 <Select style={{ width: '100%' }} value={form.product} onChange={(v) => set('product', v)} options={PRODUCTS} />
@@ -495,9 +496,11 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
 
             <Divider style={{ margin: '4px 0' }}>账号操作</Divider>
             <Space wrap size={[6, 6]}>
-              <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
-                {isCustom ? '刷新余额' : a.realm === 'mistral' ? '刷新额度' : '刷新积分'}
-              </Button>
+              {a.realm !== 'google-ai-plan' && (
+                <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
+                  {isCustom ? '刷新余额' : a.realm === 'mistral' || a.realm === 'mistral-vibe' ? '刷新额度' : '刷新积分'}
+                </Button>
+              )}
               {(a.realm === 'cn' || a.realm === 'codearts' || a.realm === 'raccoon') && (
                 <Button size="small" loading={busy === 'checkin'} disabled={!!busy} onClick={() => runAction('checkin')}>
                   签到
@@ -518,7 +521,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                   网页活跃
                 </Button>
               )}
-              {a.realm !== 'codearts' && a.realm !== 'mistral' && !isCustom && (
+              {a.realm !== 'codearts' && a.realm !== 'mistral' && a.realm !== 'mistral-vibe' && a.realm !== 'google-ai-plan' && !isCustom && (
                 <Button size="small" loading={busy === 'sync-profile'} disabled={!!busy} onClick={() => runAction('sync-profile')}>
                   同步昵称
                 </Button>
@@ -528,7 +531,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                   刷新模型目录
                 </Button>
               )}
-              {a.realm !== 'mistral' && !isCustom && (
+              {a.realm !== 'mistral' && a.realm !== 'mistral-vibe' && !isCustom && (
                 <Button size="small" disabled={!!busy} onClick={() => act('refresh_token')}>
                   刷新 Token
                 </Button>

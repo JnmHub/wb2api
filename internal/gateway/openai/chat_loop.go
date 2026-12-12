@@ -26,8 +26,10 @@ import (
 	"wb2api/internal/upstream/chathistory"
 	"wb2api/internal/upstream/codearts"
 	"wb2api/internal/upstream/custom"
+	"wb2api/internal/upstream/googleai"
 	"wb2api/internal/upstream/identity"
 	"wb2api/internal/upstream/mistral"
+	"wb2api/internal/upstream/mistralvibe"
 	"wb2api/internal/upstream/raccoon"
 )
 
@@ -162,9 +164,12 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		}
 	}
 	q.realm = h.targetRealm(r, key)
-	// Mistral and custom channels are plain OpenAI endpoints too: the WorkBuddy
-	// "background" hint and system-prompt shaping below must not touch them.
-	if !realm.IsRaccoon(q.realm) && !realm.IsMistral(q.realm) && !realm.IsCustom(q.realm) {
+	if q.realm == realm.MistralVibe && opts.anthropic {
+		q.vibeMessages = opts.rawBody
+	}
+	// Mistral, Google AI Ultra and custom channels are non-WorkBuddy endpoints:
+	// the WorkBuddy "background" hint and system-prompt shaping must not touch them.
+	if q.realm != realm.MistralVibe && !realm.IsRaccoon(q.realm) && !realm.IsMistral(q.realm) && !realm.IsGoogleAIPlan(q.realm) && !realm.IsCustom(q.realm) {
 		applyBackgroundAlias(payload, h.logger())
 	}
 	q.model, _ = payload.Get("model").(string)
@@ -269,6 +274,14 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			return
 		}
 	}
+	if realm.IsGoogleAIPlan(q.realm) {
+		if h.googleAIRejectsModel(q) {
+			q.httpErr(http.StatusBadRequest,
+				fmt.Sprintf("model %q is not available on the google-ai-plan route; GET /v1/models?realm=google-ai-plan lists the channel's models", q.viewModel()),
+				"invalid_request_error")
+			return
+		}
+	}
 	if h.UsageReady != nil {
 		if err := h.UsageReady(); err != nil {
 			h.logger().Error("durable usage admission unavailable", "err", err)
@@ -323,7 +336,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 		}
 	}
 	q.vscodeConv = identity.NewMessageID()
-	if realm.IsCodeArts(q.realm) || realm.IsRaccoon(q.realm) || realm.IsMistral(q.realm) || realm.IsCustom(q.realm) {
+	if q.realm == realm.MistralVibe || realm.IsCodeArts(q.realm) || realm.IsRaccoon(q.realm) || realm.IsMistral(q.realm) || realm.IsGoogleAIPlan(q.realm) || realm.IsCustom(q.realm) {
 		q.shaped = q.payload
 	} else {
 		h.reshape(q)
@@ -784,6 +797,9 @@ type result struct {
 }
 
 func (h *Handler) chatURL(acc *pool.Account, product string) string {
+	if acc.Realm == realm.MistralVibe {
+		return "vibe://local/v1/messages"
+	}
 	if h.UpstreamOverride != "" {
 		return strings.TrimRight(h.UpstreamOverride, "/") + chatPathFor(acc.Realm)
 	}
@@ -805,6 +821,9 @@ func egressKey(rawURL, proxy string) string {
 // try performs one upstream attempt with acc.
 func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 	rec := acc.Record()
+	if acc.Realm == realm.MistralVibe && len(q.vibeMessages) > 0 {
+		return h.vibeNative(q, acc)
+	}
 	if realm.IsRaccoon(rec.Realm) && !raccoon.AllowsModel(rec, q.model) {
 		// Discovery can change after selection. This attempt never reached the
 		// upstream, so continue with another compatible account.
@@ -908,11 +927,19 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 	if realm.IsMistral(rec.Realm) {
 		h.Up.SetStandardH2Shards(cfg.EffectiveMistralH2Shards())
 	}
+	wire := h.Up.Wire(acc.UID, acc.Proxy())
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		// OpenCode v2.5.1 runs Bun fetch, which defaults to HTTP/1.1.
+		wire.SetStandardH2Shards(0)
+	}
 	wireReq := upstream.Request{
 		Method: http.MethodPost, URL: target, Headers: hdrs,
 		Body: out.body, HeaderTimeout: cfg.HeaderTimeout,
 		FreshConnection: isCodeArts || realm.IsRaccoon(rec.Realm),
-		StandardHTTP:    realm.IsMistral(rec.Realm),
+		StandardHTTP:    realm.IsMistral(rec.Realm) || realm.IsGoogleAIPlan(rec.Realm),
+	}
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		wireReq.HeaderTimeout = googleai.StreamTimeout
 	}
 	if isCodeArts {
 		// The pre-output timer is the CodeArts header cap as well. Its longer
@@ -932,7 +959,7 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 			}
 		}()
 	}
-	resp, err := h.Up.Wire(acc.UID, acc.Proxy()).Do(ctx, wireReq)
+	resp, err := dispatchChat(ctx, acc, q, wire, wireReq)
 	if traceTimings {
 		h.logger().Info("trace", "pre_ms", tDo.Sub(q.start).Milliseconds(), "upstream_headers_ms", time.Since(tDo).Milliseconds())
 	}
@@ -954,12 +981,32 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 	body := io.Reader(resp.Body)
 	if isCodeArts {
 		body = codeArtsReplyBody(body, resp.Header.Get("Content-Encoding"))
+	} else if realm.IsGoogleAIPlan(rec.Realm) {
+		decoded, decodeErr := googleai.DecodeBody(resp.Body, resp.Header.Get("Content-Encoding"))
+		if decodeErr != nil {
+			return result{kind: stop, status: http.StatusBadGateway, body: publicRequestError(decodeErr.Error())}
+		}
+		if resp.StatusCode == http.StatusOK {
+			decoded = continueGoogleAIStream(ctx, wire, target, hdrs, out.body, decoded)
+		}
+		defer decoded.Close()
+		body = decoded
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		eb := readUpstreamErrorBody(body, cancel, 2*time.Second)
 		dbgAttempt.setErrorResponse(resp.StatusCode, resp.Header, eb)
+		q.lastRetryAfter = resp.Header.Get("Retry-After")
+		if acc.Realm == realm.MistralVibe && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity || resp.Header.Get("X-Should-Retry") == "false") {
+			for _, name := range []string{"X-Should-Retry", "Retry-After", "X-Magpie-Sign-In"} {
+				if v := resp.Header.Get(name); v != "" {
+					q.w.Header().Set(name, v)
+				}
+			}
+			return result{kind: stop, status: resp.StatusCode, body: eb, providerResponse: true}
+		}
 		res := h.classify(q, acc, resp.StatusCode, eb, egressKey(target, acc.Proxy()), rec)
+		q.lastRetryAfter = ""
 		if out.singleAttempt {
 			res = result{kind: stop, status: resp.StatusCode, body: eb}
 		}
@@ -972,6 +1019,9 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 		defer dbgTap.finish()
 	}
 	idle := cfg.IdleTimeout
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		idle = googleai.StreamTimeout
+	}
 	if isCodeArts {
 		staged, serr := h.stageCodeArtsOutput(q, body)
 		if serr != nil || !firstOutput.Stop() {
@@ -993,6 +1043,8 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 		}
 		body = staged
 		noteCodeArtsOutcome(q.r.Context(), "accepted")
+	} else if realm.IsGoogleAIPlan(rec.Realm) {
+		body = googleai.NewStreamAdapter(body, q.viewModel())
 	} else {
 		body = deepSeekReasoningBody(q, customResponseBody(q, body))
 		// Mistral's SSE carries typed content arrays and an undocumented "p"
@@ -1033,7 +1085,7 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 		q.codeArtsSessionID = sessionID
 		q.sink(q, acc, cancel, idle, body)
 	} else if q.stream {
-		if isCodeArts || q.openDesign {
+		if isCodeArts || q.openDesign || realm.IsGoogleAIPlan(rec.Realm) {
 			h.pipeStream(q.w, q.r, cancel, idle, body, acc, q.viewModel(), q.keyID, q.effort(h), q.start, q.maxTPS, q.toolNames, q.shape, codearts.IncludeUsage(q.payload))
 		} else {
 			h.pipeStream(q.w, q.r, cancel, idle, body, acc, q.viewModel(), q.keyID, q.effort(h), q.start, q.maxTPS, q.toolNames, q.shape)
@@ -1081,6 +1133,9 @@ func chatPathFor(r string) string {
 	if realm.IsMistral(r) || realm.IsCustom(r) {
 		return mistral.ChatPath
 	}
+	if realm.IsGoogleAIPlan(r) {
+		return googleai.InteractionsPath
+	}
 	return ChatPath
 }
 
@@ -1093,6 +1148,10 @@ func historyLimitBytes(mib float64) int {
 
 // buildOutbound renders the body of one attempt for the account's channel.
 func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string) outbound {
+	if rec.Realm == realm.MistralVibe {
+		body, err := vibeBody(q)
+		return outbound{body: body, err: err}
+	}
 	if q.historyChannel != rec.Realm && h.Settings != nil {
 		mib, tokens, enabled := h.Settings.HistoryLimits(rec.Realm)
 		q.historyChannel = rec.Realm
@@ -1104,6 +1163,16 @@ func (h *Handler) buildOutbound(q *request, rec *accounts.Record, product string
 		out.removedPromptTokens = 0
 	}
 	return out
+}
+
+func dispatchChat(ctx context.Context, acc *pool.Account, q *request, wire *upstream.Wire, req upstream.Request) (*http.Response, error) {
+	if acc.Realm != realm.MistralVibe {
+		return wire.Do(ctx, req)
+	}
+	if acc.Proxy() != "" {
+		return nil, fmt.Errorf("per-account proxy is not supported by the Mistral Vibe host")
+	}
+	return mistralvibe.Call(ctx, "chat", acc.Record().AccessToken, req.Body, q.r.Header)
 }
 
 func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product string, limits chathistory.Limits) outbound {
@@ -1136,6 +1205,14 @@ func (h *Handler) buildLimitedOutbound(q *request, rec *accounts.Record, product
 			return outbound{err: err}
 		}
 		return outbound{body: body, removedPromptTokens: removed}
+	}
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		payload := h.channelPayload(q, rec.Realm)
+		body, removedPromptTokens, err := googleai.PrepareBody(payload, q.model, limits)
+		if err != nil {
+			return outbound{err: err}
+		}
+		return outbound{body: body, removedPromptTokens: removedPromptTokens}
 	}
 	if realm.IsMistral(rec.Realm) {
 		// Mistral is a plain OpenAI endpoint: no WorkBuddy shaping, no gzip.
@@ -1252,6 +1329,9 @@ func (h *Handler) chatHeaders(q *request, rec *accounts.Record, product string, 
 			overrides = ch.Headers
 		}
 		return custom.ChatHeaders(custom.KeyOf(rec), requestID, overrides)
+	}
+	if realm.IsGoogleAIPlan(rec.Realm) {
+		return googleai.ChatHeaders(rec.AccessToken)
 	}
 	if realm.IsMistral(rec.Realm) {
 		// Prompt caching is per conversation: forwarding the affinity id keeps a
@@ -1388,6 +1468,11 @@ func (h *Handler) classify(q *request, acc *pool.Account, status int, body []byt
 	q.at.kind, q.at.lastStatus, q.at.lastBody, q.at.lastErr = failHTTP, status, body, nil
 	if realm.IsRaccoon(acc.Realm) {
 		if res, handled := h.classifyRaccoon(q, acc, status, body, observed, now); handled {
+			return res
+		}
+	}
+	if realm.IsGoogleAIPlan(acc.Realm) {
+		if res, handled := h.classifyGoogleAI(q, acc, status, q.lastRetryAfter, body, observed, now); handled {
 			return res
 		}
 	}

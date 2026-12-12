@@ -4,7 +4,7 @@
 
 // Realm names the upstream channel an account or API key belongs to: the five
 // built-in channels plus any user-defined custom channels.
-export type BuiltInRealm = 'intl' | 'cn' | 'codearts' | 'raccoon' | 'mistral'
+export type BuiltInRealm = 'intl' | 'cn' | 'codearts' | 'raccoon' | 'mistral' | 'google-ai-plan' | 'mistral-vibe'
 export type Realm = BuiltInRealm | (string & {})
 
 /** Which budget a Mistral key spends from: the $300 Vibe one or the $30 direct one. */
@@ -838,9 +838,10 @@ export interface LoginStart {
   platform: string
   /** Raccoon only: "web" (loopback callback) or "desktop" (custom scheme). */
   mode?: 'web' | 'desktop'
-  /** Raccoon only: the URL the browser will try to land on after sign-in. */
+  /** Raccoon / Google AI Ultra: the URL the browser will try to land on after sign-in. */
   callback?: string
   hint?: string
+  notice?: string
 }
 
 export interface LoginPoll {

@@ -89,14 +89,16 @@ type Wire struct {
 	// runtime without interrupting in-flight streams.
 	StandardH2Shards int
 
-	mu            sync.Mutex
-	idle          map[string][]*wireConn
-	leaseHTTPOnce sync.Once
-	leaseHTTP     *http.Client
-	stdMu         sync.Mutex
-	stdTarget     atomic.Int32 // <0 = use StandardH2Shards/env; >=0 = live override
-	stdPool       atomic.Pointer[stdPool]
-	stdRR         atomic.Uint64
+	mu             sync.Mutex
+	idle           map[string][]*wireConn
+	leaseHTTPOnce  sync.Once
+	leaseHTTP      *http.Client
+	leaseHTTP1Once sync.Once
+	leaseHTTP1     *http.Client
+	stdMu          sync.Mutex
+	stdTarget      atomic.Int32 // <0 = use StandardH2Shards/env; >=0 = live override
+	stdPool        atomic.Pointer[stdPool]
+	stdRR          atomic.Uint64
 }
 
 type wireConn struct {
@@ -520,6 +522,20 @@ func (w *Wire) leaseHTTPClient() *http.Client {
 		}}
 	})
 	return w.leaseHTTP
+}
+
+func (w *Wire) leaseHTTP1Client() *http.Client {
+	w.leaseHTTP1Once.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(w.Proxy)
+		transport.MaxIdleConnsPerHost = 4
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		w.leaseHTTP1 = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
+	})
+	return w.leaseHTTP1
 }
 
 func (w *Wire) dial(ctx context.Context, scheme, host, port string) (net.Conn, error) {

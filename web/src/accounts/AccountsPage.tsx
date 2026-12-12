@@ -198,9 +198,11 @@ export function AccountsPage() {
       render: (_: unknown, r: Account) =>
         r.realm === 'codearts' || r.realm === 'raccoon'
           ? '—'
-          : r.realm === 'mistral' || !isBuiltInRealm(r.realm)
-            ? 'API Key'
-            : r.product,
+          : r.realm === 'google-ai-plan'
+            ? 'OAuth'
+            : r.realm === 'mistral' || !isBuiltInRealm(r.realm)
+              ? 'API Key'
+              : r.realm === 'mistral-vibe' ? 'Vibe ACP' : r.product,
     },
     { title: '权重', dataIndex: 'weight', width: 70, align: 'right' },
     {

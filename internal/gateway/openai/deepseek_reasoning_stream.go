@@ -19,7 +19,7 @@ func deepSeekModel(model string) bool {
 // deepSeekReasoningBody adapts the shared Chat Completions stream without
 // imposing the CodeArts event, error or tool-name conventions on other realms.
 func deepSeekReasoningBody(q *request, body io.Reader) io.Reader {
-	if q == nil || realm.IsMistral(q.realm) || (!deepSeekModel(q.model) && !q.openDesign) {
+	if q == nil || realm.IsMistral(q.realm) || realm.IsGoogleAIPlan(q.realm) || (!deepSeekModel(q.model) && !q.openDesign) {
 		return body
 	}
 	return &deepSeekReasoningStream{

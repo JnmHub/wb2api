@@ -19,6 +19,7 @@ import (
 	"wb2api/internal/jsonx"
 	"wb2api/internal/pool"
 	"wb2api/internal/realm"
+	"wb2api/internal/upstream/mistralvibe"
 )
 
 func writeAnthropicError(w http.ResponseWriter, status int, msg string) {
@@ -99,7 +100,8 @@ func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// fail closed until the Anthropic-to-Chat bridge has verified prompt-cache
 	// parity: reject before forwarding or recording any paid usage
-	if !m.enabled() {
+	vibe := h.targetRealm(r, key) == realm.MistralVibe
+	if !vibe && !m.enabled() {
 		writeAnthropicError(w, http.StatusBadRequest, "Anthropic Messages is disabled by default: this gateway "+
 			"translates requests to Chat Completions and ignores cache_control. This can cause excessive credit "+
 			"consumption. Enable it in the Settings panel or set WB_ENABLE_ANTHROPIC_MESSAGES=1 to opt in at your own risk.")
@@ -119,6 +121,22 @@ func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	payload, err := jsonx.UnmarshalObj(body)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "request body must be a JSON object")
+		return
+	}
+	if vibe {
+		if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/count_tokens") {
+			resp, err := mistralvibe.Call(r.Context(), "count_tokens", "", body, nil)
+			if err != nil {
+				writeAnthropicError(w, 502, err.Error())
+				return
+			}
+			defer resp.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+			return
+		}
+		h.run(w, r, start, key, payload, runOpts{anthropic: true, rawBody: body, sessionKey: extractSessionKey(r, payload)})
 		return
 	}
 	if err := h.openDesignAttachments(r, key, payload, "messages"); err != nil {

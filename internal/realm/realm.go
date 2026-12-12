@@ -28,7 +28,23 @@ const (
 	// the pool keeps them in one realm and the key's scope decides which budget
 	// a request may spend (see internal/upstream/mistral).
 	Mistral = "mistral"
+	// GoogleAIPlan is the Google AI Ultra plan OAuth channel (per-user quota
+	// Interactions API with PKCE + DPoP, mirroring anomalyco/opencode).
+	GoogleAIPlan = "google-ai-plan"
+	MistralVibe  = "mistral-vibe"
 )
+
+// GoogleAIPlanDefaultBase is Google's Interactions API root for per-user quota.
+const GoogleAIPlanDefaultBase = "https://generativelanguage.googleapis.com/v1beta"
+
+// GoogleAIPlanBase resolves the Google AI Ultra plan endpoint base, honoring
+// WB_GOOGLE_AI_PLAN_BASE when set.
+func GoogleAIPlanBase() string {
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GOOGLE_AI_PLAN_BASE")), "/"); base != "" {
+		return base
+	}
+	return GoogleAIPlanDefaultBase
+}
 
 // CodeArtsChatBase is the snap-access endpoint of the CodeArts Agent channel.
 // It lives here (not in the client package) so identity.Endpoint can resolve a
@@ -68,6 +84,9 @@ const RaccoonOrigin = "https://xiaohuanxiong.com"
 // on Family instead of a realm string comparison, so a new channel never
 // silently inherits WorkBuddy behaviour.
 func Family(r string) string {
+	if r == MistralVibe {
+		return MistralVibe
+	}
 	if r == CodeArts {
 		return "codearts"
 	}
@@ -76,6 +95,9 @@ func Family(r string) string {
 	}
 	if r == Mistral {
 		return "mistral"
+	}
+	if r == GoogleAIPlan {
+		return "google-ai-plan"
 	}
 	if IsCustom(r) {
 		return "custom"
@@ -87,10 +109,10 @@ func Family(r string) string {
 // model-exclusivity verdict only applies inside one family.
 func SameFamily(a, b string) bool { return Family(a) == Family(b) }
 
-// IsBuiltIn reports whether r is one of the five built-in channels.
+// IsBuiltIn reports whether r is one of the built-in channels.
 func IsBuiltIn(r string) bool {
 	switch strings.ToLower(strings.TrimSpace(r)) {
-	case Intl, CN, CodeArts, Raccoon, Mistral:
+	case Intl, CN, CodeArts, Raccoon, Mistral, GoogleAIPlan, MistralVibe:
 		return true
 	}
 	return false
@@ -105,11 +127,14 @@ func IsRaccoon(r string) bool { return r == Raccoon }
 // IsMistral reports whether r is the mistral.ai channel.
 func IsMistral(r string) bool { return r == Mistral }
 
+// IsGoogleAIPlan reports whether r is the Google AI Ultra plan OAuth channel.
+func IsGoogleAIPlan(r string) bool { return r == GoogleAIPlan }
+
 // NeedsTokenRefresh reports whether a channel's credential has an expiry a
 // background refresher may renew. Opaque API keys (mistral, custom) and IAM
 // tokens (raccoon) do not: the pool must not park them on "token expires soon".
 func NeedsTokenRefresh(r string) bool {
-	return !IsRaccoon(r) && !IsMistral(r) && !IsCustom(r)
+	return r != MistralVibe && !IsRaccoon(r) && !IsMistral(r) && !IsCustom(r)
 }
 
 // CustomInfo is the minimal metadata the realm package needs for a registered
@@ -193,11 +218,20 @@ func IsCustom(r string) bool {
 
 // AllRealms returns the built-in channels followed by registered custom ones.
 func AllRealms() []string {
-	out := []string{Intl, CN, CodeArts, Raccoon, Mistral}
+	out := []string{Intl, CN, CodeArts, Raccoon, Mistral, GoogleAIPlan, MistralVibe}
 	for _, c := range CustomChannels() {
 		out = append(out, c.ID)
 	}
 	return out
+}
+
+// DefaultGoogleAIPlanInflight is the default per-account concurrency cap for
+// Google AI Ultra plan OAuth accounts. WB_GOOGLE_AI_PLAN_INFLIGHT overrides it.
+const DefaultGoogleAIPlanInflight = 4
+
+// GoogleAIPlanInflight resolves the channel's per-account ceiling.
+func GoogleAIPlanInflight() int {
+	return intFromEnv("WB_GOOGLE_AI_PLAN_INFLIGHT", DefaultGoogleAIPlanInflight)
 }
 
 // DefaultRaccoonInflight is how many turns one raccoon account may run at
@@ -277,6 +311,17 @@ func InflightFor(r string, global int) int {
 			return ch
 		}
 		return global
+	case r == MistralVibe:
+		return 8
+	case IsGoogleAIPlan(r):
+		ch := GoogleAIPlanInflight()
+		if ch <= 0 {
+			return global
+		}
+		if global <= 0 || ch < global {
+			return ch
+		}
+		return global
 	case IsCustom(r):
 		if c, ok := CustomChannel(r); ok && c.DefaultInflight > 0 {
 			return c.DefaultInflight
@@ -349,6 +394,9 @@ func CNChatBase() (base string, ignored string) {
 const MistralChatBase = "https://api.mistral.ai"
 
 func Get(r string) Config {
+	if r == MistralVibe {
+		return Config{Name: "Mistral Vibe", ChatUpstream: "vibe://local", InfoFilename: "mistral-vibe-auth.json", CacheDirName: ".mistral-vibe"}
+	}
 	if c, ok := CustomChannel(r); ok {
 		return Config{
 			Name:            c.Name,
@@ -358,6 +406,18 @@ func Get(r string) Config {
 			Domain:          "",
 			InfoFilename:    c.ID + "-pool.json",
 			CacheDirName:    "." + c.ID,
+			HasCheckin:      false,
+		}
+	}
+	if r == GoogleAIPlan {
+		return Config{
+			Name:            "Google AI Ultra",
+			ChatUpstream:    GoogleAIPlanBase(),
+			BillingUpstream: GoogleAIPlanBase(),
+			Origin:          "https://generativelanguage.googleapis.com",
+			Domain:          "",
+			InfoFilename:    "google-ai-plan-auth.json",
+			CacheDirName:    ".google-ai-plan",
 			HasCheckin:      false,
 		}
 	}

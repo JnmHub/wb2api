@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wb2api/internal/realm"
+	"wb2api/internal/upstream/googleai"
 )
 
 var (
@@ -30,6 +31,9 @@ const maxFirstOutputPrelude = 8 << 20
 // A zero timeout keeps the old behavior and does not read ahead.
 func (h *Handler) stageFirstOutput(q *request, body io.Reader, cancel context.CancelFunc) (io.Reader, error) {
 	timeout := h.firstOutputTimeout()
+	if q != nil && realm.IsGoogleAIPlan(q.realm) {
+		timeout = googleai.StreamTimeout
+	}
 	if timeout <= 0 {
 		return body, nil
 	}

@@ -1061,6 +1061,8 @@ export function DebugLogsPage() {
               { value: 'codearts', label: '华为 CodeArts' },
               { value: 'raccoon', label: '小浣熊' },
               { value: 'mistral', label: 'Mistral' },
+              { value: 'google-ai-plan', label: 'Google AI Ultra' },
+              { value: 'mistral-vibe', label: 'Mistral Vibe (ACP)' },
             ]}
           />
           <Input.Search

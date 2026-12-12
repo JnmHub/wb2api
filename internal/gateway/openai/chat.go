@@ -364,16 +364,17 @@ func extractSessionKey(r *http.Request, payload *jsonx.Obj) string {
 
 // request is the state of one client request across failover attempts.
 type request struct {
-	r           *http.Request
-	w           http.ResponseWriter
-	start       time.Time
-	payload     *jsonx.Obj
-	model       string
-	clientModel string // the name the client asked for, when it is an alias or a chain head
-	chain       []string
-	chainPos    int
-	keyAccounts []string
-	keyDenied   map[string]struct{}
+	vibeMessages []byte
+	r            *http.Request
+	w            http.ResponseWriter
+	start        time.Time
+	payload      *jsonx.Obj
+	model        string
+	clientModel  string // the name the client asked for, when it is an alias or a chain head
+	chain        []string
+	chainPos     int
+	keyAccounts  []string
+	keyDenied    map[string]struct{}
 	// keyMistralScope / mistralScope are the mistral budget a request may draw
 	// from: the first is the API key's binding, the second the request's own
 	// header (X-Mistral-Scope or ?scope=). Empty means "let the pool decide".
@@ -395,6 +396,7 @@ type request struct {
 	historyLimits  chathistory.Limits
 	openDesign     bool            // current attempt uses the OpenDesign wire format
 	arrayTools     map[string]bool // Eco tools whose array parameters were wrapped for this attempt
+	lastRetryAfter string          // upstream Retry-After header from the latest HTTP error
 	historyReport  bool
 	stream         bool
 	keyID          string
