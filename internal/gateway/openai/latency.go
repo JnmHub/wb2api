@@ -254,6 +254,9 @@ func (h *Handler) emitWithLatency(ctx context.Context, ev UsageEvent) {
 		l.mu.Unlock()
 	}
 	applyLatency(ctx, &ev)
+	if meta := metaFrom(ctx); meta != nil && ev.Account != "" {
+		ev.Mistral = meta.mistral
+	}
 	// One place fills the id for every path: successful, failed and aborted
 	// records all have to be findable by the id the client was given.
 	if ev.RequestID == "" {

@@ -44,6 +44,10 @@ func EventFromGateway(ev openai.UsageEvent, realmOf func(uid string) string) usa
 	// Additive latency telemetry stays in Extra: legacy TTFT/Gen columns and
 	// aggregates retain their historical meaning, with no schema migration.
 	var latency gatewayLatencyExtra
+	if ev.Mistral != nil {
+		e.Realm = ev.Mistral.Realm
+		latency.Mistral = ev.Mistral
+	}
 	latency.UpstreamTTFTMs = durationMillis(ev.UpstreamTTFT)
 	latency.ClientTTFTMs = durationMillis(ev.ClientTTFT)
 	latency.QueueWaitMs = durationMillis(ev.QueueWait)
@@ -77,6 +81,7 @@ func EventFromGateway(ev openai.UsageEvent, realmOf func(uid string) string) usa
 // gatewayLatencyExtra is an explicit allowlist, never arbitrary upstream or
 // imported Extra metadata. ClientTTFT means downstream Flush, not browser arrival.
 type gatewayLatencyExtra struct {
+	Mistral *openai.MistralRoute `json:"mistral_route,omitempty"`
 	*debuglog.FailureTrace
 	UpstreamTTFTMs  float64 `json:"upstream_ttft_ms,omitempty"`
 	ClientTTFTMs    float64 `json:"client_ttft_ms,omitempty"`
@@ -108,6 +113,9 @@ func addLatencyExtra(dst map[string]any, extra json.RawMessage) {
 	}
 	if latency.RequestID != "" {
 		dst["request_id"] = latency.RequestID
+	}
+	if latency.Mistral != nil {
+		dst["mistral_route"] = latency.Mistral
 	}
 	if f := latency.FailureTrace; f != nil {
 		dst["error_origin"] = f.ErrorOrigin

@@ -75,12 +75,11 @@ export async function readUsage(key, { env = process.env, signal } = {}) {
     } catch (error) {
       if (error instanceof Refused) throw error
     }
-    const payg = kind === "api" ? sub?.payg_enabled : sub?.vibe_payg_enabled
-    const w = kind === "api"
-      ? budgetWindow(budget?.api_budget, "API · Month", payg)
-      : budgetWindow(budget?.vibe_budget, "Month", payg)
+    const api = budgetWindow(budget?.api_budget, "API · Month", sub?.payg_enabled)
+    const vibe = budgetWindow(budget?.vibe_budget, "Month", sub?.vibe_payg_enabled)
+    const w = kind === "api" ? api : vibe
     const name = String(sub?.plan_name || "").trim()
-    return { plan: PLAN_TITLES[name.toUpperCase()] || name, windows: w ? [w] : [] }
+    return { plan: PLAN_TITLES[name.toUpperCase()] || name, windows: w ? [w] : [], api, vibe }
   } catch (error) {
     if (error instanceof Refused) return { windows: [], error: error.message, signIn: "expired" }
     throw error

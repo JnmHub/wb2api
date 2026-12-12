@@ -83,7 +83,11 @@ func (a *Account) CreditRemain() (float64, bool) {
 // A Vibe key with overage billing can keep serving after its included month.
 func creditExhausted(rec *accounts.Record) bool {
 	remain, known := toNumber(rec.Credits["remain"])
-	return known && remain <= 0 && !(rec.Realm == realm.MistralVibe && rec.Credits["payg"] == true)
+	return known && remain <= 0 && !(rec.Realm == realm.MistralVibe && rec.Credits["payg"] == true && rec.Credits["usage_limit"] != true)
+}
+
+func (a *Account) VibeExhausted() bool {
+	return a.Realm == realm.MistralVibe && creditExhausted(a.Record())
 }
 
 // SaveVibeCredits merges a billing response with edits made during the request.
@@ -94,6 +98,11 @@ func (p *Pool) SaveVibeCredits(a *Account, observed *accounts.Record, credits ma
 	}
 	cur := a.Record()
 	if cur.Realm != realm.MistralVibe || cur.AccessToken != observed.AccessToken {
+		return accounts.ErrConflict
+	}
+	// An ACP refusal received during the billing read (or the initial Studio
+	// probe) is newer than the response. Wait for the next fresh snapshot.
+	if cur != observed && cur.Credits["usage_limit"] == true && observed.Credits["usage_limit"] != true {
 		return accounts.ErrConflict
 	}
 	next := *cur
@@ -166,7 +175,7 @@ func (a *Account) MarkCreditsExhausted(now time.Time) *accounts.Record {
 	a.updMu.Lock()
 	defer a.updMu.Unlock()
 	cur := a.Record()
-	if remain, ok := toNumber(cur.Credits["remain"]); ok && remain <= 0 {
+	if creditExhausted(cur) {
 		return nil
 	}
 	next := *cur
@@ -175,6 +184,9 @@ func (a *Account) MarkCreditsExhausted(now time.Time) *accounts.Record {
 		cr[k] = v
 	}
 	cr["remain"] = 0.0
+	if cur.Realm == realm.MistralVibe {
+		cr["usage_limit"] = true
+	}
 	if total, ok := toNumber(cr["total"]); ok && total > 0 {
 		cr["used"] = round2(total)
 	} else if size, ok := toNumber(cr["size"]); ok && size > 0 {

@@ -42,7 +42,8 @@ describe('AccountDrawer', () => {
         uid: 'vibe-test', nickname: 'ACP', realm: 'mistral-vibe', enabled: true, tasks_enabled: true,
         status: 'ready', weight: 1, proxy_slot: '', note: '', disabled_models: [], inflight: 0,
         today: { requests: 0, tokens: 0 }, effective_max_inflight: 3,
-        credits: refreshed ? { remain: 225, total: 300, unit: 'USD', platform: 'Vibe', plan: 'Pro' } : undefined,
+        credits: refreshed ? { remain: 225, total: 300, unit: 'USD', platform: 'Vibe', plan: 'Pro', studio_uid: 'ms-test', studio_status: '已关联',
+          other_budget: { platform: 'Studio API', remain: 12, total: 30, unit: 'EUR' } } : undefined,
       }),
     })
     renderPage(<AccountDrawer uid="vibe-test" onClose={() => {}} />)
@@ -51,6 +52,8 @@ describe('AccountDrawer', () => {
     expect(await screen.findByText('ACP 空会话已就绪 · 124 ms')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '刷新额度' }))
     expect(await screen.findByText('剩余 225.00 / 300.00 USD')).toBeInTheDocument()
+    expect(screen.getByText('剩余 12.00 / 30.00 EUR')).toBeInTheDocument()
+    expect(screen.getByText('Studio 直连：已关联 · ms-test')).toBeInTheDocument()
     expect(screen.queryByText('刷新积分')).not.toBeInTheDocument()
   })
 

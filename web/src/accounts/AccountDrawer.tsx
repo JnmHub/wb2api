@@ -422,6 +422,13 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                       <span className="mono">剩余 {a.credits.remain.toFixed(2)} / {a.credits.total.toFixed(2)} {a.credits.unit}</span>
                       <Progress size="small" showInfo={false} percent={Math.min(100, 100 * a.credits.remain / a.credits.total)} />
                       {a.credits.reset && <span>{new Date(a.credits.reset).toLocaleString()} 重置</span>}
+                      {a.credits.other_budget && <>
+                        <span>{a.credits.other_budget.platform}{a.credits.other_budget.payg && ' · 已开通按量付费'}</span>
+                        <span className="mono">剩余 {a.credits.other_budget.remain.toFixed(2)} / {a.credits.other_budget.total.toFixed(2)} {a.credits.other_budget.unit}</span>
+                        <Progress size="small" showInfo={false} percent={Math.min(100, 100 * a.credits.other_budget.remain / a.credits.other_budget.total)} />
+                        {a.credits.other_budget.reset && <span>{new Date(a.credits.other_budget.reset).toLocaleString()} 重置</span>}
+                      </>}
+                      {a.credits.studio_status && <span>Studio 直连：{a.credits.studio_status}{a.credits.studio_uid && ` · ${a.credits.studio_uid}`}</span>}
                       {a.credits.updated_at && <Typography.Text type="secondary">更新于 {new Date(a.credits.updated_at * 1000).toLocaleString()}</Typography.Text>}
                     </Space>
                   ) : '尚未获取',

@@ -119,6 +119,9 @@ export interface Account {
     reset?: string
     payg?: boolean
     updated_at?: number
+    other_budget?: { platform: string; unit: string; total: number; remain: number; reset?: string; payg?: boolean }
+    studio_uid?: string
+    studio_status?: string
     source?: string
     /** Raccoon: the unit label ("积分") or custom channel ("USD"). */
     unit?: string
@@ -376,6 +379,7 @@ export interface SeriesPoint extends UsageAgg {
 }
 
 export interface UsageRequest {
+  mistral_route?: { realm: string; scope: 'vibe' | 'studio'; fallback?: boolean }
   id: number
   at: number
   model: string

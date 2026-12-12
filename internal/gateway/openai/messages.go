@@ -159,15 +159,18 @@ func (m *Messages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wantStream := jsonx.Truthy(chat.Get("stream"))
-	sink := func(q *request, acc *pool.Account, cancel context.CancelFunc, idle time.Duration, body io.Reader) {
+	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream, anthropic: true,
+		sessionKey: extractSessionKey(r, chat), sink: h.messagesSink(wantStream), rawBody: body})
+}
+
+func (h *Handler) messagesSink(wantStream bool) sinkFunc {
+	return func(q *request, acc *pool.Account, cancel context.CancelFunc, idle time.Duration, body io.Reader) {
 		if wantStream {
 			h.messagesStream(q, acc, cancel, idle, body, q.viewModel())
 		} else {
 			h.messagesWhole(q, acc, cancel, idle, body, q.viewModel())
 		}
 	}
-	h.run(w, r, start, key, chat, runOpts{forceStream: true, stream: wantStream, anthropic: true,
-		sessionKey: extractSessionKey(r, chat), sink: sink, rawBody: body})
 }
 
 func jsonObj(k string, n int) *jsonx.Obj {

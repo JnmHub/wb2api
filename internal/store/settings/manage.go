@@ -581,6 +581,12 @@ var switchKeys = map[string]bool{
 	// budget) is spent, keep serving from the other (the $30 direct budget)
 	// before the channel is cooled. Default ON -- see pool.MistralAutoSwitch.
 	"mistral_auto_switch_channel": true,
+	"vibe_studio_fallback":        true,
+}
+
+func (s *Store) VibeStudioFallback() bool {
+	on, set := s.View()["vibe_studio_fallback"].(bool)
+	return !set || on
 }
 
 // MistralAutoSwitch reports whether a spent Mistral budget falls through to the

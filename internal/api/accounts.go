@@ -224,7 +224,7 @@ func summarizeCredits(c map[string]any) map[string]any {
 	// unit/at carry the raccoon credit buckets through to the drawer unchanged.
 	for _, k := range []string{"remain", "total", "used", "updatedAt", "updated_at",
 		"plan", "reset", "source", "available", "unit", "wallets", "subscription", "at",
-		"unlimited", "platform", "endpoint", "payg"} {
+		"unlimited", "platform", "endpoint", "payg", "other_budget", "studio_uid", "studio_status"} {
 		if v, ok := c[k]; ok {
 			out[k] = v
 		}
@@ -698,6 +698,10 @@ func (a *Accounts) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.MistralKey != nil {
 			key := mistral.StripBearer(*p.MistralKey)
+			if r.Source == mistral.VibeLinkSource && key != r.AccessToken {
+				r.Source = "mistral-import"
+				*r = *mistral.WithMistralFields(r, func(fields map[string]any) { delete(fields, "vibeUID") })
+			}
 			scope := mistral.ScopeOfRecord(r)
 			if p.MistralScope != nil {
 				scope = mistral.ScopeName(*p.MistralScope)

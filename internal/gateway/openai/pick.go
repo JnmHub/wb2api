@@ -55,7 +55,7 @@ func (h *Handler) pickAccount(q *request) *pool.Account {
 			base[uid] = struct{}{}
 		}
 		for _, a := range candidates {
-			if !accountAllowed(q.keyAccounts, a.UID) || !accountAllowsModel(a.Record(), q.model) {
+			if !h.routeAllows(q, a) || !accountAllowsModel(a.Record(), q.model) {
 				base[a.UID] = struct{}{}
 				delete(q.at.full, a.UID)
 				continue

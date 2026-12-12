@@ -28,7 +28,7 @@ func (h *Handler) waitForFullAccount(q *request) (*pool.Account, func(), bool) {
 	}
 	candidates := make([]candidate, 0, len(q.at.full))
 	for _, a := range q.at.full {
-		if a == nil || (pinned != nil && a.UID != pinned.UID) || !accountAllowed(q.keyAccounts, a.UID) {
+		if a == nil || (pinned != nil && a.UID != pinned.UID) || !h.routeAllows(q, a) {
 			continue
 		}
 		candidates = append(candidates, candidate{a, h.AccountScore(a, "")})

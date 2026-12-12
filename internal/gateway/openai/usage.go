@@ -9,6 +9,7 @@ import (
 
 // UsageEvent describes one finished request (success or failure).
 type UsageEvent struct {
+	Mistral       *MistralRoute
 	At            time.Time
 	Model         string
 	Account       string
@@ -45,6 +46,13 @@ type UsageEvent struct {
 	// request can be rebuilt without the original text.
 	Shape            *RequestShape
 	CodeArtsAttempts []CodeArtsAttempt
+}
+
+// MistralRoute captures the dispatch decision, not a later account snapshot.
+type MistralRoute struct {
+	Realm    string `json:"realm"`
+	Scope    string `json:"scope"`
+	Fallback bool   `json:"fallback,omitempty"`
 }
 
 // CodeArtsAttempt records the actual account and outbound phases without

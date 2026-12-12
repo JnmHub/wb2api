@@ -151,7 +151,9 @@ func (s *Service) Balance(ctx context.Context, acc *pool.Account) (*mistral.Plan
 				vibe, api := mistral.DualWalletState(r)
 				vibeOK := vibe.Payg || vibe.LeftUSD > 0
 				apiOK := api.Payg || api.LeftUSD > 0
-				if curScope == mistral.ScopeStudio && vibeOK {
+				// ACP is the Vibe side of a managed pair. Its direct companion
+				// must stay on Studio across refreshes and monthly resets.
+				if curScope == mistral.ScopeStudio && vibeOK && r.Source != mistral.VibeLinkSource {
 					*r = *mistral.SwitchScope(r, mistral.ScopeVibe)
 				} else if curScope == mistral.ScopeVibe && !vibeOK && apiOK {
 					*r = *mistral.SwitchScope(r, mistral.ScopeStudio)

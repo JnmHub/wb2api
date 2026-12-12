@@ -365,6 +365,7 @@ func extractSessionKey(r *http.Request, payload *jsonx.Obj) string {
 // request is the state of one client request across failover attempts.
 type request struct {
 	vibeMessages []byte
+	vibeFallback bool
 	r            *http.Request
 	w            http.ResponseWriter
 	start        time.Time

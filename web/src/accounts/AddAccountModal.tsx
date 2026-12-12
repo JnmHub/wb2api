@@ -167,7 +167,7 @@ export function AddAccountModal({ onClose }: { onClose: () => void }) {
                   : realm === 'mistral'
                     ? 'Mistral 没有登录流程：直接粘贴 API Key，并选择这把 Key 花哪一份月度额度。'
                     : realm === 'mistral-vibe'
-                      ? '在 Mistral 登录页面选择工作区，或粘贴已有的 Vibe 密钥。'
+                      ? '登录并选择工作区，或粘贴 Vibe 密钥。开启自动降级时，后台会验证 Studio 直连权限（最多生成 1 个 token），通过后自动关联账号。'
                     : realm === 'google-ai-plan'
                       ? '使用 Google AI Ultra 订阅的 OAuth（PKCE + DPoP，与 OpenCode 指纹一致）登录。本机部署自动回调，远程部署粘贴跳转后的 127.0.0.1 地址即可。'
                       : isCustom

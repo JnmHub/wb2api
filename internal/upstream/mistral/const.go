@@ -47,7 +47,8 @@ const (
 	BalancePath = "/v1/billing/balance"
 
 	// ExtraKey is the accounts.Record.Extra key holding the mistral metadata.
-	ExtraKey = "mistral"
+	ExtraKey       = "mistral"
+	VibeLinkSource = "mistral-vibe-link"
 
 	// KeyVibe / KeyStudio are the scope names the panel and the store use.
 	KeyVibe   = "vibe"

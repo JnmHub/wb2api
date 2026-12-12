@@ -47,13 +47,14 @@ const (
 // attemptState is the failure bookkeeping of one client request across its
 // failover attempts.
 type attemptState struct {
-	tried     map[string]struct{}
-	avoid     map[string]struct{}
-	charged   map[string]bool // an account is charged at most once per request
-	transient int
-	timeouts  int
-	netHits   int
-	skipped   int
+	vibeLimits int
+	tried      map[string]struct{}
+	avoid      map[string]struct{}
+	charged    map[string]bool // an account is charged at most once per request
+	transient  int
+	timeouts   int
+	netHits    int
+	skipped    int
 
 	kind       failKind
 	lastStatus int
@@ -435,7 +436,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			slotHeld := false
 			release := func() {}
 			if acc == nil {
-				if len(q.at.tried) >= max {
+				if len(q.at.tried) >= max+q.at.vibeLimits {
 					break
 				}
 				if pinned != nil {
@@ -470,7 +471,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 							if _, tried := q.at.tried[full.UID]; tried {
 								continue
 							}
-							if !accountAllowed(q.keyAccounts, full.UID) || !accountAllowsModel(full.Record(), q.model) {
+							if !h.routeAllows(q, full) || !accountAllowsModel(full.Record(), q.model) {
 								continue
 							}
 							if q.at.full == nil {
@@ -588,7 +589,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 				release()
 				return
 			}
-			if !accountAllowed(q.keyAccounts, acc.UID) || !acc.HealthReady(q.model, time.Now()) || !accountAllowsModel(acc.Record(), q.model) {
+			if !h.routeAllows(q, acc) || !acc.HealthReady(q.model, time.Now()) || !accountAllowsModel(acc.Record(), q.model) {
 				// A guard/cooldown may change while shared admission is in I/O.
 				// Never dispatch on the stale selection; neither slot may leak.
 				localRelease()
@@ -601,6 +602,13 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 			release()
 			h.publishModelWindows(acc, q.model, res.kind == done)
 			switch res.kind {
+			case vibeLimit:
+				// Explicit quota refusals did not run the turn. Allow a fresh
+				// attempt for each exhausted account, even at maxAttempts=1.
+				if pinned == nil && q.at.vibeLimits < h.Pool.Len() {
+					q.at.vibeLimits++
+					attempt--
+				}
 			case done:
 				return
 			case retrySame:
@@ -620,9 +628,18 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, start time.Time, k
 				break
 			}
 		}
+		if !aborted && pinned == nil && q.realm == realm.MistralVibe && q.at.kind == failNone && h.allVibeSpent(q) {
+			if h.useStudio(q, key) {
+				forced = nil
+				continue
+			}
+			q.at.last429, q.at.last429Detail = true, "Vibe allowance exhausted; no eligible Studio fallback"
+			h.fail(q)
+			return
+		}
 		// This model is used up on every account that could serve it: try the
 		// next model of the configured chain before giving up.
-		if !aborted && h.advanceModelChain(q) {
+		if !aborted && !q.vibeFallback && h.advanceModelChain(q) {
 			forced = nil
 			continue
 		}
@@ -786,6 +803,7 @@ const (
 	stop                            // hand this upstream error to the client, no more attempts
 	abort                           // give up and report from the recorded failure state
 	prepareFailed                   // locally rejected before upstream dispatch
+	vibeLimit                       // ACP refused before starting this turn
 )
 
 type result struct {
@@ -821,6 +839,9 @@ func egressKey(rawURL, proxy string) string {
 // try performs one upstream attempt with acc.
 func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 	rec := acc.Record()
+	if meta := metaFrom(q.r.Context()); meta != nil {
+		meta.mistral = mistralRoute(q, rec)
+	}
 	if acc.Realm == realm.MistralVibe && len(q.vibeMessages) > 0 {
 		return h.vibeNative(q, acc)
 	}
@@ -997,6 +1018,9 @@ func (h *Handler) try(q *request, acc *pool.Account) (res result) {
 		eb := readUpstreamErrorBody(body, cancel, 2*time.Second)
 		dbgAttempt.setErrorResponse(resp.StatusCode, resp.Header, eb)
 		q.lastRetryAfter = resp.Header.Get("Retry-After")
+		if h.vibeRefused(q, acc, resp) {
+			return result{kind: vibeLimit}
+		}
 		if acc.Realm == realm.MistralVibe && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity || resp.Header.Get("X-Should-Retry") == "false") {
 			for _, name := range []string{"X-Should-Retry", "Retry-After", "X-Magpie-Sign-In"} {
 				if v := resp.Header.Get(name); v != "" {
@@ -1838,7 +1862,7 @@ func (h *Handler) fail(q *request) {
 			Outcome: "failed", Status: status, Elapsed: time.Since(q.start),
 			UpstreamCode: q.upstreamCode, RequestID: q.requestID, Shape: q.shape})
 	}
-	if a.lastUID != "" || a.kind != failNone {
+	if a.lastUID != "" || a.kind != failNone || a.last429 {
 		switch {
 		case a.kind == failTLS:
 			emit(http.StatusBadGateway, a.lastUID)
@@ -1851,7 +1875,13 @@ func (h *Handler) fail(q *request) {
 			return
 		case a.last429:
 			emit(http.StatusTooManyRequests, a.lastUID)
-			q.rateErr(h.retryAfter(q.realm, q.model), "", publicUpstreamDetail(http.StatusTooManyRequests, []byte(a.last429Detail)))
+			wait := h.retryAfter(q.realm, q.model)
+			if q.realm == realm.MistralVibe {
+				if n, err := strconv.Atoi(q.lastRetryAfter); err == nil && n > 0 {
+					wait = n
+				}
+			}
+			q.rateErr(wait, "", publicUpstreamDetail(http.StatusTooManyRequests, []byte(a.last429Detail)))
 			return
 		case a.last403Detail != "":
 			emit(http.StatusForbidden, a.lastUID)

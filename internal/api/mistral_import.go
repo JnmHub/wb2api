@@ -14,10 +14,11 @@ import (
 	"wb2api/internal/upstream/mistral"
 )
 
-// The mistral channel is one API key per account: there is no OAuth, no device
-// grant and no identity upstream, so "add account" is a paste-a-key form. The
-// endpoint below is the only way the panel creates one, and it is deliberately
-// the same shape as the raccoon paste flow (POST /api/v2/<channel>/accounts/import).
+// A manual import and a verified ACP link must share one direct account.
+func mistralUID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return "ms-" + hex.EncodeToString(sum[:8])
+}
 
 // mistralImportInput is the JSON body of POST /api/v2/mistral/accounts/import.
 //
@@ -60,8 +61,7 @@ func (o *Operations) mistralImportAccount(w http.ResponseWriter, r *http.Request
 	// one place.
 	face := in.FaceUSD
 
-	sum := sha256.Sum256([]byte(key))
-	uid := "ms-" + hex.EncodeToString(sum[:8])
+	uid := mistralUID(key)
 	rec := &accounts.Record{
 		UID:          uid,
 		Realm:        realm.Mistral,

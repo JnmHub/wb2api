@@ -49,7 +49,13 @@ func (h *Handler) classifyMistral(q *request, acc *pool.Account, status int, bod
 		// Studio ($30), so we first try failing over this same key to its other
 		// wallet (retrySame), then fall through to other keys/scopes, and only
 		// cool this key until next month's UTC reset when both wallets are spent.
-		spent := detectExhaustedMistralScope(verdict, body, pool.MistralScope(observedOrCurrent(acc, observed)))
+		rec := observedOrCurrent(acc, observed)
+		scope := pool.MistralScope(rec)
+		spent := detectExhaustedMistralScope(verdict, body, scope)
+		studioOnly := q.vibeFallback || (rec.Source == mistral.VibeLinkSource && scope == mistral.ScopeStudio)
+		if studioOnly {
+			spent = mistral.ScopeStudio
+		}
 		if q.mistralKeySpent == nil {
 			q.mistralKeySpent = map[string]map[string]bool{}
 		}
@@ -62,6 +68,10 @@ func (h *Handler) classifyMistral(q *request, acc *pool.Account, status int, bod
 			return mistral.MarkWalletExhausted(r, spent, now)
 		})
 
+		if studioOnly {
+			q.demote(h, acc)
+			return result{kind: retry, status: status, body: body}, true
+		}
 		if nextScope, ok := h.trySwitchSameKeyBudget(q, acc, observed, spent, now); ok {
 			h.logger().Warn("mistral key wallet exhausted; switching same key to other wallet",
 				"account", short(acc.UID), "spent", spent, "next", nextScope)

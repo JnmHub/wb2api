@@ -93,6 +93,12 @@ export default function GeneralTab({ s }: { s: SettingsView }) {
         <Divider style={{ margin: '16px 0 12px' }} />
         <div className="switches">
           <Toggle
+            label="Vibe ACP 额度用尽后自动降级到 Studio API"
+            hint="先换其他 ACP 账号，全部额度用尽后才走 Studio 直连，额度恢复后自动切回。开启时会用最多 1 个输出 token 验证新旧账号的直连权限。Studio 可能产生费用；Messages 降级还需开启 Anthropic Messages 转换。"
+            checked={s.switches.vibe_studio_fallback ?? true}
+            onChange={(v) => save.mutate({ switches: { vibe_studio_fallback: v } })}
+          />
+          <Toggle
             label="Mistral 额度用完后自动换另一份额度"
             hint="Vibe $300 用尽后改用直连 $30 继续服务，反之亦然；两份都为空才把账号冷却到月初刷新。关闭后任一额度用尽即停该账号。"
             checked={s.mistral_auto_switch ?? !!s.switches.mistral_auto_switch_channel}

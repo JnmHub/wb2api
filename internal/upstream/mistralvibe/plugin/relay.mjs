@@ -79,7 +79,7 @@ export function acpFailure(error) {
       return {
         status: 429,
         message: error.message || "You're out of Vibe allowance.",
-        headers: secs ? { "retry-after": String(secs) } : {},
+        headers: { "x-vibe-quota": "exhausted", ...(secs ? { "retry-after": String(secs) } : {}) },
         noRetry: true,
       }
     }

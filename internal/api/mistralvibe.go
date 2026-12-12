@@ -18,13 +18,28 @@ import (
 	"wb2api/internal/upstream/mistralvibe"
 )
 
+type vibeWindow struct {
+	Name, Unit, ResetsAt string
+	Limit, Amount        float64
+	Aside                bool
+}
+
 type vibeUsage struct {
 	Plan, Error string
-	Windows     []struct {
-		Name, Unit, ResetsAt string
-		Limit, Amount        float64
-		Aside                bool
+	Windows     []vibeWindow
+	API, Vibe   *vibeWindow
+}
+
+func (w *vibeWindow) detail() *mistral.BudgetDetail {
+	if w == nil || w.Limit <= 0 {
+		return nil
 	}
+	d := &mistral.BudgetDetail{InitialBudget: w.Limit, UsagePercentage: 100 * w.Amount / w.Limit, UsedUSD: w.Amount,
+		RemainingUSD: max(0.0, w.Limit-w.Amount), Currency: w.Unit, ResetAt: w.ResetsAt, PaygEnabled: &w.Aside}
+	if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil {
+		d.ResetUnix = t.Unix()
+	}
+	return d
 }
 
 func (u vibeUsage) credits(now time.Time) (map[string]any, error) {
@@ -39,14 +54,26 @@ func (u vibeUsage) credits(now time.Time) (map[string]any, error) {
 	if strings.HasPrefix(w.Name, "API") {
 		platform = "Studio API"
 	}
-	return map[string]any{
+	c := map[string]any{
 		"source": realm.MistralVibe, "platform": platform, "plan": u.Plan, "unit": w.Unit,
 		"total": w.Limit, "used": w.Amount, "remain": max(0.0, w.Limit-w.Amount),
 		"reset": w.ResetsAt, "payg": w.Aside, "updated_at": now.Unix(),
-	}, nil
+	}
+	other, name := u.API, "Studio API"
+	if platform == "Studio API" {
+		other, name = u.Vibe, "Vibe"
+	}
+	if other != nil && other.Limit > 0 {
+		c["other_budget"] = map[string]any{"platform": name, "unit": other.Unit, "total": other.Limit, "remain": max(0.0, other.Limit-other.Amount), "reset": other.ResetsAt, "payg": other.Aside}
+	}
+	return c, nil
 }
 
 func refreshVibeCredits(ctx context.Context, p *pool.Pool, acc *pool.Account, persist func(*accounts.Record) error) (map[string]any, error) {
+	return refreshVibeAccount(ctx, p, acc, persist, nil)
+}
+
+func refreshVibeAccount(ctx context.Context, p *pool.Pool, acc *pool.Account, persist func(*accounts.Record) error, direct *mistral.Client) (map[string]any, error) {
 	if acc.Proxy() != "" {
 		return nil, errors.New("Vibe 暂不支持独立代理，无法查询额度")
 	}
@@ -60,6 +87,14 @@ func refreshVibeCredits(ctx context.Context, p *pool.Pool, acc *pool.Account, pe
 	credits, err := usage.credits(time.Now())
 	if err != nil {
 		return nil, err
+	}
+	for _, k := range []string{"studio_uid", "studio_status", "studio_retry_at"} {
+		if v, ok := observed.Credits[k]; ok {
+			credits[k] = v
+		}
+	}
+	if vibeCandidate(acc) {
+		linkVibeStudio(ctx, p, acc, observed, usage, credits, direct, persist)
 	}
 	if err := p.SaveVibeCredits(acc, observed, credits, persist); err != nil {
 		return nil, err
@@ -156,7 +191,11 @@ func (m *VibeMaintenance) RunBilling(ctx context.Context) {
 				continue
 			}
 			seen[acc.UID] = true
-			if _, err := refreshVibeCredits(ctx, a.Pool, acc, a.Persist); err != nil && ctx.Err() == nil {
+			var direct *mistral.Client
+			if a.Store == nil || a.Store.VibeStudioFallback() {
+				direct = mistral.New(nil)
+			}
+			if _, err := refreshVibeAccount(ctx, a.Pool, acc, a.Persist, direct); err != nil && ctx.Err() == nil {
 				slog.Warn("Vibe billing refresh failed", "account", acc.UID, "err", err)
 			}
 		}

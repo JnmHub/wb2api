@@ -227,8 +227,9 @@ export function AccountsPage() {
           const reset = c.reset ? ` · ${new Date(c.reset).toLocaleString()} 重置` : ''
           return (
             <div title={`${c.platform || 'Vibe'} · ${c.plan || '月额度'}${c.payg ? ' · 已开通按量付费' : ''}${reset}`}>
-              <span className="mono">{c.remain.toFixed(2)} / {c.total.toFixed(2)} {c.unit}</span>
+              <span className="mono">{c.other_budget && `${c.platform} `}{c.remain.toFixed(2)} / {c.total.toFixed(2)} {c.unit}</span>
               <Progress percent={pct} size="small" showInfo={false} strokeColor={pct <= 20 ? '#f59e0b' : '#1677ff'} />
+              {c.other_budget && <div className="mono" title={c.studio_status}>{c.other_budget.platform} {c.other_budget.remain.toFixed(2)} / {c.other_budget.total.toFixed(2)} {c.other_budget.unit}</div>}
             </div>
           )
         }

@@ -118,6 +118,9 @@ func (h *Handler) vibeNative(q *request, acc *pool.Account) result {
 		return result{kind: stop, status: 502, body: publicRequestError(err.Error())}
 	}
 	defer resp.Body.Close()
+	if h.vibeRefused(q, acc, resp) {
+		return result{kind: vibeLimit}
+	}
 	for _, k := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Should-Retry", "X-Magpie-Sign-In"} {
 		if v := resp.Header.Get(k); v != "" {
 			q.w.Header().Set(k, v)

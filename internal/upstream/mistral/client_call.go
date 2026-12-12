@@ -58,6 +58,8 @@ type Model struct {
 	// Vision is true when the upstream advertises the capability; when it
 	// says nothing the preset decides.
 	Vision bool
+	// CompletionChat reports explicit chat support when selecting a verification model.
+	CompletionChat bool
 	// MaxOutput is the preset's ceiling (the catalogue does not publish it).
 	MaxOutput int64
 }
@@ -99,6 +101,7 @@ func (c *Client) Models(ctx context.Context, key string) ([]Model, error) {
 			entry.ContextWindow = n
 		}
 		if caps, ok := m["capabilities"].(map[string]any); ok {
+			entry.CompletionChat, _ = caps["completion_chat"].(bool)
 			if v, ok := caps["vision"].(bool); ok {
 				entry.Vision = v
 			}

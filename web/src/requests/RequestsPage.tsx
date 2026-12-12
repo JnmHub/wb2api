@@ -45,7 +45,7 @@ export function RequestsPage() {
     [rows, outcome],
   )
   const exportCSV = () => {
-    const header = ['time', 'outcome', 'status', 'model', 'account', 'key', 'stream', 'prompt_tokens', 'completion_tokens', 'reasoning_tokens', 'cached_tokens', 'total_tokens', 'credit', 'elapsed_ms', 'ttft_ms', 'gen_ms', 'tokens_per_sec', 'reasoning_effort', 'estimated', 'error']
+    const header = ['time', 'outcome', 'status', 'model', 'account', 'key', 'stream', 'prompt_tokens', 'completion_tokens', 'reasoning_tokens', 'cached_tokens', 'total_tokens', 'credit', 'elapsed_ms', 'ttft_ms', 'gen_ms', 'tokens_per_sec', 'reasoning_effort', 'estimated', 'error', 'realm', 'mistral_scope', 'acp_fallback']
     const lines = filtered.map((r) =>
       [
         new Date(r.at).toISOString(),
@@ -68,6 +68,9 @@ export function RequestsPage() {
         r.reasoning_effort,
         r.usage_estimated,
         r.error,
+        r.realm,
+        r.mistral_route?.scope ?? '',
+        r.mistral_route ? !!r.mistral_route.fallback : '',
       ]
         .map((v) => `"${String(v).replaceAll('"', '""')}"`)
         .join(','),
@@ -110,7 +113,9 @@ export function RequestsPage() {
         dataIndex: 'account',
         width: 150,
         ellipsis: true,
-        render: (v: string) => <span className="mono">{v ? v.slice(0, 8) : '—'}</span>,
+        render: (v: string, r) => <><span className="mono">{v ? v.slice(0, 8) : '—'}</span>{r.mistral_route && (
+          <div><Tag color={r.mistral_route.fallback ? 'gold' : 'blue'}>{r.mistral_route.fallback ? 'ACP → 直连' : r.realm === 'mistral-vibe' ? 'ACP' : '直连'} · {r.mistral_route.scope === 'studio' ? 'Studio' : 'Vibe'}</Tag></div>
+        )}</>,
       },
       {
         title: 'Token',
@@ -226,7 +231,8 @@ export function RequestsPage() {
                 { key: 'time', label: '时间', children: new Date(active.at).toLocaleString() },
                 { key: 'model', label: '模型', children: <span className="mono">{active.model || '—'}</span> },
                 { key: 'account', label: '账号', children: <span className="mono">{active.account || '—'}</span> },
-                { key: 'realm', label: '区域', children: realmLabel[active.realm] ?? (active.realm || '—') },
+                { key: 'realm', label: '实际渠道', children: realmLabel[active.realm] ?? (active.realm || '—') },
+                ...(active.mistral_route ? [{ key: 'wallet', label: '使用额度', children: `${active.mistral_route.scope === 'studio' ? 'Studio API' : 'Vibe'}${active.mistral_route.fallback ? '（ACP 额度用尽后自动降级）' : ''}` }] : []),
                 { key: 'key', label: 'API Key', children: <span className="mono">{active.key || '（未使用 Key）'}</span> },
                 { key: 'stream', label: '流式', children: active.stream ? '是' : '否' },
                 { key: 'status', label: 'HTTP 状态', children: String(active.status || '—') },

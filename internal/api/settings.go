@@ -97,7 +97,7 @@ var switchNames = []string{
 	"auto_switch_product", "egress_backoff_enabled", "free_model_credit_fallback", "enable_anthropic_messages",
 	"auth_disabled", "remaining_priority_enabled", "local_web_tools", "update_check_enabled",
 	"daily_chat_web", "daily_chat_web_retry", "filter_models_by_key", "models_only_available",
-	"mistral_auto_switch_channel",
+	"mistral_auto_switch_channel", "vibe_studio_fallback",
 }
 
 func (s *Settings) snapshot() map[string]any {
@@ -114,6 +114,7 @@ func (s *Settings) snapshot() map[string]any {
 		}
 		switches[n] = b
 	}
+	switches["vibe_studio_fallback"] = s.Store.VibeStudioFallback()
 	up := s.Store.UpstreamConfig()
 	slots := s.Store.ProxySlots()
 	if slots == nil {
