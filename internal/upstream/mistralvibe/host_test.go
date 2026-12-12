@@ -12,8 +12,8 @@ import (
 )
 
 func TestHostAccountCatalogIsolation(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("Node.js not installed")
+	if path, err := exec.LookPath("node"); err != nil || !nodeReady(t.Context(), path) {
+		t.Skip("Node.js 22+ not installed")
 	}
 	dir := t.TempDir()
 	t.Setenv("LOCALAPPDATA", dir)

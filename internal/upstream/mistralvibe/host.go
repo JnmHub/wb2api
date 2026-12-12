@@ -47,11 +47,18 @@ var mu sync.Mutex
 var running *process
 var client = &http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func host() (*process, error) {
+func host(ctx context.Context) (*process, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if running != nil {
 		return running, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	node, err := resolveNode(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("Mistral Vibe: %w", err)
 	}
 	dir, err := os.MkdirTemp("", "wb2api-vibe-host-")
 	if err != nil {
@@ -66,7 +73,10 @@ func host() (*process, error) {
 	if err = os.CopyFS(dir, scripts); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("node", filepath.Join(dir, "host.mjs"))
+	cmd := exec.Command(node, filepath.Join(dir, "host.mjs"))
+	if dataDir != "" && os.Getenv("XDG_DATA_HOME") == "" && os.Getenv("HOME") == "" {
+		cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+dataDir)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -110,7 +120,7 @@ func Close() {
 }
 
 func Call(ctx context.Context, path, key string, body []byte, headers http.Header) (*http.Response, error) {
-	p, err := host()
+	p, err := host(ctx)
 	if err != nil {
 		return nil, err
 	}
