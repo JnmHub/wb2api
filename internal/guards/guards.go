@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wb2api/internal/pool"
+	"wb2api/internal/realm"
 	"wb2api/internal/store/settings"
 	"wb2api/internal/usagedb"
 )
@@ -156,22 +157,23 @@ func (s *Scanner) scan(now time.Time) {
 		return f
 	}
 	for _, a := range s.Pool.All() {
-		realm := a.Realm
+		channel := a.Realm
 		var st pool.GuardState
-		if r := resLim.Effective(realm); r > 0 {
+		// The Vibe monthly allowance is money, not reserve credits.
+		if r := resLim.Effective(channel); r > 0 && channel != realm.MistralVibe {
 			if remain, ok := a.CreditRemain(); ok {
 				st.Reserve = int(remain) <= r
 			}
 		}
 		if counts != nil {
-			if lim := tokLim.Effective(realm); lim > 0 {
+			if lim := tokLim.Effective(channel); lim > 0 {
 				st.DailyToken = counts.tokens[a.UID] >= int64(lim)
 			}
-			if lim := credLim.Effective(realm); lim > 0 {
+			if lim := credLim.Effective(channel); lim > 0 {
 				st.CreditReached = counts.credits[a.UID] >= float64(lim)
-				st.Free = freeOf(realm)
+				st.Free = freeOf(channel)
 			}
-			if lim := modLim.Effective(realm); lim > 0 {
+			if lim := modLim.Effective(channel); lim > 0 {
 				for m, used := range counts.models[a.UID] {
 					if used >= int64(lim) {
 						if st.ModelBlocked == nil {

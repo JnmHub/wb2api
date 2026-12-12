@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Flame } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert,
@@ -48,6 +49,7 @@ const REFRESH_LABEL: Record<string, string> = {
 }
 
 const actionLabel: Record<string, string> = {
+  prewarm: '预热 ACP',
   credits: '刷新积分',
   checkin: '签到',
   'report-activity': '活跃上报',
@@ -72,7 +74,10 @@ function checkinAt(v?: string | number): string {
 
 export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => void }) {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['account', uid], queryFn: () => get<Account>(`/api/v2/accounts/${uid}`) })
+  const q = useQuery({
+    queryKey: ['account', uid], queryFn: () => get<Account>(`/api/v2/accounts/${uid}`),
+    refetchInterval: ({ state }) => state.data?.realm === 'mistral-vibe' ? 30_000 : false,
+  })
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: () => get<SettingsView>('/api/v2/settings'), retry: false })
   const customChannels = settingsQ.data?.custom_channels
   const a = q.data
@@ -88,6 +93,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
   const [savingKey, setSavingKey] = useState(false)
   const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; text: string } | null>(null)
   const isCustom = !!a && !isBuiltInRealm(a.realm)
+  const creditLabel = isCustom ? '刷新余额' : a?.realm === 'mistral' || a?.realm === 'mistral-vibe' ? '刷新额度' : '刷新积分'
   const canEditProduct = a?.realm === 'intl' || a?.realm === 'cn'
 
   useEffect(() => {
@@ -215,7 +221,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
             {!isCustom && (
               <Space>
                 <Switch size="small" checked={form.tasks} onChange={(v) => set('tasks', v)} />
-                <Typography.Text>参与定时任务（签到 / 活跃上报 / 每日对话 / 保活）</Typography.Text>
+                <Typography.Text>{a.realm === 'mistral-vibe' ? '自动预热 ACP 与定时刷新额度' : '参与定时任务（签到 / 活跃上报 / 每日对话 / 保活）'}</Typography.Text>
               </Space>
             )}
             <div>
@@ -408,7 +414,19 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
                 { key: 'realm', label: '区域', children: getRealmLabel(a.realm, customChannels) },
                 { key: 'expires', label: 'Token 有效期', children: until(a.expires_at) },
                 { key: 'today', label: '今日', children: `${num(a.today.requests)} 次 · ${tokens(a.today.tokens)} tokens` },
-                ...(a.credits && (a.credits.remain != null || a.credits.total != null || a.credits.unlimited)
+                ...(a.realm === 'mistral-vibe' ? [{
+                  key: 'vibe-budget', label: '月额度',
+                  children: a.credits?.remain != null && a.credits.total != null && a.credits.total > 0 ? (
+                    <Space orientation="vertical" size={2} style={{ width: '100%' }}>
+                      <span>{a.credits.platform} · {a.credits.plan || '月度套餐'}{a.credits.payg && ' · 已开通按量付费'}</span>
+                      <span className="mono">剩余 {a.credits.remain.toFixed(2)} / {a.credits.total.toFixed(2)} {a.credits.unit}</span>
+                      <Progress size="small" showInfo={false} percent={Math.min(100, 100 * a.credits.remain / a.credits.total)} />
+                      {a.credits.reset && <span>{new Date(a.credits.reset).toLocaleString()} 重置</span>}
+                      {a.credits.updated_at && <Typography.Text type="secondary">更新于 {new Date(a.credits.updated_at * 1000).toLocaleString()}</Typography.Text>}
+                    </Space>
+                  ) : '尚未获取',
+                }] : []),
+                ...(a.realm !== 'mistral-vibe' && a.credits && (a.credits.remain != null || a.credits.total != null || a.credits.unlimited)
                   ? [
                       {
                         key: 'credits',
@@ -496,9 +514,14 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
 
             <Divider style={{ margin: '4px 0' }}>账号操作</Divider>
             <Space wrap size={[6, 6]}>
+              {a.realm === 'mistral-vibe' && (
+                <Button size="small" title="提前启动无工具的空会话，不发送模型请求" icon={<Flame size={14} />} loading={busy === 'prewarm'} disabled={!!busy || !a.enabled} onClick={() => runAction('prewarm')}>
+                  预热 ACP
+                </Button>
+              )}
               {a.realm !== 'google-ai-plan' && (
                 <Button size="small" loading={busy === 'credits'} disabled={!!busy} onClick={() => runAction('credits')}>
-                  {isCustom ? '刷新余额' : a.realm === 'mistral' || a.realm === 'mistral-vibe' ? '刷新额度' : '刷新积分'}
+                  {creditLabel}
                 </Button>
               )}
               {(a.realm === 'cn' || a.realm === 'codearts' || a.realm === 'raccoon') && (
@@ -555,7 +578,7 @@ export function AccountDrawer({ uid, onClose }: { uid: string; onClose: () => vo
               <Alert
                 type={result.ok ? 'success' : 'error'}
                 showIcon
-                message={actionLabel[result.name] ?? result.name}
+                title={result.name === 'credits' ? creditLabel : actionLabel[result.name] ?? result.name}
                 description={result.text}
               />
             )}

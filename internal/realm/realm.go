@@ -312,7 +312,7 @@ func InflightFor(r string, global int) int {
 		}
 		return global
 	case r == MistralVibe:
-		return 8
+		return MistralVibeInflight()
 	case IsGoogleAIPlan(r):
 		ch := GoogleAIPlanInflight()
 		if ch <= 0 {
@@ -330,6 +330,14 @@ func InflightFor(r string, global int) int {
 	default:
 		return global
 	}
+}
+
+// MistralVibeInflight mirrors the per-key process limit in the ACP bridge.
+func MistralVibeInflight() int {
+	if n := intFromEnv("VIBE_BRIDGE_MAX_PROCS", 8); n > 0 && n <= 10000 {
+		return n
+	}
+	return 8
 }
 
 // DefaultMistralInflight is how many turns one mistral key may run at once.

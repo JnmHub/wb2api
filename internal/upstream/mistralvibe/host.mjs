@@ -43,6 +43,12 @@ const server = http.createServer(async (req, res) => {
     const key = req.headers['x-vibe-key'] || ''
     switch (req.url) {
     case '/install': await ensureCLI(); return json({ok:true})
+    case '/prewarm': {
+      await ensureCLI()
+      if (abort.signal.aborted) return
+      const plugin = await pluginFor(key)
+      return json({ready:await plugin.prewarm(key)})
+    }
     case '/start': {
       await ensureCLI()
       const controller = new AbortController()
@@ -63,7 +69,7 @@ const server = http.createServer(async (req, res) => {
       const plugin = await pluginFor(key)
       return json(Object.values(await plugin.listModels(key, {signal:abort.signal, refresh:body?.refresh === true})))
     }
-    case '/usage': return json(await readUsage(key, {signal:abort.signal}))
+    case '/usage': return json(await readUsage(key, {signal:AbortSignal.any([abort.signal, AbortSignal.timeout(35_000)])}))
     case '/messages': case '/count_tokens': case '/chat': break
     default: res.writeHead(404).end(); return
     }
@@ -77,6 +83,9 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({type:'error', error:{type:'invalid_request_error', message:error.message}}))
     }
     const url = 'vibe://local/v1/messages' + (req.url === '/count_tokens' ? '/count_tokens' : '')
+    // Restored accounts can receive traffic while the startup install runs.
+    if (req.url !== '/count_tokens' && key) await ensureCLI()
+    if (abort.signal.aborted) return
     const serve = req.url === '/count_tokens' ? handle : (await pluginFor(key)).handle
     const answer = await serve(url, {body:JSON.stringify(payload), headers:req.headers, signal:abort.signal}, key)
     res.writeHead(answer.status, Object.fromEntries(answer.headers))

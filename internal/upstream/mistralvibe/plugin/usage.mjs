@@ -38,7 +38,8 @@ async function get(url, key, signal) {
 // on, what goes past it is billed rather than stopped, so it is aside.
 export function budgetWindow(b, name, payg) {
   if (!b || typeof b !== "object" || !(Number(b.initial_budget) > 0)) return null
-  const used = Math.max(0, Number(b.usage_percentage) || 0)
+  if (b.usage_percentage == null || !Number.isFinite(Number(b.usage_percentage)) || !Number.isFinite(Number(b.initial_budget))) return null
+  const used = Math.max(0, Number(b.usage_percentage))
   const limit = Number(b.initial_budget)
   const w = {
     name,

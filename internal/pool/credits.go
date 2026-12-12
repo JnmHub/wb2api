@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
 )
 
@@ -79,12 +80,56 @@ func (a *Account) CreditRemain() (float64, bool) {
 	return toNumber(a.Record().Credits["remain"])
 }
 
+// A Vibe key with overage billing can keep serving after its included month.
+func creditExhausted(rec *accounts.Record) bool {
+	remain, known := toNumber(rec.Credits["remain"])
+	return known && remain <= 0 && !(rec.Realm == realm.MistralVibe && rec.Credits["payg"] == true)
+}
+
+// SaveVibeCredits merges a billing response with edits made during the request.
+// Publish only after the save succeeds, and only for the same key and account.
+func (p *Pool) SaveVibeCredits(a *Account, observed *accounts.Record, credits map[string]any, persist func(*accounts.Record) error) error {
+	if p.Get(a.UID) != a {
+		return accounts.ErrDeleted
+	}
+	cur := a.Record()
+	if cur.Realm != realm.MistralVibe || cur.AccessToken != observed.AccessToken {
+		return accounts.ErrConflict
+	}
+	next := *cur
+	next.Credits = credits
+	// PostgreSQL persistence calls ApplyChanges, which takes updMu itself.
+	if persist != nil {
+		if err := persist(&next); err != nil {
+			return err
+		}
+	}
+	a.updMu.Lock()
+	defer a.updMu.Unlock()
+	if p.Get(a.UID) != a {
+		return accounts.ErrDeleted
+	}
+	latest := a.Record()
+	if latest.AccessToken != observed.AccessToken || latest.Realm != realm.MistralVibe {
+		return accounts.ErrConflict
+	}
+	// Preserve fields reconciled by the store and runtime flags such as tokenBad.
+	if latest != cur {
+		next = *latest
+		next.Credits = credits
+	}
+	a.rec.Store(&next)
+	a.ReviveBalanceCooldown()
+	a.touch()
+	return nil
+}
+
 // ConsumeCredit subtracts what a finished request actually cost from the cached
 // balance, so the reserve guard stays honest between the (slow) credit
 // refreshes; the next refresh overwrites the estimate with the real number.
 // An unknown balance stays unknown.
 func (a *Account) ConsumeCredit(amount float64) {
-	if amount <= 0 {
+	if amount <= 0 || a.Realm == realm.MistralVibe {
 		return
 	}
 	a.updMu.Lock()

@@ -159,7 +159,9 @@ export function AccountsPage() {
           <div>
             <div className="acct-name">
               <a onClick={() => setOpen(a.uid)}>{a.nickname || a.short_id}</a>
-              {a.inflight > 0 && <Tag color="processing">进行中 {a.inflight}</Tag>}
+              {a.realm === 'mistral-vibe' && a.effective_max_inflight ? (
+                <Tag color={a.inflight ? 'processing' : undefined}>并发 {a.inflight}/{a.effective_max_inflight}</Tag>
+              ) : a.inflight > 0 && <Tag color="processing">进行中 {a.inflight}</Tag>}
             </div>
             <div className="acct-sub mono">{a.short_id}</div>
           </div>
@@ -218,6 +220,18 @@ export function AccountsPage() {
       width: 204,
       align: 'right',
       render: (_: unknown, a: Account) => {
+        if (a.realm === 'mistral-vibe') {
+          const c = a.credits
+          if (c?.remain == null || !c.total) return <Typography.Text type="secondary">尚未获取</Typography.Text>
+          const pct = Math.min(100, Math.max(0, 100 * c.remain / c.total))
+          const reset = c.reset ? ` · ${new Date(c.reset).toLocaleString()} 重置` : ''
+          return (
+            <div title={`${c.platform || 'Vibe'} · ${c.plan || '月额度'}${c.payg ? ' · 已开通按量付费' : ''}${reset}`}>
+              <span className="mono">{c.remain.toFixed(2)} / {c.total.toFixed(2)} {c.unit}</span>
+              <Progress percent={pct} size="small" showInfo={false} strokeColor={pct <= 20 ? '#f59e0b' : '#1677ff'} />
+            </div>
+          )
+        }
         // Every mistral key holds both Vibe ($300) and Direct API ($30) wallets.
         if (a.realm === 'mistral') {
           const m = a.mistral
@@ -364,7 +378,7 @@ export function AccountsPage() {
             账号
           </Typography.Title>
           <Typography.Text type="secondary">
-            {num(sum?.total ?? total)} 个账号 · 今日 {tokens(sum?.today.tokens)} tokens · {num(sum?.today.requests)} 次请求
+            {num(sum?.total ?? total)} 个账号 · 今日 {tokens(sum?.today?.tokens)} tokens · {num(sum?.today?.requests)} 次请求
           </Typography.Text>
         </div>
         <Space wrap>
@@ -590,7 +604,7 @@ function RealmBoard({
   onPick: (r: Realm) => void
 }) {
   const list = rows ?? []
-  const fmt = (r: RealmRow, v: number) => (r.unit === 'USD 额度' ? usd(v) : credit(v))
+  const fmt = (r: RealmRow, v: number) => r.realm === 'mistral-vibe' ? v.toFixed(2) : r.unit === 'USD 额度' ? usd(v) : credit(v)
   return (
     <Row gutter={[12, 12]} className="credit-row">
       <Col xs={24} lg={8} xl={6}>
@@ -612,6 +626,7 @@ function RealmBoard({
       {list.map((r) => {
         const active = current === r.realm
         const isMistral = r.realm === 'mistral'
+        const isVibe = r.realm === 'mistral-vibe'
         return (
           <Col xs={24} sm={12} lg={8} xl={isMistral ? 12 : 6} key={r.realm}>
             <Card
@@ -650,10 +665,12 @@ function RealmBoard({
                   Its denominator differs by channel: WorkBuddy knows the
                   granted total only when the packages still carry it, CodeArts
                   has none, and mistral measures against its USD allowance. */}
-              {r.balance_known && r.realm !== 'mistral' && <ChannelGauge row={r} />}
+              {r.balance_known && !isMistral && (isVibe && r.monthly_limit ? (
+                <Progress size="small" showInfo={false} percent={Math.min(100, 100 * r.remain / r.monthly_limit)} />
+              ) : <ChannelGauge row={r} />)}
               <div className="credit-sub">
                 可用账号 <b>{r.ready}</b>/{r.total}
-                {r.balance_known && r.unit !== 'USD 额度' && (
+                {r.balance_known && !isVibe && r.unit !== 'USD 额度' && (
                   <>
                     {' · '}
                     {r.available > 0 ? (
@@ -672,12 +689,15 @@ function RealmBoard({
                 {r.zero > 0 && (
                   <>
                     {' · '}
-                    <span className="acct-warn">{r.zero} 个已耗尽</span>
+                    <span className="acct-warn">{r.zero} 个{isVibe ? '月额度已用完' : '已耗尽'}</span>
                   </>
                 )}
               </div>
               <div className="credit-meta">
-                {r.balance_known ? (
+                {isVibe ? (
+                  r.balance_known && r.monthly_limit ? `月总额 ${fmt(r, r.monthly_limit)} · 已获取 ${r.budget_count}/${r.total} 个账号`
+                    : r.unit === '多币种' ? '币种不同，请在账号列表查看各自额度' : '尚未获取月额度，可在账号详情中刷新'
+                ) : r.balance_known ? (
                   <>
                     今日消耗 {fmt(r, r.today_used)}
                     {r.expiring_7d > 0 && <> · 7 天到期 {fmt(r, r.expiring_7d)}</>}

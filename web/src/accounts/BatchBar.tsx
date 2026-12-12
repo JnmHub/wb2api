@@ -53,7 +53,7 @@ export function buildBatchMenuItems(selectedRealms: string[]): NonNullable<MenuP
 
   const hasRefreshToken = hasWorkBuddy || hasCodeArts || hasRaccoon
   const hasCreditBuiltIn = hasWorkBuddy || hasCodeArts || hasRaccoon
-  const hasBalanceRefresh = hasCreditBuiltIn || hasCustom
+  const hasBalanceRefresh = hasCreditBuiltIn || hasCustom || realms.has('mistral-vibe')
   const hasCheckin = hasCN || hasCodeArts || hasRaccoon
   const multiChannel = realms.size > 1 || unknown
 
@@ -76,7 +76,8 @@ export function buildBatchMenuItems(selectedRealms: string[]): NonNullable<MenuP
   }
   if (hasBalanceRefresh) {
     const label =
-      hasCustom && !hasCreditBuiltIn
+      realms.has('mistral-vibe') ? (multiChannel ? '刷新积分 / 额度' : '刷新额度')
+        : hasCustom && !hasCreditBuiltIn
         ? '刷新余额（USD）'
         : hasCreditBuiltIn && !hasCustom
           ? '刷新积分'

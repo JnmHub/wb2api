@@ -27,7 +27,6 @@ import (
 	"wb2api/internal/store/settings"
 	"wb2api/internal/upstream"
 	"wb2api/internal/upstream/mistral"
-	"wb2api/internal/upstream/mistralvibe"
 )
 
 // Prober tests an account with a real request.
@@ -74,14 +73,8 @@ func (a *Accounts) upstreamAction(b batchReq) (jobs.Func, error) {
 			switch b.Action {
 			case "refresh_credits":
 				if acc.Realm == realm.MistralVibe {
-					var usage map[string]any
-					if err := mistralvibe.JSON(ctx, "usage", acc.Record().AccessToken, nil, &usage); err != nil {
-						return err
-					}
-					if msg, _ := usage["error"].(string); msg != "" {
-						return errors.New(msg)
-					}
-					return nil
+					_, err := refreshVibeCredits(ctx, a.Pool, acc, a.Persist)
+					return err
 				}
 				if realm.IsGoogleAIPlan(acc.Record().Realm) {
 					return errors.New("Google AI Ultra 套餐不提供余额查询接口")
@@ -263,6 +256,7 @@ type Operations struct {
 	// Mistral is the mistral.ai channel's operations service (nil = off):
 	// per-key catalogue and plan figures, no chore and no refresh grant.
 	Mistral *mistralsync.Service
+	Vibe    *VibeMaintenance
 	// CodeArtsLoginBase overrides the snap-access root used by the ticket poll
 	// (tests, mock).
 	CodeArtsLoginBase string
@@ -310,6 +304,15 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var res any
 	name := r.PathValue("name")
+	if name == "prewarm" && acc.Realm == realm.MistralVibe {
+		start := time.Now()
+		if err := warmVibe(ctx, acc); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "msg": "ACP 空会话已就绪", "elapsed_ms": time.Since(start).Milliseconds()})
+		return
+	}
 	if acc.Realm == realm.MistralVibe && name != "credits" && name != "test" {
 		writeErr(w, http.StatusBadRequest, "operation unavailable for Mistral Vibe")
 		return
@@ -352,13 +355,7 @@ func (o *Operations) action(w http.ResponseWriter, r *http.Request) {
 		}
 		// Every channel reports credits through its own endpoint.
 		if acc.Realm == realm.MistralVibe {
-			var usage map[string]any
-			if err := mistralvibe.JSON(ctx, "usage", acc.Record().AccessToken, nil, &usage); err != nil {
-				res = map[string]any{"ok": false, "error": err.Error()}
-			} else {
-				usage["ok"] = usage["error"] == nil
-				res = usage
-			}
+			res = vibeCreditAction(ctx, o, acc)
 			break
 		}
 		if realm.IsGoogleAIPlan(acc.Record().Realm) {

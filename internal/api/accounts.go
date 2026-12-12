@@ -224,7 +224,7 @@ func summarizeCredits(c map[string]any) map[string]any {
 	// unit/at carry the raccoon credit buckets through to the drawer unchanged.
 	for _, k := range []string{"remain", "total", "used", "updatedAt", "updated_at",
 		"plan", "reset", "source", "available", "unit", "wallets", "subscription", "at",
-		"unlimited", "platform", "endpoint"} {
+		"unlimited", "platform", "endpoint", "payg"} {
 		if v, ok := c[k]; ok {
 			out[k] = v
 		}
@@ -498,6 +498,10 @@ func (a *Accounts) summary(w http.ResponseWriter, r *http.Request) {
 		rc["total"] = rc["total"].(int) + 1
 		if st == string(pool.StatusReady) {
 			rc["ready"] = rc["ready"].(int) + 1
+		}
+		// Vibe reports monetary allowances in the per-channel rows below.
+		if acc.Realm == realm.MistralVibe {
+			continue
 		}
 		if remain, known := acc.CreditRemain(); known {
 			credits["known"] = credits["known"].(int) + 1

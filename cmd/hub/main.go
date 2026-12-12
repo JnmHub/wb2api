@@ -736,6 +736,9 @@ func main() {
 	accountsAPI.Ops, accountsAPI.Prober = opsClient, h
 	accountsAPI.Register(mux, auth.Require)
 	accountsAPI.StartEvents(bg, time.Second)
+	vibeMaintenance := api.NewVibeMaintenance(accountsAPI)
+	background.start(func() { vibeMaintenance.RunWarmup(bg) })
+	background.start(func() { vibeMaintenance.RunBilling(bg) })
 	(&api.Scheduler{
 		Pool: p, Feedback: feedback, TopK: p.TopK,
 		Score: func(a *pool.Account) int64 { return h.AccountScore(a, "") },
@@ -824,7 +827,7 @@ func main() {
 		(&codeartsync.Scanner{Service: codeArtsSvc}).Run(bg)
 	})
 	(&api.Operations{Ops: opsClient, Pool: p, Store: st, Up: up, Prober: h, Scheduler: sched, Activity: activityLog, Scanner: scanner, AtRest: keyring, Agents: agentMgr, Persist: persist, CodeArts: codeArtsSvc, Raccoon: raccoonSvc, Mistral: mistralSvc,
-		Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
+		Vibe: vibeMaintenance, Push: accountsAPI.PushHandler()}).Register(mux, auth.Require)
 	(&api.Settings{Store: st, Pool: p, Up: up, Realm: realmSw, Guards: h.Guards, Catalog: cat, Ops: opsGate, Pricing: pricingStore, Sched: feedback, HasRedis: rdb != nil, DefaultInflight: cliRuntime.GlobalInflight()}).Register(mux, auth.Require)
 	(&api.CustomChannels{Store: st, Pool: p, Realm: realmSw, Up: up, Persist: persist, Delete: deleteFn}).Register(mux, auth.Require)
 	upgradeCh := make(chan string, 1)

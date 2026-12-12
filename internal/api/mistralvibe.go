@@ -1,14 +1,182 @@
 package api
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"wb2api/internal/pool"
 	"wb2api/internal/realm"
 	"wb2api/internal/store/accounts"
 	"wb2api/internal/upstream/mistral"
 	"wb2api/internal/upstream/mistralvibe"
 )
+
+type vibeUsage struct {
+	Plan, Error string
+	Windows     []struct {
+		Name, Unit, ResetsAt string
+		Limit, Amount        float64
+		Aside                bool
+	}
+}
+
+func (u vibeUsage) credits(now time.Time) (map[string]any, error) {
+	if u.Error != "" {
+		return nil, errors.New(u.Error)
+	}
+	if len(u.Windows) == 0 || u.Windows[0].Limit <= 0 {
+		return nil, errors.New("Mistral 未返回当前账号的月额度")
+	}
+	w := u.Windows[0]
+	platform := "Vibe"
+	if strings.HasPrefix(w.Name, "API") {
+		platform = "Studio API"
+	}
+	return map[string]any{
+		"source": realm.MistralVibe, "platform": platform, "plan": u.Plan, "unit": w.Unit,
+		"total": w.Limit, "used": w.Amount, "remain": max(0.0, w.Limit-w.Amount),
+		"reset": w.ResetsAt, "payg": w.Aside, "updated_at": now.Unix(),
+	}, nil
+}
+
+func refreshVibeCredits(ctx context.Context, p *pool.Pool, acc *pool.Account, persist func(*accounts.Record) error) (map[string]any, error) {
+	if acc.Proxy() != "" {
+		return nil, errors.New("Vibe 暂不支持独立代理，无法查询额度")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	observed := acc.Record()
+	var usage vibeUsage
+	if err := mistralvibe.JSON(ctx, "usage", observed.AccessToken, nil, &usage); err != nil {
+		return nil, err
+	}
+	credits, err := usage.credits(time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if err := p.SaveVibeCredits(acc, observed, credits, persist); err != nil {
+		return nil, err
+	}
+	return credits, nil
+}
+
+func warmVibe(ctx context.Context, acc *pool.Account) error {
+	if !acc.Enabled() || acc.Proxy() != "" {
+		return errors.New("预热需要已启用且未设置独立代理的 Vibe 账号")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	defer cancel()
+	var out struct{ Ready bool }
+	if err := mistralvibe.JSON(ctx, "prewarm", acc.Record().AccessToken, nil, &out); err != nil {
+		return err
+	}
+	if !out.Ready {
+		return errors.New("ACP 进程已满，请稍后再试")
+	}
+	return nil
+}
+
+// Coalesce imports into scans. Each worker processes accounts serially, so a
+// slow CLI install never queues billing behind it or starts a burst of CLIs.
+type VibeMaintenance struct {
+	accounts   *Accounts
+	warm, bill chan struct{}
+}
+
+func NewVibeMaintenance(a *Accounts) *VibeMaintenance {
+	return &VibeMaintenance{accounts: a, warm: make(chan struct{}, 1), bill: make(chan struct{}, 1)}
+}
+
+func (m *VibeMaintenance) Notify() {
+	for _, ch := range []chan struct{}{m.warm, m.bill} {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func vibeCandidate(acc *pool.Account) bool {
+	return acc.Realm == realm.MistralVibe && acc.Enabled() && acc.Record().TasksOn() && acc.Record().AccessToken != "" && acc.Proxy() == ""
+}
+
+func (m *VibeMaintenance) RunWarmup(ctx context.Context) {
+	limit := 2
+	if n, err := strconv.Atoi(os.Getenv("WB_VIBE_PREWARM_ACCOUNTS")); err == nil && n >= 0 {
+		limit = n
+	}
+	if limit == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for {
+		remaining := limit
+		for _, acc := range m.accounts.Pool.All() {
+			if ctx.Err() != nil {
+				return
+			}
+			if !vibeCandidate(acc) || seen[acc.UID] {
+				continue
+			}
+			seen[acc.UID] = true
+			if remaining <= 0 {
+				continue
+			}
+			remaining--
+			if err := warmVibe(ctx, acc); err != nil && ctx.Err() == nil {
+				slog.Warn("Vibe prewarm failed", "account", acc.UID, "err", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.warm:
+		}
+	}
+}
+
+func (m *VibeMaintenance) RunBilling(ctx context.Context) {
+	a := m.accounts
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	seen := map[string]bool{}
+	for {
+		for _, acc := range a.Pool.All() {
+			if ctx.Err() != nil {
+				return
+			}
+			if !vibeCandidate(acc) || seen[acc.UID] {
+				continue
+			}
+			seen[acc.UID] = true
+			if _, err := refreshVibeCredits(ctx, a.Pool, acc, a.Persist); err != nil && ctx.Err() == nil {
+				slog.Warn("Vibe billing refresh failed", "account", acc.UID, "err", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.bill:
+		case <-ticker.C:
+			clear(seen)
+		}
+	}
+}
+
+func vibeCreditAction(ctx context.Context, o *Operations, acc *pool.Account) map[string]any {
+	c, err := refreshVibeCredits(ctx, o.Pool, acc, o.Persist)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	return map[string]any{"ok": true, "credits": c, "msg": fmt.Sprintf("%s 月额度剩余 %.2f / %.2f %s", c["platform"], c["remain"], c["total"], c["unit"])}
+}
 
 func (o *Operations) vibeLogin(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
@@ -70,6 +238,9 @@ func (o *Operations) vibeLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		o.Pool.Add(rec)
+		if o.Vibe != nil {
+			o.Vibe.Notify()
+		}
 	}
 	if path == "poll" {
 		// Consume the temporary credential only after the durable write succeeds.

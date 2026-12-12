@@ -34,6 +34,8 @@ type RealmRow struct {
 	// BalanceKnown is false when the channel has no balance source at all
 	// (CodeArts). The panel shows "—" instead of a zero that looks spent.
 	BalanceKnown bool    `json:"balance_known"`
+	MonthlyLimit float64 `json:"monthly_limit,omitempty"`
+	BudgetCount  int     `json:"budget_count,omitempty"`
 	Remain       float64 `json:"remain"`
 	Available    float64 `json:"available"`
 	Expiring7d   float64 `json:"expiring_7d"`
@@ -76,7 +78,9 @@ func realmUnit(r string) string {
 		return "USD 额度"
 	case realm.IsCodeArts(r):
 		return "积分（签到）"
-	case realm.IsGoogleAIPlan(r), r == realm.MistralVibe:
+	case r == realm.MistralVibe:
+		return "月额度"
+	case realm.IsGoogleAIPlan(r):
 		return "订阅配额"
 	}
 	return "积分"
@@ -92,7 +96,8 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 	type acc struct {
 		row      RealmRow
 		seen     bool
-		creditOK bool
+		currency string
+		mixed    bool
 	}
 	rows := map[string]*acc{}
 	get := func(r string) *acc {
@@ -173,6 +178,24 @@ func (a *Accounts) buildRealmRows(now time.Time, keysByRealm map[string]int) []R
 			remain, known := account.CreditRemain()
 			if !known {
 				break
+			}
+			if rec.Realm == realm.MistralVibe {
+				group := rows[rec.Realm]
+				unit, _ := rec.Credits["unit"].(string)
+				if group.mixed || (row.BalanceKnown && group.currency != unit) {
+					group.mixed = true
+					row.BalanceKnown = false
+					row.Remain, row.Available, row.Zero, row.MonthlyLimit, row.BudgetCount = 0, 0, 0, 0, 0
+					row.Unit = "多币种"
+					break
+				}
+				group.currency = unit
+				limit, _ := numberOf(rec.Credits["total"])
+				row.MonthlyLimit += limit
+				row.BudgetCount++
+				if unit != "" {
+					row.Unit = unit + " 额度"
+				}
 			}
 			row.BalanceKnown = true
 			row.Remain += remain

@@ -108,6 +108,7 @@ func TestUsageFailureDoesNotReusePreviousDayWithinTTL(t *testing.T) {
 
 func TestUsageColdFailureRemainsFailOpenButReserveApplies(t *testing.T) {
 	s, a := guardScanner(t)
+	s.Pool.Add(&accounts.Record{UID: "vibe", Realm: "mistral-vibe", AccessToken: "test", Credits: map[string]any{"remain": 2.0, "unit": "USD"}})
 	for _, key := range []string{settings.LimitDailyToken, settings.LimitDailyCredit, settings.LimitModelDailyToken, settings.LimitReserveCredits} {
 		setLimit(t, s, key, 100)
 	}
@@ -116,6 +117,9 @@ func TestUsageColdFailureRemainsFailOpenButReserveApplies(t *testing.T) {
 	reserve, token, credit := a.Guards()
 	if !reserve || token || credit || a.ModelTokenBlocked("m") {
 		t.Fatal("cold unknown usage should fail open without bypassing reserve")
+	}
+	if reserved, _, _ := s.Pool.Get("vibe").Guards(); reserved {
+		t.Fatal("credit reserve applied to Vibe dollars")
 	}
 }
 

@@ -363,8 +363,8 @@ func (a *Account) ReviveBalanceCooldown() bool {
 	} else {
 		cr := rec.Credits
 		unlimited, _ := cr["unlimited"].(bool)
-		remain, ok := toNumber(cr["remain"])
-		if !unlimited && (!ok || remain <= 0) {
+		_, ok := toNumber(cr["remain"])
+		if !unlimited && (!ok || creditExhausted(rec)) {
 			return false
 		}
 	}
@@ -719,7 +719,10 @@ func (a *Account) UnavailableReason(model string, now time.Time) string {
 	if model != "" && a.guard.modelTokenBlocked(model) {
 		return "该模型今日额度用尽"
 	}
-	if remain, ok := a.CreditRemain(); ok && remain <= 0 {
+	if creditExhausted(a.Record()) {
+		if a.Realm == realm.MistralVibe {
+			return "Mistral 月额度已用尽"
+		}
 		return "积分已用尽"
 	}
 	// A mistral key spends a monthly USD allowance rather than credits, and a

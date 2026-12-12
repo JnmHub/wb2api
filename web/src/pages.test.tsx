@@ -29,6 +29,31 @@ afterEach(() => {
 })
 
 describe('AccountDrawer', () => {
+  it('prewarms Vibe ACP and updates the displayed monthly allowance after refresh', async () => {
+    const path = '/api/v2/accounts/vibe-test'
+    let refreshed = false
+    route({
+      [`${path}/actions/prewarm`]: () => json({ ok: true, msg: 'ACP 空会话已就绪', elapsed_ms: 124 }),
+      [`${path}/actions/credits`]: () => {
+        refreshed = true
+        return json({ ok: true, msg: '已更新月额度' })
+      },
+      [path]: () => json({
+        uid: 'vibe-test', nickname: 'ACP', realm: 'mistral-vibe', enabled: true, tasks_enabled: true,
+        status: 'ready', weight: 1, proxy_slot: '', note: '', disabled_models: [], inflight: 0,
+        today: { requests: 0, tokens: 0 }, effective_max_inflight: 3,
+        credits: refreshed ? { remain: 225, total: 300, unit: 'USD', platform: 'Vibe', plan: 'Pro' } : undefined,
+      }),
+    })
+    renderPage(<AccountDrawer uid="vibe-test" onClose={() => {}} />)
+    expect(await screen.findByText('尚未获取')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /预热 ACP/ }))
+    expect(await screen.findByText('ACP 空会话已就绪 · 124 ms')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '刷新额度' }))
+    expect(await screen.findByText('剩余 225.00 / 300.00 USD')).toBeInTheDocument()
+    expect(screen.queryByText('刷新积分')).not.toBeInTheDocument()
+  })
+
   it('refreshes credits for a disabled CodeArts account and displays the result', async () => {
     const path = '/api/v2/accounts/codearts-test'
     const message = '剩 12 / 40 积分（基础套餐）'

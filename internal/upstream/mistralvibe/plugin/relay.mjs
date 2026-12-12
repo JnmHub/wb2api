@@ -741,7 +741,9 @@ export class Bridge {
     this.vibeHome = vibeHome
     this.version = version
     this.extraEnv = extraEnv
-    this.maxProcs = num(maxProcs, 8)
+    const limit = String(maxProcs).trim()
+    this.maxProcs = /^\+?\d+$/.test(limit) && +limit > 0 && +limit <= 10000 ? +limit : 8
+    this.spare = null
     this.idleMs = num(idleMs, 10 * 60_000)
     // a conversation that goes on, or an agent's, waits longer: its next
     // message continues the session, which Vibe's prompt cache is keyed
@@ -788,6 +790,10 @@ export class Bridge {
   }
 
   reap(now = Date.now()) {
+    if (this.spare && !this.spare.turn && now - this.spare.used > this.idleMs) {
+      this.spare.kill()
+      this.spare = null
+    }
     for (const [key, c] of this.convs) {
       if (!c.turn && now - c.used > (c.lasting() ? this.keepMs : this.idleMs)) {
         c.kill()
@@ -796,19 +802,60 @@ export class Bridge {
     }
   }
 
-  // room makes room for one more vibe-acp: of the idle ones, an ask made
-  // once goes before an agent's conversation, and that before one that
-  // went on; the one idle longest of them. A client's side asks (titles,
-  // suggestions: two a turn) never push its conversation out.
+  // Reserve a slot before spawn's first await. Starting and pending MCP turns
+  // count even when no HTTP request is currently attached to them.
+  #live() {
+    return [...this.convs.values()].filter((c) => c.proc || c.turn instanceof Starting)
+  }
+
+  async prewarm(apiKey) {
+    if (this.spare?.ready) return this.spare.ready
+    if (this.spare?.proc && this.spare.sessionId) {
+      this.spare.used = Date.now()
+      return true
+    }
+    if (this.#live().length >= this.maxProcs) return false
+    const c = new Conv(this, "")
+    this.spare = c
+    c.turn = new Starting()
+    c.ready = (async () => {
+      try {
+        await c.spawn(apiKey, toolsOf({}))
+        await c.openSession()
+        if (!c.proc || !c.sessionId) throw new Error("ACP did not open a session")
+        c.used = Date.now()
+        return true
+      } catch (err) {
+        c.kill()
+        if (this.spare === c) this.spare = null
+        throw err
+      } finally {
+        c.turn = null
+        c.ready = null
+      }
+    })()
+    return c.ready
+  }
+
+  // Evict an unused spare first, then the least valuable idle conversation.
   #room() {
-    const live = [...this.convs.values()].filter((c) => c.proc)
-    if (live.length < this.maxProcs) return
+    const live = this.#live()
+    if (live.length + Number(!!this.spare) < this.maxProcs) return true
+    if (this.spare && !this.spare.turn) {
+      this.spare.kill()
+      this.spare = null
+      return true
+    }
     const idle = live.filter((c) => !c.turn).sort((a, b) => a.lasting() - b.lasting() || a.used - b.used)
-    if (idle[0]) idle[0].kill()
+    if (!idle.length) return false
+    idle[0].kill()
+    return true
   }
 
   close() {
     clearInterval(this.reaper)
+    this.spare?.kill()
+    this.spare = null
     for (const c of this.convs.values()) {
       c.turn?.cancel("the plugin is closing")
       c.kill()
@@ -906,6 +953,14 @@ export class Bridge {
     }
 
     if (!picked) {
+      // Never delay a tool result or an existing conversation for a spare.
+      if (this.spare?.ready && (this.maxProcs === 1 || !tools.list.length && !this.convs.has(base))) {
+        await this.spare.ready.catch(() => {})
+      }
+      if (signal?.aborted) {
+        writer.fail(499, "the client went away", { noRetry: true })
+        return writer.ready
+      }
       const pool = [...this.convs.values()].filter((c) => c.base === base)
       const prefix = prefixHashes(messages)
       // a turn waiting on results this request doesn't carry was left: the
@@ -919,16 +974,29 @@ export class Bridge {
       }
       picked = this.#pick(base, pool, messages, prefix, tools)
     }
-    const { conv, from, mark } = picked
+    const { from, mark } = picked
+    let conv = picked.conv
+    if (conv.proc && (conv.proc.tools !== tools.fingerprint || conv.proc.keyHash !== keyHash)) conv.kill()
+    const spare = this.spare
+    const warm = !conv.proc && !spare?.turn && spare?.sessionId && spare.proc?.tools === tools.fingerprint && spare.proc.keyHash === keyHash
+    if (warm) {
+      this.spare = null
+      spare.key = conv.key
+      spare.base = base
+      this.convs.set(conv.key, spare)
+      conv = spare
+    } else if (!conv.proc && !this.#room()) {
+      this.convs.delete(conv.key)
+      writer.fail(503, "Mistral Vibe ACP process limit reached; retry after a session is free", { headers: { "retry-after": "2" }, noRetry: true })
+      return writer.ready
+    }
     conv.used = Date.now()
     // the conversation is taken now: a request that comes in while its
     // vibe-acp starts goes to another
     const placeholder = new Starting()
     conv.turn = placeholder
     try {
-      if (conv.proc && (conv.proc.tools !== tools.fingerprint || conv.proc.keyHash !== keyHash)) conv.kill()
       if (!conv.proc) {
-        this.#room()
         await conv.spawn(apiKey, tools)
       }
       // the session goes on from what it answered, or from what it had
@@ -941,7 +1009,7 @@ export class Bridge {
         prompt = nextPrompt(messages.slice(went.count + 1))
         conv.wentOn = true
       } else {
-        await conv.openSession()
+        if (!warm) await conv.openSession()
         prompt = freshPrompt(body, tools)
         conv.opening = openingOf(messages)
       }
@@ -949,6 +1017,11 @@ export class Bridge {
       if (model) await conv.setModel(model, apiKey)
       const level = conv.thinkingFor(effort)
       if (level) await conv.setOption("thinking", level)
+      if (signal?.aborted) {
+        conv.turn = null
+        writer.fail(499, "the client went away", { noRetry: true })
+        return writer.ready
+      }
       const turn = new Turn(this, conv, conv.sessionId, writer, messages, tools)
       conv.turn = turn
       conv.marked(went)

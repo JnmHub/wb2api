@@ -237,6 +237,11 @@ function theBridge() {
   return bridge
 }
 
+export function prewarm(key) {
+  if (!key) throw new Error("missing Vibe key")
+  return theBridge().prewarm(key)
+}
+
 // closeBridge ends every vibe-acp the plugin started (tests, and exit).
 export function closeBridge() {
   bridge?.close()

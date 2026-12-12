@@ -87,7 +87,7 @@ func (s *Store) EffectiveChannelInflight(r string, fallbackGlobal int) int {
 			global = gv
 		}
 		if v, ok := snap.channelInflight[r]; ok {
-			return v
+			return capACPInflight(r, v)
 		}
 		if ch, ok := snap.customByID[r]; ok {
 			if ch.DefaultInflight > 0 {
@@ -110,9 +110,18 @@ func (s *Store) EffectiveAccountInflight(rec *accounts.Record, fallbackGlobal in
 		return s.EffectiveGlobalInflight(fallbackGlobal)
 	}
 	if rec.MaxInflight > 0 {
-		return rec.MaxInflight
+		return capACPInflight(rec.Realm, rec.MaxInflight)
 	}
 	return s.EffectiveChannelInflight(rec.Realm, fallbackGlobal)
+}
+
+func capACPInflight(r string, n int) int {
+	if r == realm.MistralVibe {
+		if limit := realm.MistralVibeInflight(); n <= 0 || n > limit {
+			return limit
+		}
+	}
+	return n
 }
 
 // BuiltInDefaultInflight reports the shipped default per-account limit for a
@@ -133,7 +142,7 @@ func BuiltInDefaultInflight(r string, fallbackGlobal int) int {
 	case realm.GoogleAIPlan:
 		return realm.GoogleAIPlanInflight()
 	case realm.MistralVibe:
-		return 8
+		return realm.MistralVibeInflight()
 	default:
 		if c, ok := realm.CustomChannel(r); ok {
 			return c.DefaultInflight

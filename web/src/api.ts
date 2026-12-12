@@ -117,6 +117,8 @@ export interface Account {
     used?: number
     plan?: string
     reset?: string
+    payg?: boolean
+    updated_at?: number
     source?: string
     /** Raccoon: the unit label ("积分") or custom channel ("USD"). */
     unit?: string
@@ -206,6 +208,8 @@ export interface RealmRow {
   unit: string
   /** false when the channel has no balance source (CodeArts): show "—", not 0. */
   balance_known: boolean
+  monthly_limit?: number
+  budget_count?: number
   remain: number
   available: number
   expiring_7d: number

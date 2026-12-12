@@ -175,7 +175,7 @@ func (a *Account) ready(model string, now time.Time, checkCapacity bool) bool {
 	// A known, exhausted balance must not serve any model (including free ones):
 	// the account would only produce upstream 402s until the balance is topped
 	// up or the daily reset restores it.
-	if remain, ok := a.CreditRemain(); ok && remain <= 0 {
+	if creditExhausted(a.Record()) {
 		return false
 	}
 	if model != "" {
